@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "AI4BayesCode"
 version = "1.1.3"
-description = "Python helper for the AI4BayesCode MCMC library"
+description = "Python helper for the AI4BayesCode Bayesian sampler library"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "GPL-3.0-or-later"}

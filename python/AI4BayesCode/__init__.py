@@ -1,4 +1,4 @@
-"""AI4BayesCode — Python helper for the AI4BayesCode MCMC library.
+"""AI4BayesCode — Python helper for the AI4BayesCode Bayesian sampler library.
 
 Public API mirrors the R package's exported helpers:
 

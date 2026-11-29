@@ -1,4 +1,4 @@
-AI4BayesCode — stateful modular MCMC for composable Gibbs samplers
+AI4BayesCode — stateful modular Bayesian sampler for composable Gibbs samplers
 Copyright (C) 2026 AI4BayesCode
 
 This program is free software; you can redistribute it and/or modify it

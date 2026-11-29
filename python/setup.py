@@ -19,7 +19,7 @@ from setuptools import setup, find_packages
 setup(
     name="AI4BayesCode",
     version="1.1.3",
-    description="Python helper for the AI4BayesCode MCMC library",
+    description="Python helper for the AI4BayesCode Bayesian sampler library",
     long_description=(
         "Compile-on-demand pybind11 wrapper around user-written AI4BayesCode "
         "`.cpp` files, plus DAG visualization, parallel-chain orchestration, "

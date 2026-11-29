@@ -1,6 +1,6 @@
 # AI4BayesCode — Python helper
 
-Python-side companion to the AI4BayesCode MCMC library. Provides the
+Python-side companion to the AI4BayesCode Bayesian sampler library. Provides the
 Python equivalent of the R package's exported helpers:
 
 | R function                      | Python function                  |

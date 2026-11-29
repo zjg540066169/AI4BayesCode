@@ -1,5 +1,5 @@
 /*================================================================================
- *  block_mcmc: stateful modular MCMC for composable Gibbs samplers
+ *  block_mcmc: stateful modular Bayesian sampler for composable Gibbs samplers
  *  Copyright (C) 2026 AI4BayesCode.
  *  Licensed under the GNU General Public License v3.0 or later
  *  (GPL-3.0-or-later). See COPYING / LICENSE at the repo root.

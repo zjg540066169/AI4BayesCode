@@ -1,5 +1,5 @@
 /*================================================================================
- *  AI4BayesCode: stateful modular MCMC for composable Gibbs samplers
+ *  AI4BayesCode: stateful modular Bayesian sampler for composable Gibbs samplers
  *  Copyright (C) 2026 AI4BayesCode.
  *  Licensed under the GNU General Public License v2.0 or later
  *  (GPL-2.0-or-later). See COPYING / LICENSE at the repo root.

@@ -40,7 +40,7 @@
 .onAttach <- function(libname, pkgname) {
     v <- utils::packageVersion(pkgname)
     msg <- c(
-        sprintf("AI4BayesCode %s -- stateful modular MCMC + AI codegen skill chain", v),
+        sprintf("AI4BayesCode %s -- stateful modular Bayesian sampler + AI codegen skill chain", v),
         "  ai4bayescode_example('GaussianLocationScale')   # try a built-in",
         "  ai4bayescode_source('./my_model.cpp')           # compile your own .cpp"
     )
