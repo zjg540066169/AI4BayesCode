@@ -3,7 +3,7 @@ name: AI4BayesCode-codegen
 description: |
   Entry point for generating an AI4BayesCode sampler (.cpp + .R
   runner) from a user's Bayesian model description. Trigger when the
-  user describes a model and asks for an MCMC sampler, or says
+  user describes a model and asks for a Bayesian sampler, or says
   "generate AI4BayesCode code", "use AI4BayesCode", etc.
 
   Covers the high-level workflow: upfront questions, model

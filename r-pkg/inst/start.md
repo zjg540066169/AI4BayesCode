@@ -41,7 +41,7 @@ AI4BayesCode has two flows. Decide which BEFORE anything else.
 
   ```
   What do you want to do?
-  (a) Generate a sampler (default) -- compose existing blocks into a sampler for your model
+  (a) Generate a sampler (default) -- compose existing blocks into a Bayesian sampler for your model
   (b) Design a new block -- create a new primitive for the library
   ```
 

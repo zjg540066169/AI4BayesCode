@@ -98,11 +98,11 @@ Inside the user's target project (not this package), create the file
 
 ```markdown
 ---
-description: Use the installed AI4BayesCode skill to generate/design Bayesian MCMC samplers.
+description: Use the installed AI4BayesCode skill to generate/design Bayesian samplers.
 alwaysApply: false
 ---
 
-When the user asks to generate an MCMC sampler for a Bayesian model, or to design a new sampler
+When the user asks to generate a sampler for a Bayesian model, or to design a new sampler
 block, use the installed AI4BayesCode skill. Find its entry at one of:
 - a local cloned package containing `SKILL.md`
 - `$HOME/.claude/skills/AI4BayesCode/SKILL.md`

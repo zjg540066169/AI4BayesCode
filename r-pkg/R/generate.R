@@ -399,7 +399,7 @@ ai4bayescode_prompt <- function(model_description,
 
     framing <- paste0(
 "You are an expert Bayesian statistician + C++ engineer using the AI4BayesCode\n",
-"header-only library to generate a stateful, modular MCMC sampler. Follow the\n",
+"header-only library to generate a stateful, modular Bayesian sampler. Follow the\n",
 "AI4BayesCode workflow exactly.\n\n")
 
     if (include_skills) {

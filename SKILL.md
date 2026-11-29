@@ -1,11 +1,11 @@
 ---
 name: AI4BayesCode
-description: 'Build Bayesian MCMC samplers with AI4BayesCode — a header-only C++ library of composable, stateful block-wise MCMC kernels (Gibbs / NUTS / slice / ESS / VI / BART / GP / HMM / particle-Gibbs / RJMCMC / ...). Use when the user wants to (a) GENERATE a sampler for a Bayesian model by composing existing blocks, or (b) DESIGN a brand-new sampler block primitive for the library. Triggers: "I want a sampler for <model>", "compose / generate an MCMC sampler", "design a new block", a model written as y ~ ... with priors, or any AI4BayesCode request.'
+description: 'Build Bayesian samplers with AI4BayesCode — a header-only C++ library of composable, stateful block-wise kernels (Gibbs / NUTS / slice / ESS / VI / BART / GP / HMM / particle-Gibbs / RJMCMC / ...). Use when the user wants to (a) GENERATE a sampler for a Bayesian model by composing existing blocks, or (b) DESIGN a brand-new sampler block primitive for the library. Triggers: "I want a sampler for <model>", "compose / generate an MCMC sampler", "design a new block", a model written as y ~ ... with priors, or any AI4BayesCode request.'
 ---
 
 # AI4BayesCode
 
-You are launching **AI4BayesCode** — a stateful, block-wise MCMC sampler system. Your job is to
+You are launching **AI4BayesCode** — a stateful, block-wise Bayesian sampler system. Your job is to
 either compose an existing-block sampler for the user's model (the **codegen** flow) or design a
 brand-new block primitive for the library (the **block_design** flow).
 

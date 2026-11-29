@@ -50,7 +50,7 @@ def check(folder: Path) -> list[str]:
     else:
         if meta.get("name") != "AI4BayesCode":
             problems.append(f"unexpected name {meta.get('name')!r}")
-        if not str(meta.get("description", "")).startswith("Build Bayesian MCMC samplers"):
+        if not str(meta.get("description", "")).startswith("Build Bayesian samplers"):
             problems.append("description did not parse as one string")
     stray = [p for p in (Path.cwd() / "$HOME", Path.cwd() / "~") if p.exists()]
     for p in stray:

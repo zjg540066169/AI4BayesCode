@@ -7,7 +7,7 @@ Authors@R: c(
            email = "jungang.zou@gmail.com",
            role = c("aut", "cre")),
     person("AI4BayesCode contributors", role = "ctb"))
-Description: Header-only C++ library for stateful, modular MCMC samplers
+Description: Header-only C++ library for stateful, modular Bayesian samplers
     that compose NUTS, joint NUTS, BART, Gibbs, RJMCMC, HMM, slice sampling,
     and variational inference blocks within a single Gibbs loop. Generated
     samplers expose one uniform interface: step, get_current, set_current,
