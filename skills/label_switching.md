@@ -26,6 +26,7 @@ cross-implementation R-hat meaningless.
 | Hidden Markov Model (HMM) | Yes -- hidden states are exchangeable |
 | LDA / topic model | Yes -- topics are exchangeable |
 | Dirichlet process mixture | Yes -- exchangeable clusters |
+| Factor / loading model | Yes -- sign flips and column permutations of `W`, removed in the sampler by the default identification, lower-triangular `W` with positive diagonal (`joint_nuts_failure.md` Form E), unless the user model imposes another one; a per-draw sort does not remove a sign flip |
 | Changepoint model (Poisson/Gaussian with K segments ordered in time) | **No** -- segments are identified by position |
 | Regression / hierarchical with named groups | No -- groups are fixed |
 
@@ -61,6 +62,22 @@ For all label-switching-affected models in this benchmark:
   NOT-RECOMMENDED fallback (discouraged, not forbidden -- it mixes badly and can
   bias the natural-scale posterior, `codegen_cpp.md` Sec.4a); some models
   legitimately need it, so reach for it only when post-hoc resolution won't do.
+- **R2 gate** (`validator.md` R2 `diag_one`, the runners' `r2_diag`): the
+  generator writes two vectors in the runner from the composite, both empty
+  for a model without exchangeable components. `EXCHANGEABLE_KEYS` holds the
+  history keys whose columns are exchangeable component slots (mixture / DP /
+  PY component atoms, weights and sticks, e.g. `mu`, `lambda` / `sigma` /
+  `shape` / `rate` per component, `pi`, `stick_V`; HMM per-state parameters;
+  LDA `theta` and `phi`); before R-hat and ESS each draw (row) of such a key is
+  replaced by its sorted values (R `t(apply(x, 1, sort))`, Python
+  `np.sort(x, axis=1)`), the statistic that `order_components = TRUE` computes
+  in `ai4bayescode_rhat_summary` / `ai4bayescode_diagnose` (R) and
+  `rhat_summary` / `diagnose` (Python). `UNGATED_KEYS` holds the history keys
+  left out of the R2 gate: per-observation allocations (`z`, LDA token `z`)
+  and label-swap accept counters. The per-key sort is valid for R-hat and ESS,
+  but sorting each key separately breaks the pairing of a component's values
+  across keys (Pitfall 1), so per-component summaries and the
+  cross-implementation comparison use the relabeling of Sec.3-Sec.5.
 - **Reference** (Stan or R-package) typically also has no constraint by
   default. Each reference draw can use any permutation.
 
@@ -92,9 +109,9 @@ regardless of reference type.
 ## 3. Simple-sort shortcut (K = 2 or any K with well-separated ordering)
 
 When the convention is **ascending by key parameter** (e.g. `mu[1] < mu[2]`
-for a Gaussian mixture), per-draw sorting of reference draws is both
-correct and fast. Use this when K <= 3 and the model imposes an ascending
-ordering on AI.
+for a Gaussian mixture), per-draw sorting of the AI and reference draws is
+both correct and fast. Use this when K <= 3 and the components are well
+separated.
 
 **Naming convention.** The function name should track the reference type:
 `align_Stan_draws(stan_fit)` for Stan, `align_REF_draws(ref_run)` for
@@ -323,7 +340,7 @@ worker <- function(r) {
         list(ai = align_AI_draws(ai_run$model_obj),
              ref = align_Stan_draws(ref_run$fit)),
         error = function(e) list(error = conditionMessage(e)))
-    if ("error" %in% names(aligned)) { ... return(base_out) }
+    if ("error" %in% names(aligned)) return(base_out)   # ... fail-fast handling ...
 
     # ---- LABEL SWITCHING ----
     aligned <- tryCatch({
@@ -368,7 +385,7 @@ Does the model have K exchangeable components / states / topics?
 +-- Yes -> Does AI4BayesCode enforce an ascending ordering constraint
           (mu[1] < mu[2] < ... < mu[K])?
           |
-          +-- No  -> Stephens pipeline (Sec.4) for both chains
+          +-- No  -> Sec.3 sort (K <= 3, well separated) or Stephens (Sec.4) for both chains
           |
           +-- Yes -> Are components well-separated in the key parameter?
                     |
@@ -402,8 +419,8 @@ Does the model have K exchangeable components / states / topics?
 
 | Model | K | Label switching? | Strategy |
 |-------|---|-----------------|----------|
-| Gaussian mixture (K=2) | 2 | Yes (Stan); No (AI: mu ordered) | Simple sort on Stan draws; truth sorted ascending |
-| Gaussian mixture (K=3) | 3 | Yes (Stan); No (AI: mu ordered) | Simple sort on Stan draws; truth sorted ascending |
+| Gaussian mixture (K=2) | 2 | Yes (Stan and AI) | Simple sort (Sec.3) or Stephens (Sec.4) on both; truth sorted ascending |
+| Gaussian mixture (K=3) | 3 | Yes (Stan and AI) | Simple sort (Sec.3) or Stephens (Sec.4) on both; truth sorted ascending |
 | Poisson changepoint (1 cp) | 1 cp -> 2 segments | No -- segments identified by time | No relabeling |
 | Poisson multi-changepoint | K_cp+1 segments | No -- ordered by changepoint position | No relabeling |
 | HMM (if added) | K states | Yes | Stephens with forward-backward alloc probs |

@@ -22,8 +22,8 @@
 //       log-score, sampled DAG) and bart_block (fits; stored forests, sigma,
 //       split counts, split probabilities and fmean of the kernel;
 //       predictions over the stored forests).
-//    5. The wrappers with per-sweep members of their own: ARDLasso (no
-//       composite_block, so a clear_history() of its own) and VCBart (sigma).
+//    5. The wrappers ARDLasso (owns a composite_block; clear_history() from
+//       kernel_control_mixin) and VCBart (per-sweep sigma of its own).
 //  genbart_block with GBartHeteroscedastic, and softbart_block, are checked in
 //  test_fix_clear_history_genbart.cpp and test_fix_clear_history_softbart.cpp.
 // ============================================================================
@@ -424,7 +424,7 @@ chk::model bart_case() {
     });
 }
 
-// ---- 5. wrappers with per-sweep members of their own ------------------------
+// ---- 5. wrappers ARDLasso and VCBart ----------------------------------------
 
 chk::model ardlasso_case() {
     const std::size_t N = 80, p = 4;

@@ -76,8 +76,8 @@
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(GBartLogistic, X, y, rng_seed = 42L)   # ntrees 50 -- single chain
-//   m$step(2000L); str(m$get_current())         # $r linear predictor, $p fitted prob
+//   m <- new(GBartLogistic, X, y, rng_seed = 42L, keep_tree = TRUE)   # ntrees 50 -- single chain
+//   m$step(2000L); str(m$get_current())         # $r linear predictor, $p fitted prob (TRUE adds $X, $y)
 //   # ---- Posterior at new X from every stored draw: keep_tree = TRUE ----
 //   # (predict(run, list(X = Xn)) requires keep_tree = TRUE in the factory as well)
 //   mh <- new(GBartLogistic, X, y, rng_seed = 42L, keep_tree = TRUE, keep_history = TRUE)
@@ -95,14 +95,14 @@
 //   Mod = AI4BayesCode.example("GBartLogistic")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GBartLogistic(X, y, 50, seed, True, True),  # keep_tree, keep_history
+//       lambda seed: Mod.GBartLogistic(X, y, rng_seed=seed, keep_tree=True, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GBartLogistic(X, y, rng_seed=42)                # X, y, seed (ntrees 50)
+//   m = Mod.GBartLogistic(X, y, rng_seed=42, keep_tree=True)   # X, y, seed (ntrees 50)
 //   m.step(2000); print(m.get_current())                   # 'r' linear predictor, 'p' fitted prob
 //   # ---- Posterior at new X from every stored draw: keep_tree=True ----
 //   # (AI4BayesCode.predict(chains, {"X": ...}) requires keep_tree=True in the factory as well)
@@ -160,6 +160,14 @@ inline double safe_sigmoid(double x) {
     const double e = std::exp(x);
     return e / (1.0 + e);
 }
+
+// true when a and b have the same length and equal elements (exact compare).
+inline bool same_values(const arma::vec& a, const arma::vec& b) {
+    if (a.n_elem != b.n_elem) return false;
+    for (arma::uword i = 0; i < a.n_elem; ++i)
+        if (!(a[i] == b[i])) return false;
+    return true;
+}
 } // namespace
 
 // ============================================================================
@@ -216,18 +224,17 @@ public:
         impl_->data().set("X", arma::vec(arma::vectorise(X)));
         impl_->data().declare_data_input("X");
         x_ncol_ = static_cast<std::size_t>(X.n_cols);
+        N_      = N;
 
         // ---- Full predict-DAG reconstruction (no inlined sigmoid). ----
         //   p = sigmoid(r)           (deterministic intermediate; the name
         //                             get_current() and predict_at use)
         //   y_rep ~ Bernoulli(p)     (stochastic; reads ONLY p)
-        // p kept current during sampling via
-        // declare_invalidates("r", {"p"}) so stateful
-        // predict_at(empty) reads a fresh p. Behaviour-preserving:
-        // same sigmoid(r), same per-i Bernoulli draw order => bit-identical
-        // y_rep under a fixed predict RNG. (genBART history mode stays a
-        // documented shadow loop per Ruling A -- tree forests cannot be
-        // injected through predict_at's replaced-key validation.)
+        // p is kept current during sampling via
+        // declare_invalidates("r", {"p"}), so get_current() reads it from
+        // the shared data. The forest node r has no refresher (Ruling A):
+        // predict_at installs r of each draw, with X, in the replaced
+        // context, and these two refreshers compute p and y_rep from it.
         impl_->data().set("p",     arma::vec(N, arma::fill::value(0.5)));
         impl_->data().set("y_rep", arma::vec(N, arma::fill::zeros));
         impl_->data().register_refresher(
@@ -256,7 +263,7 @@ public:
                 const arma::vec& prob = d.get("p");
                 arma::vec y_rep(prob.n_elem);
                 for (std::size_t i = 0; i < prob.n_elem; ++i) {
-                    std::bernoulli_distribution bern(prob[i]);
+                    std::bernoulli_distribution bern(prob[i]);  // Bernoulli(success prob prob[i]) on {0, 1}; E[X] = prob[i]
                     y_rep[i] = bern(rng) ? 1.0 : 0.0;
                 }
                 return y_rep;
@@ -286,16 +293,26 @@ public:
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
-    // Current draw: r (linear predictor) + prob (fitted probability). The
+    // Current draw: r (linear predictor at the training X) and p =
+    // sigmoid(r) (fitted probability), both from the shared data. The
     // serialized genBART forest snapshot is reachable separately via
     // get_tree() (a std::string, not a numeric state vector).
     AI4BayesCode::state_map get_current() const {
-        const arma::vec& r = impl_->data().get("r");
-        arma::vec p(r.n_elem);
-        for (std::size_t i = 0; i < r.n_elem; ++i) p[i] = safe_sigmoid(r[i]);
         AI4BayesCode::state_map out;
-        out["r"] = r;
-        out["p"] = std::move(p);
+        out["r"] = impl_->data().get("r");
+        out["p"] = impl_->data().get("p");
+        return out;
+    }
+
+    // include_data = true: get_current() plus the DATA keys under their
+    // constructor names, in the encoding set_current takes: X (N x p,
+    // flattened column-major) and y (length N, 0/1).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
         return out;
     }
 
@@ -307,54 +324,66 @@ public:
         return blk.get_tree();
     }
 
-    // Update data inputs from an outer sampler. Supported keys (any subset;
-    // order independent):
-    //   X : FLATTENED column-major N x p matrix (length N*p). Replaces the
-    //       design matrix (genBART preserves N; col count must match).
-    //   y : length-N 0/1 vector. New working response.
-    //   r : SILENTLY IGNORED -- read-only output derived from the trees (no
-    //       unique inverse). Use set_tree(...) to restore a forest.
-    // Unknown keys are silently ignored per system_design.md Sec.7 so that
-    // set_current(get_current()) round-trips cleanly.
+    // Write data inputs (any subset of the keys below, in any order):
+    //   X : DATA, the N x p design flattened column-major (length N * p).
+    //       The forest is kept and r is recomputed at the new X.
+    //   y : DATA, the length-N 0/1 response.
+    //   N is fixed: genBART keeps the number of observations, so another
+    //   length raises an error (construct a new model to change N or p).
+    //   r, p : read-only keys of get_current() (the forest fit and
+    //       sigmoid(r)); accepted, no state change. set_tree() restores a
+    //       forest.
+    // Any other key is ignored with one warning. Every key is checked
+    // before the first write; a value equal to the stored one is not
+    // written, so r and p stay bit-identical; no history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
-        auto* blk = dynamic_cast<genbart_block*>(&impl_->child(0));
-
+        ai4b::warn_ignored_set_current_keys("GBartLogistic::set_current", params,
+            {"r", "p",      // read-only keys of get_current()
+             "X", "y"});    // DATA, constructor names
+        const auto end  = params.end();
         const auto it_X = params.find("X");
         const auto it_y = params.find("y");
-        const bool has_X = it_X != params.end();
-        const bool has_y = it_y != params.end();
 
-        auto reshape_X = [&](const arma::vec& x_flat) -> arma::mat {
-            const std::size_t p = x_ncol_;
-            if (p == 0 || (x_flat.n_elem % p) != 0) {
-                ai4b::stop("GBartLogistic::set_current: flattened X length %d "
-                           "is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)p);
-            }
-            return arma::reshape(x_flat, x_flat.n_elem / p, p);
-        };
-
-        if (has_X && has_y) {
-            arma::mat X_new = reshape_X(it_X->second);
-            const arma::vec& y_new = it_y->second;
-            blk->set_data(X_new, y_new, arma::vec());
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-            impl_->data().set("y", y_new);
-        } else if (has_X) {
-            arma::mat X_new = reshape_X(it_X->second);
-            blk->set_X(X_new);
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_y) {
-            const arma::vec& y_new = it_y->second;
-            blk->set_Y(y_new);
-            impl_->data().set("y", y_new);
+        // Validate every key; nothing is written before this block ends.
+        if (it_X != end) {
+            const arma::vec& x_new = it_X->second;
+            if (x_new.n_elem != N_ * x_ncol_)
+                ai4b::stop("GBartLogistic::set_current: X has %d elements, expected "
+                           "N * p = %d * %d (genBART keeps N fixed; construct a new "
+                           "model to change N or p)",
+                           (int)x_new.n_elem, (int)N_, (int)x_ncol_);
+            if (!x_new.is_finite())
+                ai4b::stop("GBartLogistic::set_current: X must be finite");
         }
+        if (it_y != end) {
+            const arma::vec& y_new = it_y->second;
+            if (y_new.n_elem != N_)
+                ai4b::stop("GBartLogistic::set_current: y has length %d, expected "
+                           "N = %d (genBART keeps N fixed; construct a new model "
+                           "to change N)", (int)y_new.n_elem, (int)N_);
+            for (std::size_t i = 0; i < y_new.n_elem; ++i)
+                if (!(y_new[i] == 0.0 || y_new[i] == 1.0))
+                    ai4b::stop("GBartLogistic::set_current: y must be 0/1 binary");
+        }
+
+        // A value equal to the stored one is not written.
+        const bool new_X = it_X != end && !same_values(it_X->second, impl_->data().get("X"));
+        const bool new_y = it_y != end && !same_values(it_y->second, impl_->data().get("y"));
+        if (!new_X && !new_y) return;
+
+        // Write every copy step() uses: the block's own X / Y and the shared keys.
+        auto& blk = dynamic_cast<genbart_block&>(impl_->child(0));
+        if (new_X && new_y)
+            blk.set_data(arma::reshape(it_X->second, N_, x_ncol_), it_y->second, arma::vec());
+        else if (new_X)
+            blk.set_X(arma::reshape(it_X->second, N_, x_ncol_));
+        else
+            blk.set_Y(it_y->second);
+        if (new_X) impl_->data().set("X", it_X->second);
+        if (new_y) impl_->data().set("y", it_y->second);
         // The forest's r at the training X, and "p" derived from it, in
         // the shared data (get_current and predict_at({}) use them).
-        if (has_X || has_y) impl_->sync_child(0);
-        // r is read-only output; silently ignored on input so that round-trip
-        // set_current(get_current()) is supported. Use set_tree() to restore
-        // the forest.
+        impl_->sync_child(0);
     }
 
     // Restore the full genBART forest from a serialized snapshot previously
@@ -393,33 +422,27 @@ public:
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
 
-    // Predict at new data. Takes a state_map with optional key "X".
-    //
-    //   * empty map, keep_history = FALSE:
-    //       r, p, y_rep: the current r and p at the TRAINING X and the
-    //              posterior-predictive y_rep ~ Bernoulli(p) (1 x N_train).
-    //   * empty map, keep_history = TRUE:
-    //       r, p, y_rep: n_draws x N_train, row d from the stored r of draw d
-    //              (documented genBART shadow loop -- forests cannot be
-    //              injected through predict_at's replaced-key validation, so
-    //              this iterates the stored r directly), p_d = sigmoid(r_d),
-    //              y_rep_d ~ Bernoulli(p_d).
-    //   * X supplied, keep_history = FALSE (or last_draw_only = TRUE):
-    //       r, p, y_rep: linear predictor + fitted probability at X_new from
-    //              the CURRENT forest and y_rep ~ Bernoulli(p) (1 x N_new).
-    //   * X supplied, keep_history = TRUE: n_draws x N_new, one row per
-    //       stored draw d. r_d = the forest stored at sweep d evaluated at
-    //       X_new (genbart_block::predict_history; no offset), p_d =
-    //       sigmoid(r_d), y_rep_d ~ Bernoulli(p_d) per point. With more
-    //       than one stored draw this requires keep_tree = TRUE (the forests
-    //       of the stored draws are stored only then); without it the call
-    //       raises an error. With keep_tree = FALSE and at most one stored
-    //       draw, the one row comes from the current forest.
-    //
-    // X is passed as a FLATTENED column-major vector under key "X"
-    // (length N_new * p); reshaped here back into an N_new x p matrix.
-    // Uses predict_rng_ (const-preserving, persistent, seeded at
-    // construction). Does NOT modify MCMC state in any mode.
+    // Predict at new data. Takes a state_map with optional key "X", the
+    // declared data input: the N_new x p design FLATTENED column-major
+    // (length N_new * p); omitted, the training X is used. Any other key is
+    // ignored with one warning. Returns r, p and y_rep, each with N_new
+    // columns:
+    //   * keep_history = FALSE (or last_draw_only = TRUE): one row from the
+    //       current draw; r = the current r at the training X, or the
+    //       current forest evaluated at the supplied X.
+    //   * keep_history = TRUE: one row per stored draw d; r_d = the stored
+    //       r of draw d at the training X, or the forest stored at sweep d
+    //       evaluated at the supplied X (genbart_block::predict_history; no
+    //       offset). At a supplied X with more than one stored draw this
+    //       requires keep_tree = TRUE (the forests of the stored draws are
+    //       stored only then); without it the call raises an error. With
+    //       keep_tree = FALSE and at most one stored draw, the one row comes
+    //       from the current forest.
+    // For each row, X and the forest node r (Ruling A: a forest is
+    // installed per draw) go into a replaced context, and
+    // impl_->predict_at computes p = sigmoid(r) and y_rep ~ Bernoulli(p)
+    // with the registered refreshers. Draws only from predict_rng_; does
+    // NOT modify MCMC state in any mode.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -433,81 +456,32 @@ public:
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("GBartLogistic::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        const bool has_X = new_data.find("X") != new_data.end();
-        for (const auto& kv : new_data) {
-            if (kv.first != "X") {
-                ai4b::stop("GBartLogistic::predict_at: unknown key '%s'. "
-                           "Valid keys: 'X' (flattened column-major "
-                           "N_new x p matrix) or empty map for posterior "
-                           "predictive at training X.",
-                           kv.first.c_str());
-            }
-        }
-
-        if (!has_X) {
-            // ---- Posterior-predictive at training X ---------------------
-            if (use_history) {
-                // History mode: documented genBART shadow loop over the
-                // recorded r draws (tree forests cannot be injected through
-                // predict_at's replaced-key validation).
-                AI4BayesCode::history_map hist = impl_->get_history();
-                const arma::mat& r_hist = hist.at("r");
-                const std::size_t n_draws = r_hist.n_rows;
-                const std::size_t N_local = r_hist.n_cols;
-                arma::mat p_mat(n_draws, N_local), yrep(n_draws, N_local);
-                for (std::size_t d = 0; d < n_draws; ++d) {
-                    for (std::size_t i = 0; i < N_local; ++i) {
-                        const double p = safe_sigmoid(r_hist(d, i));
-                        p_mat(d, i) = p;
-                        std::bernoulli_distribution bern(p);
-                        yrep(d, i) = bern(predict_rng_) ? 1.0 : 0.0;
-                    }
-                }
-                AI4BayesCode::history_map out;
-                out.emplace("r",     r_hist);
-                out.emplace("p",     std::move(p_mat));
-                out.emplace("y_rep", std::move(yrep));
-                return out;
-            }
-
-            // Stateful mode: walk the DAG once from the current draw. r and p
-            // (kept current by declare_invalidates("r", {"p"})) are nodes of
-            // the predict DAG and are returned with the y_rep drawn from p.
-            const block_context empty;
-            block_context result = impl_->predict_at(empty, predict_rng_);
-            AI4BayesCode::history_map out;
-            for (const char* key : {"r", "p"}) {
-                const arma::vec& v = impl_->data().get(key);
-                out.emplace(key, arma::mat(v.t()));
-            }
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t i = 0; i < kv.second.n_elem; ++i)
-                    m(0, i) = kv.second[i];
-                out.emplace(kv.first, std::move(m));
-            }
-            return out;
-        }
-
-        // ---- New-X prediction ------------------------------------------
-        const arma::vec& x_flat = new_data.at("X");
-        if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-            ai4b::stop("GBartLogistic::predict_at: flattened X length %d "
-                       "is not a multiple of p = %d",
+        // Data input X: the supplied value, else the training value.
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_flat.n_elem == 0 || (x_flat.n_elem % x_ncol_) != 0) {
+            ai4b::stop("GBartLogistic::predict_at: X has %d elements, not a "
+                       "positive multiple of p = %d",
                        (int)x_flat.n_elem, (int)x_ncol_);
         }
         const std::size_t n_new = x_flat.n_elem / x_ncol_;
-        arma::mat X_new = arma::reshape(x_flat, n_new, x_ncol_);
 
+        // The forest node r, one row per draw.
         auto& blk = dynamic_cast<genbart_block&>(impl_->child(0));
-
-        if (use_history) {
-            // History mode: one row per stored draw d, computed from the
-            // forest stored at sweep d (no offset in this model).
-            arma::mat r_hist = blk.predict_history(X_new);  // n_draws x N_new
-            const std::size_t n_draws = r_hist.n_rows;
-            if (n_draws != blk.history_size()) {
+        arma::mat r_draws;
+        if (!use_history) {
+            r_draws = has_X
+                ? arma::mat(blk.predict_r(arma::reshape(x_flat, n_new, x_ncol_)).t())
+                : arma::mat(impl_->data().get("r").t());
+        } else if (!has_X) {
+            r_draws = impl_->get_history().at("r");          // n_draws x N
+        } else {
+            r_draws = blk.predict_history(arma::reshape(x_flat, n_new, x_ncol_));
+            if (r_draws.n_rows != blk.history_size()) {
                 // The forests are stored only with keep_tree = TRUE; without
                 // them predict_history returns one row (the current forest),
                 // which differs from the number of stored draws once more
@@ -522,37 +496,28 @@ public:
                                "current forest.", (int)blk.history_size());
                 ai4b::stop("GBartLogistic::predict_at: inconsistent history "
                            "sizes (forests=%d, r=%d)",
-                           (int)n_draws, (int)blk.history_size());
+                           (int)r_draws.n_rows, (int)blk.history_size());
             }
-            arma::mat p_mat(n_draws, n_new), yrep_mat(n_draws, n_new);
-            for (std::size_t d = 0; d < n_draws; ++d) {
-                for (std::size_t i = 0; i < n_new; ++i) {
-                    const double p = safe_sigmoid(r_hist(d, i));
-                    p_mat(d, i) = p;
-                    std::bernoulli_distribution bern(p);
-                    yrep_mat(d, i) = bern(predict_rng_) ? 1.0 : 0.0;
-                }
-            }
-            AI4BayesCode::history_map out;
-            out.emplace("r",     std::move(r_hist));
-            out.emplace("p",     std::move(p_mat));
-            out.emplace("y_rep", std::move(yrep_mat));
-            return out;
         }
 
-        arma::vec r = blk.predict_r(X_new);
-
-        arma::mat r_mat(1, r.n_elem), p_mat(1, r.n_elem), yrep_mat(1, r.n_elem);
-        for (std::size_t i = 0; i < r.n_elem; ++i) {
-            r_mat(0, i) = r[i];
-            p_mat(0, i) = safe_sigmoid(r[i]);
-            std::bernoulli_distribution bern(p_mat(0, i));
-            yrep_mat(0, i) = bern(predict_rng_) ? 1.0 : 0.0;
-        }
+        // One impl_->predict_at call per row: X and r installed, p and y_rep
+        // computed by the refreshers; r is added to the output, since
+        // impl_->predict_at returns no key of the replaced context.
+        const arma::uword n_draws = r_draws.n_rows;
         AI4BayesCode::history_map out;
-        out.emplace("r",     std::move(r_mat));
-        out.emplace("p",     std::move(p_mat));
-        out.emplace("y_rep", std::move(yrep_mat));
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["X"] = x_flat;
+            replaced["r"] = arma::vec(r_draws.row(d).t());
+            block_context res = impl_->predict_at(replaced, predict_rng_);
+            res["r"] = replaced["r"];
+            for (const auto& kv : res) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
+        }
         return out;
     }
 
@@ -582,6 +547,7 @@ private:
     std::unique_ptr<composite_block>     impl_;
     std::unique_ptr<genbart::likelihood> likelihood_;
     std::size_t                          x_ncol_ = 0;
+    std::size_t                          N_      = 0;   // fixed: genBART keeps N
     bool                                 keep_tree_    = false;
     bool                                 keep_history_ = false;
 };
@@ -609,30 +575,28 @@ RCPP_MODULE(GBartLogistic_module) {
         .method("step", (void (GBartLogistic::*)())    &GBartLogistic::step, "Run one sweep.")
         .method("step", (void (GBartLogistic::*)(int)) &GBartLogistic::step,
                 "Run n genBART RJMCMC sweeps.")
-        .method("get_current", &GBartLogistic::get_current,
-                "Return the current draw as a named list with $r (linear "
-                "predictor) and $p (fitted probability). The serialized "
-                "genBART forest is available separately via get_tree().")
-        .method("get_tree",    &GBartLogistic::get_tree,
-                "Return the serialized genBART forest as a length-1 string "
-                "(round-trips through set_tree()).")
+        AI4BAYESCODE_BIND_GET_CURRENT(GBartLogistic)
         .method("set_current", &GBartLogistic::set_current,
-                "Overwrite working response (y) and/or X from a named list. "
-                "Supported keys: y, X (flattened column-major N x p). r is "
-                "read-only; use set_tree() to restore a forest.")
-        .method("set_tree",    &GBartLogistic::set_tree,
-                "Restore the genBART forest from a serialized snapshot string "
-                "previously obtained from get_tree().")
+                "Write any subset of the data keys from a named list. DATA: "
+                "X (the N x p design, flattened column-major, length N * p) "
+                "and y (length-N 0/1 response). N is fixed (genBART keeps "
+                "the number of observations): another length raises an "
+                "error; construct a new model to change N or p. Read-only "
+                "keys of get_current(): r (forest fit at the training X) and "
+                "p (= sigmoid(r)); accepted, no state change; set_tree() "
+                "restores a forest. No settable parameter key; no STRUCTURE "
+                "argument. Any other key is ignored with one warning. A "
+                "value equal to the stored one is not written; no history "
+                "row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartLogistic::*)(Rcpp::List) const)
                     &GBartLogistic::predict_at_r,
-                "Predict at new data. Pass list(X = as.vector(X_new)) "
-                "(flattened column-major) for r/p at X_new, or list() for "
-                "posterior-predictive y_rep at training X. keep_history = "
-                "TRUE: one row per stored draw (at new X r, p and y_rep, "
-                "which requires keep_tree = TRUE when more than one draw is "
-                "stored). Const, no state "
-                "mutation.")
+                "Predict at new data. Pass list(X = X_new) (an N_new x p "
+                "matrix, or flattened column-major) for r, p and y_rep at "
+                "X_new, or list() for the training X. keep_history = TRUE: "
+                "one row per stored draw (at new X this requires keep_tree = "
+                "TRUE when more than one draw is stored). Any other key is "
+                "ignored with one warning. Const, no state mutation.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartLogistic::*)(Rcpp::List, bool) const)
                     &GBartLogistic::predict_at_r,
@@ -643,6 +607,12 @@ RCPP_MODULE(GBartLogistic_module) {
         .method("get_history", &GBartLogistic::get_history,
                 "Return the history as a named list of matrices "
                 "(r [n_draws x N]).")
+        .method("get_tree",    &GBartLogistic::get_tree,
+                "Return the serialized genBART forest as a length-1 string "
+                "(round-trips through set_tree()).")
+        .method("set_tree",    &GBartLogistic::set_tree,
+                "Restore the genBART forest from a serialized snapshot string "
+                "previously obtained from get_tree().")
         .method("get_tree_history", &GBartLogistic::get_tree_history,
                 "Return per-draw serialized genBART forests (one per stored "
                 "draw when keep_tree=TRUE; else the current forest).")
@@ -659,6 +629,29 @@ RCPP_MODULE(GBartLogistic_module) {
 PYBIND11_MODULE(GBartLogistic, m) {
     AI4BayesCode::register_ai4bayescode_types(m);
 
+    pybind11::class_<GBartLogistic>(m, "GBartLogistic")
+        .def(pybind11::init<arma::mat, arma::vec, int, int, bool, bool>(),
+             pybind11::arg("X"),
+             pybind11::arg("y"),
+             pybind11::arg("ntrees")       = 50,
+             pybind11::arg("rng_seed")     = 1,
+             pybind11::arg("keep_tree")    = false,
+             pybind11::arg("keep_history") = false)
+        .def("step", (void (GBartLogistic::*)())    &GBartLogistic::step, "Run one sweep.")
+        .def("step", (void (GBartLogistic::*)(int)) &GBartLogistic::step, pybind11::arg("n_steps"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GBartLogistic)
+        .def("set_current",      &GBartLogistic::set_current, pybind11::arg("params"))
+        .def("predict_at",
+             &GBartLogistic::predict_at_py,
+             pybind11::arg("new_data"),
+             pybind11::arg("last_draw_only") = false)
+        .def("get_dag",          &GBartLogistic::get_dag)
+        .def("get_history",      &GBartLogistic::get_history)
+        .def("get_tree",         &GBartLogistic::get_tree)
+        .def("set_tree",         &GBartLogistic::set_tree, pybind11::arg("tree_s"))
+        .def("get_tree_history", &GBartLogistic::get_tree_history)
+        AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GBartLogistic);
+
     // genBART draws from its OWN thread-local kernel RNG stream
     // (bart_rng in bart_pure_cpp/src/r_compat.h); the std::mt19937 passed
     // to step() is ignored. The constructor seeds the kernel stream with a
@@ -673,29 +666,6 @@ PYBIND11_MODULE(GBartLogistic, m) {
           "Seed the genBART kernel RNG stream of the calling thread. A "
           "constructor with rng_seed != 0 seeds the stream itself, which "
           "replaces a seed set before the construction.");
-
-    pybind11::class_<GBartLogistic>(m, "GBartLogistic")
-        .def(pybind11::init<arma::mat, arma::vec, int, int, bool, bool>(),
-             pybind11::arg("X"),
-             pybind11::arg("y"),
-             pybind11::arg("ntrees")       = 50,
-             pybind11::arg("rng_seed")     = 1,
-             pybind11::arg("keep_tree")    = false,
-             pybind11::arg("keep_history") = false)
-        .def("step", (void (GBartLogistic::*)())    &GBartLogistic::step, "Run one sweep.")
-        .def("step", (void (GBartLogistic::*)(int)) &GBartLogistic::step, pybind11::arg("n_steps"))
-        .def("get_current",      &GBartLogistic::get_current)
-        .def("get_tree",         &GBartLogistic::get_tree)
-        .def("set_current",      &GBartLogistic::set_current, pybind11::arg("params"))
-        .def("set_tree",         &GBartLogistic::set_tree, pybind11::arg("tree_s"))
-        .def("predict_at",
-             &GBartLogistic::predict_at_py,
-             pybind11::arg("new_data"),
-             pybind11::arg("last_draw_only") = false)
-        .def("get_dag",          &GBartLogistic::get_dag)
-        .def("get_history",      &GBartLogistic::get_history)
-        .def("get_tree_history", &GBartLogistic::get_tree_history)
-        AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GBartLogistic);
 }
 #endif
 
@@ -718,8 +688,8 @@ int main() {
     const std::size_t p = 3;
 
     std::mt19937_64 gen(20260622ULL);
-    std::uniform_real_distribution<double> unif(-1.5, 1.5);
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::uniform_real_distribution<double> unif(-1.5, 1.5);  // Uniform on [-1.5, 1.5); E[X] = 0
+    std::uniform_real_distribution<double> u01(0.0, 1.0);    // Uniform on [0, 1); E[X] = 0.5
 
     arma::mat X(N, p);
     arma::vec y(N);

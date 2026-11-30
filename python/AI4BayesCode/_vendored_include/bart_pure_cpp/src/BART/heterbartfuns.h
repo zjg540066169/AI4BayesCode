@@ -23,6 +23,10 @@
  *  - To make it easier to compile, I move the function definitions in the separate 
  *  .cpp file to this file, and merge them with declaration.
  *
+ *  Modifications by Jungang Zou, 2026.
+ *  - heterdrawnodemu() draws the mean of a leaf that holds no observations (b = 0) from its
+ *  prior N(0, tau^2); M/b gave NaN there.
+ *
  *  These modifications comply with the terms of the GNU General Public License 
  *  version 2 (GPL-2).
  */
@@ -113,8 +117,15 @@ void hetergetsuff(tree& x, tree::tree_p l, tree::tree_p r, xinfo& xi, dinfo& di,
 }
 //--------------------------------------------------
 //draw one mu from post
+// Full conditional of the leaf mean mu, prior N(mean 0, variance tau^2), a = 1/tau^2, with
+// b = sum_i w_i and M = sum_i w_i r_i over the leaf's observations (w_i = 1/sigma_i^2, divided by
+// shards in hetergetsuff; r = di.y, the partial residual); gen.normal() ~ N(0, 1), one draw per call:
+//   b > 0:  N(mean M/(a+b), variance 1/(a+b)), E[mu] = M/(a+b);
+//   b == 0 (no observations in the leaf, after new data or a new forest are loaded; also b < 0
+//   or NaN): the prior, N(mean 0, variance 1/a), E[mu] = 0.
 double heterdrawnodemu(double b, double M, double tau, rn& gen)
 {
+   if(!(b > 0.0)) return gen.normal()/sqrt(1.0/(tau*tau));
    double muhat = M/b;
    double a = 1.0/(tau*tau);
    return (b*muhat)/(a+b) + gen.normal()/sqrt(a+b);

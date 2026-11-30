@@ -59,11 +59,10 @@ frontend-independent example -- tri-module is a SUPERSET, not a replacement.
 
 **Types**: the driver-class methods use NEUTRAL C++ types only -- `AI4BayesCode::state_map` /
 `history_map` / `arma::vec` -- which auto-convert to `Rcpp::List` / a Python dict via
-`backend_neutral.hpp`. Errors preferably use **`ai4b::stop(...)`** (backend-neutral: `ai4b::stop`
-under R, a Python exception under pybind, `std::runtime_error` standalone); a plain
-`throw std::runtime_error(...)` is also backend-safe (Rcpp and pybind both catch and convert it) and
-is what `GaussianLocationScale.cpp` itself uses. What is BANNED is a raw `ai4b::stop` or any `Rcpp::`
-/ `pybind11::` call OUTSIDE its own module block -- that breaks the standalone and Python builds.
+`backend_neutral.hpp`. Errors use **`ai4b::stop(...)`** (`backend_neutral.hpp`: `Rcpp::stop` under R,
+a C++ exception under pybind and standalone), never a bare `throw` or `Rcpp::stop`
+(`skills/stateful_interface.md` Sec.0). What is BANNED is any `Rcpp::` / `pybind11::` call OUTSIDE
+its own module block -- that breaks the standalone and Python builds.
 
 ## What this phase produces
 
@@ -123,7 +122,7 @@ blocks, and the fence copy as-is.
    the `MCMC_ENABLE_ARMA_WRAPPERS` / `ARMA_DONT_USE_WRAPPER` defines, the
    `#ifdef AI4BAYESCODE_RCPP_MODULE #include <RcppArmadillo.h> #else #include <armadillo> #endif`
    switch, then `block_sampler.hpp`, `backend_neutral.hpp`, `shared_data.hpp`, the NEW block header
-   (by its bundle path -- the compile phase puts `blocks_local/<Block>/` on `-I`), `composite_block.hpp`,
+   (by its bundle path -- the bundle root must be on `-I`, see STAGING below), `composite_block.hpp`,
    `constraints.hpp`, `kernel_control_mixin.hpp`, `rcpp_wrap.hpp`, plus `<random>` / `<cmath>` / `<cstdio>`. Other C++ libraries
    (Eigen, celerite, libgp, autodiff) are fine if the block needs them.
 4. **(optional) anonymous-namespace free functions** -- e.g. a log-density/grad closure, file-local.
@@ -132,16 +131,16 @@ blocks, and the fence copy as-is.
    core-6 + kernel-control (freeze/unfreeze/get_frozen/clear_history always; readapt_NUTS iff NUTS-family
    child) methods; neutral types only.
 6. **RCPP_MODULE block** -- `#ifdef AI4BAYESCODE_RCPP_MODULE` ... `RCPP_MODULE(<Model>_module){
-   Rcpp::class_<<Model>>("<Model>") .constructor<...>() ... .method("step", ...) ...
-   AI4BAYESCODE_BIND_KERNEL_CONTROL(<Model>); }` ... `#endif`. The macro emits the
+   Rcpp::class_<<Model>>("<Model>") .constructor<...>() ... .method("step", ...)
+   AI4BAYESCODE_BIND_GET_CURRENT(<Model>) ... AI4BAYESCODE_BIND_KERNEL_CONTROL(<Model>); }` ... `#endif`. The kernel-control macro emits the
    `freeze` / `unfreeze` / `get_frozen` / `clear_history` method lines from
    `kernel_control_mixin.hpp` -- do NOT write them by hand.
 7. **PYBIND11_MODULE block** -- `#ifdef AI4BAYESCODE_PYBIND_MODULE` ... `#include
    "AI4BayesCode/pybind_casters.hpp"` ... `PYBIND11_MODULE(<Model>, m){
    AI4BayesCode::register_ai4bayescode_types(m); pybind11::class_<<Model>>(m,"<Model>")
    .def(pybind11::init<...>())
-   ... AI4BAYESCODE_PYBIND_KERNEL_CONTROL(<Model>); }` ... `#endif`. Companion macro to
-   the Rcpp one.
+   ... AI4BAYESCODE_PYBIND_GET_CURRENT(<Model>) ... AI4BAYESCODE_PYBIND_KERNEL_CONTROL(<Model>); }` ... `#endif`. Companion macros to
+   the Rcpp ones.
 8. **`int main()`** -- `#if !defined(AI4BAYESCODE_RCPP_MODULE) && !defined(AI4BAYESCODE_PYBIND_MODULE)`
    -> simulate data from a KNOWN truth -> build the composite/block -> warmup + sample -> compute a
    posterior mean -> compare to truth (or a naive baseline) -> `printf` the result -> `return ok ? 0 : 1;`
@@ -164,14 +163,18 @@ blocks, and the fence copy as-is.
 - `if (keep_history_) impl_->set_keep_history(true);`
 - RNG discipline: separate `rng_`, `predict_rng_`, `readapt_rng_` (seed-derived, deterministic when
   seed != 0) -- copy the pattern from `GaussianLocationScale.cpp`; see system_design Sec.8.
-- Validation errors use `ai4b::stop(...)` (or a plain `throw std::runtime_error`); never a raw
-  `ai4b::stop`.
+- Validation errors use `ai4b::stop(...)`; never a bare `throw` or `Rcpp::stop`.
 
 ### `set_current` is a pure DISPATCHER (Tier A -> Tier B)
 
+Key contract (authoritative): `skills/stateful_interface.md`.
+
 `set_current(const state_map& params)` must NOT contain sampler logic. It only:
 
-1. looks up each KEY it owns in `params` (skip keys not present -- partial updates are legal),
+1. looks up each KEY it owns in `params` (skip keys not present -- partial updates are legal);
+   the body's first statement is `ai4b::warn_ignored_set_current_keys("<Model>::set_current",
+   params, {<every accepted key>})`, so any other key is ignored with ONE warning, never an error,
+   and a read-only key that `get_current()` returns is accepted and changes nothing,
 2. validates the value (e.g. a positive-constrained parameter must be `> 0` -> `ai4b::stop` on
    violation),
 3. routes the value to the corresponding Tier-B setter on the child block (e.g.
@@ -180,8 +183,8 @@ blocks, and the fence copy as-is.
 4. mirrors the pushed value back into `impl_->data().set(key,...)` so downstream reads see it.
 
 Which keys, and how they map to Tier-B setters, is the dispatch table -- that is system_design Sec.7
-(`dataflow.md`); the example just instantiates it for this one model. See the `set_current` body in
-`GaussianLocationScale.cpp` (lines ~238-256) for the canonical "find key -> validate ->
+(`dataflow.md`); the example just instantiates it for this one model. See the `set_current`
+template in `skills/stateful_interface.md` Sec.4 for the canonical "find key -> validate ->
 `jblk.set_current(cat)` -> mirror into `data`" shape.
 
 > **Foot-gun -- COPY, do not bind-by-reference, the result of `get_current()`.** `get_current()`
@@ -190,17 +193,24 @@ Which keys, and how they map to Tier-B setters, is the dispatch table -- that is
 > into a named local first (`auto s = impl_->get_current(); const arma::vec& v = s.at(key);`), or
 > copy the vector out. Same applies to any `.at(key)` on a returned-by-value container.
 
-### Optional driver-class methods (`predict_at` / `get_dag` / `get_history`)
+### Required driver-class methods (`predict_at` / `get_dag` / `get_history`)
 
-Keep them NEUTRAL-typed: `predict_at(const state_map&) -> history_map` (return changed downstream
-nodes, predict-DAG BFS -- system_design Sec.4), `get_dag` / `get_history` thin forwards. The demo
-`main()` usually does NOT need them -- a recovery demo only needs `step` + reading the current draw.
+Keep them NEUTRAL-typed: `predict_at(const state_map&)` and `predict_at(const state_map&, bool
+last_draw_only)` -> `history_map`, both arities bound (`skills/stateful_interface.md` Sec.5.1; each
+returns the computed nodes of the declared predict DAG outside the withheld set, Sec.5.3),
+`get_dag` / `get_history` thin forwards. The demo `main()` usually does NOT need them -- a
+recovery demo only needs `step` + reading the current draw.
 
 ### The two frontend module blocks + `@example` (both are REQUIRED)
 
 Write BOTH module blocks, binding the driver's core-6 state methods + kernel-control category --
-copy the exact idiom from `GaussianLocationScale.cpp` (L314-352): register both constructors
-(legacy + full), both `step` overloads, `readapt_NUTS` only if the driver has it, and
+copy the exact idiom from `GaussianLocationScale.cpp` (its RCPP_MODULE and PYBIND11_MODULE blocks;
+order and macros: `skills/stateful_interface.md` Sec.12): register both constructors
+(legacy + full), both `step` overloads, `AI4BAYESCODE_BIND_GET_CURRENT(<Model>)` /
+`AI4BAYESCODE_PYBIND_GET_CURRENT(<Model>)` for the two `get_current` overloads (never a plain
+`get_current` binding), both `predict_at` arities, `readapt_NUTS` at both arities
+iff the composite has a NUTS-family child, `get_tree` / `set_tree` / `get_tree_history` iff a
+BART-family child, and
 `AI4BAYESCODE_BIND_KERNEL_CONTROL(<Model>)` (RCPP) +
 `AI4BAYESCODE_PYBIND_KERNEL_CONTROL(<Model>)` (pybind) UNCONDITIONALLY (kernel-control is
 a universal wrapper category, interface.md Sec.1). The `PYBIND11_MODULE` block opens with
@@ -247,9 +257,10 @@ recap and let the user override, do NOT interrogate them one at a time (same pol
 
 ## STAGING + AUTOMATION (TOP RULE)
 
-Staging is the delivery GUARD, not a gate. Staging the file, all three checks, and the final move to
-`blocks_local/` happen **automatically** -- nothing gated on a "go" (same rule as `validate.md`); the
-move happens once all checks pass, then the final path is reported. A failed example is never moved.
+Staging is the delivery GUARD, not a gate. Staging the file and all three checks happen
+**automatically** -- nothing gated on a "go" (same rule as `validate.md`); the example is not
+moved here: the whole bundle is moved to `blocks_local/` at the end of SKILL once every check
+passes (`skill.md` Sec.5c), then the final path is reported. A failed example is never moved.
 
 - PROPOSE the full tri-module `<Model>.cpp` and STAGE it to the staging dir; show it for review.
 - **SMOKE (automatic):** compile the `int main()` as a plain binary -- NEITHER module macro defined;
@@ -258,21 +269,32 @@ move happens once all checks pass, then the final path is reported. A failed exa
   The cheapest end-to-end recovery check. Compile recipe = `validate.md Sec.3` minus any Rcpp/R flags.
   (Unchanged by tri-module -- the module blocks are inert without their macro.)
 - **BOTH `@example` TESTED (automatic):** because a contributed block ships for both frontends, BOTH
-  `@example` blocks must be VERIFIED, not merely written. Source the block and run each example
-  against the STAGING copy: R -> `ai4bayescode_source("<Model>.cpp")` then run the `@example:R` body;
-  Python -> `AI4BayesCode.source("<Model>.cpp")` then run the `@example:python` body. Each must load,
-  run, and return finite draws that recover the truth. Surface the command + expected runtime as you
-  START each (a heads-up, not a gate). A frontend whose toolchain is genuinely unavailable is
-  surfaced EXPLICITLY (never silently skipped) -- do not claim an untested `@example`.
-- MOVE to `blocks_local/<Block>/examples/<Model>.cpp` AUTOMATICALLY once all three (int main + both
-  `@example`) pass (optionally record the path in the manifest's OPTIONAL `Example:` field --
-  discovery also finds `examples/*.cpp` by convention).
+  `@example` blocks must be VERIFIED, not merely written. Run each `@example` body from the staged
+  `examples/` folder, with the staged bundle added to its own `source()` line (`<abs>` = the
+  absolute path of the project root):
+  R -> `ai4bayescode_source("<Model>.cpp", extra_cppflags = paste0("-I", shQuote("<abs>/.block_design_staging/<Block>")))`;
+  Python -> `AI4BayesCode.source("<Model>.cpp", extra_cppflags=["-I<abs>/.block_design_staging/<Block>"])`.
+  The `@example` text in the file keeps the plain relative call. Change the body's own `source()`
+  line and add no second call: a call without the flag triggers a rebuild that fails in R, and
+  raises `RuntimeError: A different build of '<Model>' is already loaded in this Python session`
+  in Python. Each must load, run, and return finite draws
+  that recover the truth. In the same R session, the member-function sweep of `validator.md`
+  Layer 3 R1 (`skills/stateful_interface.md`) runs on the loaded wrapper and must PASS. Surface
+  the command + expected runtime as you START each (a heads-up, not a gate). A frontend whose
+  toolchain is genuinely unavailable is surfaced EXPLICITLY (never silently skipped) -- do not
+  claim an untested `@example`.
+- Once all three (int main + both `@example`) pass, the example is left at
+  `.block_design_staging/<Block>/examples/<Model>.cpp`; the whole bundle is moved to
+  `blocks_local/<Block>/` AUTOMATICALLY at the end of SKILL (`validate.md` Sec.6, `skill.md`
+  Sec.5c) (record the path in the manifest's `Example:` field -- REQUIRED:
+  `block_catalogue/index.md` uses only this field for the example path).
 - The fuller recovery / parity / cross-chain R-hat checks live in the VALIDATE phase
   (`test_<Block>.cpp`), not here; this example is the SMOKE target plus a visible sanity recovery.
 
 ## Done-when
 
-- File present at `blocks_local/<Block>/examples/<Model>.cpp` with the GPL-3.0-or-later license header.
+- File present at `.block_design_staging/<Block>/examples/<Model>.cpp` (moved with the bundle at
+  the end of SKILL) with the GPL-3.0-or-later license header.
 - **TRI-MODULE**: fenced `int main()` + `#ifdef AI4BAYESCODE_RCPP_MODULE ... RCPP_MODULE ...` block +
   `#ifdef AI4BAYESCODE_PYBIND_MODULE ... PYBIND11_MODULE ...` block + BOTH `@example:R` and
   `@example:python`. This has no exceptions -- BART / genbart-kernel blocks are dual-module
@@ -281,7 +303,8 @@ move happens once all checks pass, then the final path is reported. A failed exa
   (no sampler logic) that mirrors into `data`; errors via `ai4b::stop`.
 - **`int main()` compiles + RUNS** as a plain binary (automatic, no "go") -- prints a recovery/smoke
   result and returns 0 on pass.
-- **BOTH `@example` VERIFIED** -- sourced + run in R AND Python (automatic), each loads and recovers.
+- **BOTH `@example` VERIFIED** -- sourced + run in R AND Python (automatic), each loads and recovers;
+  the wrapper passes the R1 member-function sweep.
 - **Posterior-predictive check present** -- `main()` draws `y_rep` and checks predicted vs observed
   (MANDATORY; the ONLY exception is a prior-only block, which checks draws against prior moments).
 - License header == **GPL-3.0-or-later** (uniform project policy for `examples/`); the

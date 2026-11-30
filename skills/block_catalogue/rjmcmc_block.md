@@ -86,8 +86,8 @@ hook, beta[j] stays at its birth-time value as long as gamma[j]=1
   is dimensionless). 4-block composite:
     1. `beta_gibbs_block(pi)` -- Exception 3 (scalar Beta-Bernoulli
        conjugate); covered by library parity test Check #15.
-    2. `nuts_block(sigma)` with Jeffreys `p(sigma) prop.to 1/sigma`.
-    3. `nuts_block(tau)` with Jeffreys `p(tau) prop.to 1/tau` +
+    2. `univariate_slice_sampling_block(sigma)` with Jeffreys `p(sigma) prop.to 1/sigma`.
+    3. `univariate_slice_sampling_block(tau)` with Jeffreys `p(tau) prop.to 1/tau` +
        k=0 fallback to half-Normal(0, 1) pin (inside the natural-
        scale log-density).
     4. `rjmcmc_block(gamma, beta)` with hand-written Gibbs
@@ -97,7 +97,8 @@ hook, beta[j] stays at its birth-time value as long as gamma[j]=1
   `gamma_init` via marginal-OLS screening
   (`gamma_init[argmax_j |X_j'y|] = 1`) guarantees k >= 1 at iter 1,
   avoiding the improper-posterior transient on tau under Jeffreys.
-  Constructor takes only `(X, y, a_pi, b_pi, seed, keep_history)` --
+  Constructor takes only `(X, y, a_pi_prior = 1.0, b_pi_prior = 1.0,
+  rng_seed = 1, keep_history = false)` --
   no hyperparameters on sigma/tau thanks to scale-invariant
   Jeffreys priors. See `skills/codegen_priors.md Sec.2a` for the variance
   prior discipline rationale and Sec.3a Class 2b for the Dirac
@@ -105,11 +106,12 @@ hook, beta[j] stays at its birth-time value as long as gamma[j]=1
 - `examples/SpikeSlabSinhBijection.cpp` -- minimal demo using
   the templated bijection path (`make_templated_bijection_1d` with
   a `sinh` forward + `asinh` inverse). Single-coefficient toy
-  model with fixed hyperparameters; the whole point is to exercise
+  model (sigma: DATA, the known noise SD; slab_sd = 5.0 and
+  pi_inclusion = 0.5: SETTINGS with defaults); the whole point is to exercise
   the custom-bijection plumbing end-to-end with a non-linear bijection that
-  the identity and library transforms cannot fit. See
-  for the multi-chain MCMC audit (rhat + posterior comparison
-  against the closed-form Bayes-factor answer).
+  the identity and library transforms cannot fit. See its standalone
+  `main()` for the one-chain posterior comparison against the
+  closed-form Bayes-factor answer.
 
 ```cpp
 rjmcmc_block_config cfg;
@@ -125,34 +127,33 @@ cfg.gamma_init        = arma::vec(p, arma::fill::zeros);
 cfg.beta_init         = arma::vec(p, arma::fill::zeros);
 ```
 
-**R-hat caveat on gamma R-hat:** similar to DirichletSparse,
-gamma[j] that are consistently 0 across chains can show
-numerical-noise R-hat (>1.05 or higher). Inspect per-component
-R-hat only on j with mean(gamma[,j]) > 0.01 (the "active subset"
--- j with any non-trivial inclusion probability). True-zero j
-should NOT contribute to the R-hat diagnostic.
+**R-hat caveat on gamma R-hat:** a gamma[j] that is 0 in every draw
+of both chains, and its beta[j], are constant columns; their R-hat is
+NA and R2 drops them (validator.md R2.f). Every other gamma[j] and
+beta[j] column is gated by R2 (R2.s).
 
 **sigma/tau cross-chain R-hat under spike-and-slab (empirical
 finding, 2026-04-20 long-chain audit):** sigma and tau's cross-
-chain R-hat is a **secondary, unreliable** diagnostic for this
-model class. Different MCMC chains settle at different valid
+chain R-hat is gated by R2 like every key (validator.md R2).
+Different MCMC chains concentrate on different valid
 gamma patterns (all with 100% true-signal recovery but possibly
 differing on false-positive nuisance inclusions); sigma and tau's
 conditional posteriors depend on which gamma pattern is active,
 so cross-chain sigma/tau R-hat stays > 1.5 even at 30k+30k chain
 length. The 2026-04-20 long-chain experiment
-(`tests_autodiff/audit_rjmcmc_longchain.R`) confirmed this is
-structural, NOT slow mixing: X6 sigma R-hat went from 1.10 at
+(`tests_autodiff/audit_rjmcmc_longchain.R`) used nuts_block sigma/tau
+(the template now samples both with univariate_slice_sampling_block):
+X6 sigma R-hat went from 1.10 at
 10k+10k to 1.73 at 30k+30k (got worse as each chain settles
 more firmly into its own local gamma mode).
 
 **Recommended spike-slab diagnostic protocol:**
-- PRIMARY: R-hat on active subset of gamma and beta (< 1.05
+- PRIMARY: R-hat on every gamma and beta column (< 1.05
   target). These DO converge with longer chains and are the
   diagnostics that reflect inference correctness.
-- SECONDARY (informational only): R-hat on sigma and tau. Treat
-  values > 1.05 as evidence of gamma multimodality, NOT a
-  sampler bug. Report but don't block on.
+- GATED: R-hat on sigma and tau, like every key (validator.md R2,
+  R2.s). Values >= 1.05 at 20k+20k FAIL R2; a multimodality exit
+  requires the evidence of validator.md Sec.0.7.
 - INCLUSION: `min_tpos` (min true-positive inclusion prob) and
   `max_fpos` (max true-negative inclusion prob) are the
   inference-level metrics that matter.

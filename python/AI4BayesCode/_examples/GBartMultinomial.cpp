@@ -96,19 +96,21 @@
 //   X_test <- matrix(runif(5 * 3L, -1.5, 1.5), 5, 3L)                  # 5 held-out rows
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(GBartMultinomial, X, as.numeric(y), 3L, 50L, seed, TRUE, TRUE),  # keep_tree, keep_history
+//       function(seed) new(GBartMultinomial, X, as.numeric(y), n_classes = 3L, rng_seed = seed,
+//                          keep_tree = TRUE, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m  <- new(GBartMultinomial, X, as.numeric(y), 3L, 50L, 42L, FALSE, TRUE)
-//   #          X,    y,  n_classes, ntrees, seed, keep_tree, keep_history
-//   m$step(2000); str(m$get_current())            # $r, $probs, $log_phi
+//   m  <- new(GBartMultinomial, X, as.numeric(y), n_classes = 3L, rng_seed = 42L,
+//             keep_tree = TRUE, keep_history = TRUE)            # ntrees 50
+//   m$step(2000); str(m$get_current())            # $r, $probs, $log_phi_aug (TRUE adds $X, $y)
 //   # ---- Posterior at new X from every stored draw: keep_tree = TRUE ----
 //   # (predict(run, list(X = Xn)) requires keep_tree = TRUE in the factory as well)
-//   mh <- new(GBartMultinomial, X, as.numeric(y), 3L, 50L, 42L, TRUE, TRUE)  # keep_tree, keep_history
+//   mh <- new(GBartMultinomial, X, as.numeric(y), n_classes = 3L, rng_seed = 42L,
+//             keep_tree = TRUE, keep_history = TRUE)
 //   mh$step(500L); mh$clear_history(); mh$step(500L)     # 500 stored draws, forests of each
 //   Xn <- cbind(seq(-1.5, 1.5, by = 0.5), 0, 0)          # 7 new points on the x1 axis
 //   pn <- mh$predict_at(list(X = Xn))                    # $r 500 x 14, $probs 500 x 21, $y_rep 500 x 7
@@ -126,18 +128,19 @@
 //   Mod = AI4BayesCode.example("GBartMultinomial")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GBartMultinomial(X, y, 3, 50, seed, True, True),  # keep_tree, keep_history
+//       lambda seed: Mod.GBartMultinomial(X, y, n_classes=3, rng_seed=seed,
+//                                         keep_tree=True, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GBartMultinomial(X, y, n_classes=3, rng_seed=42, keep_history=True)
-//   m.step(2000); print(m.get_current())            # r, probs, log_phi
+//   m = Mod.GBartMultinomial(X, y, n_classes=3, rng_seed=42, keep_tree=True, keep_history=True)
+//   m.step(2000); print(m.get_current())            # r, probs, log_phi_aug
 //   # ---- Posterior at new X from every stored draw: keep_tree=True ----
 //   # (AI4BayesCode.predict(chains, {"X": ...}) requires keep_tree=True in the factory as well)
-//   mh = Mod.GBartMultinomial(X, y, 3, 50, 42, True, True)  # keep_tree, keep_history
+//   mh = Mod.GBartMultinomial(X, y, n_classes=3, rng_seed=42, keep_tree=True, keep_history=True)
 //   mh.step(500); mh.clear_history(); mh.step(500)          # 500 stored draws, forests of each
 //   Xn = np.column_stack([np.linspace(-1.5, 1.5, 7), np.zeros(7), np.zeros(7)])  # 7 new points
 //   pn = mh.predict_at({"X": Xn.flatten(order="F")})        # r (500, 14), probs (500, 21), y_rep (500, 7)
@@ -227,6 +230,14 @@ inline void softmax_with_ref(std::size_t N, std::size_t C,
 // single get_tree()/set_tree() round-trip string.
 const char* const kTreeSep = "\n===GBARTCLASS===\n";
 
+// true when a and b have the same length and equal elements (exact compare).
+inline bool same_values(const arma::vec& a, const arma::vec& b) {
+    if (a.n_elem != b.n_elem) return false;
+    for (arma::uword i = 0; i < a.n_elem; ++i)
+        if (!(a[i] == b[i])) return false;
+    return true;
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -288,6 +299,7 @@ public:
 
         const std::size_t N = static_cast<std::size_t>(X.n_rows);
         x_ncol_ = static_cast<std::size_t>(X.n_cols);
+        N_      = N;
 
         // ---- Install fixed data and initial parameter values --------
         impl_->data().set("y", y);
@@ -342,8 +354,8 @@ public:
         impl_->data().declare_predict_edges("probs", { "y_rep" });
         // r = (r_1, ..., r_{C-1}) flattened column-major (N x (C-1)), the
         // name get_current() and predict_at use for the class predictors
-        // together. A predict-DAG node of its own, computed at predict time
-        // only (no invalidation).
+        // together. A predict-DAG node of its own, recomputed with probs
+        // after the last class forest updates (declare_invalidates below).
         impl_->data().set("r", arma::vec(N * (C_ - 1), arma::fill::zeros));
         {
             const std::size_t C_r = C_;
@@ -386,13 +398,14 @@ public:
                 softmax_with_ref(N_here, C_cap, ptrs, probs);
                 return probs;
             });
-        // probs is recomputed after the last class forest r_{C-1} updates.
-        // The forests update in the order r_1, ..., r_{C-1} in every sweep
-        // (a genbart_block cannot be frozen) and no block uses probs, so at
-        // the end of each sweep the shared value is the softmax of the
-        // current r_1, ..., r_{C-1}; set_tree and set_current(X) write r_j
-        // of every forest, the last of them r_{C-1}.
-        impl_->data().declare_invalidates(r_key(C_ - 1), {"probs"});
+        // probs and r are recomputed after the last class forest r_{C-1}
+        // updates. The forests update in the order r_1, ..., r_{C-1} in
+        // every sweep (a genbart_block cannot be frozen) and no block uses
+        // probs or r, so at the end of each sweep the shared values are the
+        // softmax and the stack of the current r_1, ..., r_{C-1};
+        // set_tree and set_current(X) write r_j of every forest, the last
+        // of them r_{C-1}. get_current() reads both from the shared data.
+        impl_->data().declare_invalidates(r_key(C_ - 1), {"probs", "r"});
 
         // Stochastic refresher: y_rep[i] ~ Categorical(probs[i, :]).
         impl_->data().register_stochastic_refresher(
@@ -401,7 +414,7 @@ public:
                     std::mt19937_64& rng) {
                 const arma::vec& probs = d.get("probs");
                 const std::size_t N_here = probs.n_elem / C_cap;
-                std::uniform_real_distribution<double> unif(0.0, 1.0);
+                std::uniform_real_distribution<double> unif(0.0, 1.0);  // Uniform on [0, 1); E[X] = 0.5
                 arma::vec yrep(N_here);
                 for (std::size_t i = 0; i < N_here; ++i) {
                     const double u = unif(rng);
@@ -469,40 +482,35 @@ public:
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
-    // Current draw. Backend-neutral state_map:
+    // Current draw, from the shared data. Backend-neutral state_map:
     //   r       : flattened column-major N x (C-1) matrix of r_j at the
     //             training inputs (length N*(C-1)).
     //   probs   : flattened per-observation N x C probabilities
     //             (probs[i*C + j], col 0 = reference) -- same layout the
     //             refresher / predict_at use.
-    //   log_phi : length-N log augmentation variable.
+    //   log_phi_aug : length-N log augmentation variable, under the name of
+    //             its block (also its get_history() and freeze() name).
     // The per-class serialized BART forests are NOT numeric state; they
     // are reachable separately via get_tree() (a single string holding
     // all C-1 forests, separated by a sentinel) round-tripping through
     // set_tree().
     AI4BayesCode::state_map get_current() const {
-        const std::size_t N = impl_->data().get("y").n_elem;
-
-        // r flattened column-major (N x (C-1)).
-        arma::vec r_flat(N * (C_ - 1));
-        for (std::size_t j = 0; j < C_ - 1; ++j) {
-            const arma::vec& rj = impl_->data().get(r_key(j + 1));
-            for (std::size_t i = 0; i < N; ++i) {
-                r_flat[j * N + i] = rj[i];
-            }
-        }
-
-        std::vector<const arma::vec*> ptrs(C_ - 1);
-        for (std::size_t j = 0; j < C_ - 1; ++j) {
-            ptrs[j] = &impl_->data().get(r_key(j + 1));
-        }
-        arma::vec probs;
-        softmax_with_ref(N, C_, ptrs, probs);
-
         AI4BayesCode::state_map out;
-        out["r"]       = std::move(r_flat);
-        out["probs"]   = std::move(probs);
-        out["log_phi"] = impl_->data().get("log_phi_aug");
+        out["r"]           = impl_->data().get("r");
+        out["probs"]       = impl_->data().get("probs");
+        out["log_phi_aug"] = impl_->data().get("log_phi_aug");
+        return out;
+    }
+
+    // include_data = true: get_current() plus the DATA keys under their
+    // constructor names, in the encoding set_current takes: X (N x p,
+    // flattened column-major) and y (length N, labels in {0, ..., C-1}).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
         return out;
     }
 
@@ -525,7 +533,7 @@ public:
     // previously obtained from get_tree(). Sets shared_data r_j and probs
     // from the restored forests. If a forest of the snapshot is rejected,
     // the forests already replaced get their previous trees back before the
-    // error propagates, and r_j and probs are set from the forests: each
+    // error is raised, and r_j and probs are set from the forests: each
     // forest's fit is recomputed from its trees, so it equals the fit
     // before the call up to rounding.
     void set_tree(const std::string& tree_s) {
@@ -551,65 +559,111 @@ public:
         for (std::size_t j = 0; j < C_ - 1; ++j)
             old[j] = dynamic_cast<genbart_block&>(impl_->child(1 + j)).get_tree();
         std::size_t j = 0;
+        bool rejected = false;
+        std::string reason;
         try {
             for (; j < C_ - 1; ++j)
                 dynamic_cast<genbart_block&>(impl_->child(1 + j)).set_tree(parts[j]);
-        } catch (...) {
+        } catch (const std::exception& e) {
+            rejected = true;
+            reason   = e.what();
+        }
+        if (rejected) {
             for (std::size_t k = 0; k < j; ++k)
                 dynamic_cast<genbart_block&>(impl_->child(1 + k)).set_tree(old[k]);
             if (j > 0)
                 for (std::size_t k = 0; k < C_ - 1; ++k) impl_->sync_child(1 + k);
-            throw;
+            ai4b::stop("GBartMultinomial::set_tree: forest " + std::to_string(j + 1) +
+                       " of the snapshot was rejected; the forests are unchanged. " +
+                       reason);
         }
         for (std::size_t k = 0; k < C_ - 1; ++k) impl_->sync_child(1 + k);
     }
 
-    // Update parameters / data inputs from an outer sampler. Supported
-    // keys (any subset; order independent):
-    //   y : length-N vector in {0,...,C-1}. Recomputes the u_j indicators
-    //       and pushes them into the aug block and each genbart child.
-    //   X : FLATTENED column-major N x p matrix (length N*p). Replaces the
-    //       design matrix for all C-1 forests (row + column count must
-    //       match construction).
-    // r / probs / log_phi are read-only outputs; silently ignored on
-    // input so that round-trip set_current(get_current()) is supported per
-    // system_design.md Sec.7 / Sec.16. Use set_tree(...) for forest restoration.
+    // Write parameters / data inputs (any subset of the keys below, in any
+    // order):
+    //   log_phi_aug : parameter, the length-N log augmentation variable of
+    //       block "log_phi_aug" (finite); written to the block and the
+    //       shared data. The block redraws it in every sweep unless frozen.
+    //   y : DATA, length-N labels in {0,...,C-1}. Recomputes the u_j
+    //       indicators and pushes them into the aug block and each genbart
+    //       child.
+    //   X : DATA, the N x p design flattened column-major (length N * p).
+    //       Replaces the design matrix of all C-1 forests; the forests are
+    //       kept and r_j is recomputed at the new X.
+    //   N is fixed: genBART keeps the number of observations, so another
+    //   length raises an error (construct a new model to change N or p).
+    //   r, probs : read-only keys of get_current() (the forest fits and
+    //       their softmax); accepted, no state change. set_tree() restores
+    //       the forests.
+    //   n_classes : STRUCTURE, fixed at construction; ignored like any
+    //       other key, with one warning.
+    // Every key is checked before the first write; a value equal to the
+    // stored one is not written, so r_j, r and probs stay bit-identical; no
+    // history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("GBartMultinomial::set_current", params,
+            {"log_phi_aug",   // parameter
+             "r", "probs",    // read-only keys of get_current()
+             "X", "y"});      // DATA, constructor names
         auto* aug_blk =
             dynamic_cast<poisson_multinomial_aug_block*>(&impl_->child(0));
 
+        const auto end  = params.end();
         const auto it_y = params.find("y");
         const auto it_X = params.find("X");
-        const bool has_y = it_y != params.end();
-        const bool has_X = it_X != params.end();
-        const std::size_t N =
-            static_cast<std::size_t>(impl_->data().get("y").n_elem);
+        const auto it_l = params.find("log_phi_aug");
 
-        // X is checked before y is written, so a call that throws on X
-        // leaves the state unchanged. Each forest has N rows.
-        arma::mat X_new;
-        if (has_X) {
+        // Validate every key; nothing is written before this block ends.
+        if (it_X != end) {
             const arma::vec& x_flat = it_X->second;
-            if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-                ai4b::stop("GBartMultinomial::set_current: flattened X "
-                           "length %d is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)x_ncol_);
+            if (x_flat.n_elem != N_ * x_ncol_)
+                ai4b::stop("GBartMultinomial::set_current: X has %d elements, "
+                           "expected N * p = %d * %d (genBART keeps N fixed; "
+                           "construct a new model to change N or p)",
+                           (int)x_flat.n_elem, (int)N_, (int)x_ncol_);
+            if (!x_flat.is_finite())
+                ai4b::stop("GBartMultinomial::set_current: X must be finite");
+        }
+        if (it_y != end) {
+            const arma::vec& y_new = it_y->second;
+            if (y_new.n_elem != N_)
+                ai4b::stop("GBartMultinomial::set_current: y has length %d, "
+                           "expected N = %d (genBART keeps N fixed; construct a "
+                           "new model to change N)", (int)y_new.n_elem, (int)N_);
+            for (std::size_t i = 0; i < y_new.n_elem; ++i) {
+                const double yi = y_new[i];
+                if (!(yi >= 0.0) || !(yi <= static_cast<double>(C_ - 1))
+                    || yi != std::floor(yi))
+                    ai4b::stop("GBartMultinomial::set_current: y[%d] = %g; must "
+                               "be an integer in {0, ..., %d}",
+                               (int)i, yi, (int)(C_ - 1));
             }
-            const std::size_t n_new = x_flat.n_elem / x_ncol_;
-            if (n_new != N) {
-                ai4b::stop("GBartMultinomial::set_current: X has %d rows "
-                           "but N = %d", (int)n_new, (int)N);
-            }
-            X_new = arma::reshape(x_flat, n_new, x_ncol_);
+        }
+        if (it_l != end) {
+            const arma::vec& l_new = it_l->second;
+            if (l_new.n_elem != N_)
+                ai4b::stop("GBartMultinomial::set_current: log_phi_aug has length "
+                           "%d, expected N = %d", (int)l_new.n_elem, (int)N_);
+            if (!l_new.is_finite())
+                ai4b::stop("GBartMultinomial::set_current: log_phi_aug must be finite");
         }
 
-        if (has_y) {
+        // A value equal to the stored one is not written.
+        const bool new_X = it_X != end && !same_values(it_X->second, impl_->data().get("X"));
+        const bool new_y = it_y != end && !same_values(it_y->second, impl_->data().get("y"));
+        const bool new_l = it_l != end &&
+                           !same_values(it_l->second, impl_->data().get("log_phi_aug"));
+
+        if (new_l) {
+            aug_blk->set_current(it_l->second);
+            // log_phi_aug (and the unchanged u_j) of the aug block in the
+            // shared data.
+            impl_->sync_child(0);
+        }
+
+        if (new_y) {
             const arma::vec& y_new = it_y->second;
-            if (y_new.n_elem != N) {
-                ai4b::stop("GBartMultinomial::set_current: y length %d "
-                           "does not match N = %d",
-                           (int)y_new.n_elem, (int)N);
-            }
             aug_blk->set_y(y_new);
             impl_->data().set("y", y_new);
             // Recompute u_j indicators and push to each genbart_block's Y.
@@ -625,13 +679,15 @@ public:
             }
         }
 
-        if (has_X) {
+        if (new_X) {
+            const arma::mat X_new = arma::reshape(it_X->second, N_, x_ncol_);
             for (std::size_t j = 0; j < C_ - 1; ++j) {
                 auto* g = dynamic_cast<genbart_block*>(&impl_->child(1 + j));
                 g->set_X(X_new);
             }
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-            // r_j of each forest at the new X, and probs, in the shared data.
+            impl_->data().set("X", it_X->second);
+            // r_j of each forest at the new X, and probs and r, in the
+            // shared data.
             for (std::size_t j = 0; j < C_ - 1; ++j) impl_->sync_child(1 + j);
         }
     }
@@ -664,38 +720,35 @@ public:
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
 
-    // Predict at new data. Takes a state_map with optional key "X"
-    // (flattened column-major N_new x p matrix). Returns a history_map.
+    // Predict at new data. Takes a state_map with optional key "X", the
+    // declared data input: the N_new x p design flattened column-major
+    // (length N_new * p); omitted, the training X is used. Any other key is
+    // ignored with one warning. Returns a history_map.
     //
     // Every call returns r_1, ..., r_{C-1} (one class predictor each), r,
     // probs and y_rep:
-    //   * keep_history = FALSE (or last_draw_only = TRUE), X supplied:
-    //       r_j   : 1 x N_new, r_j(X_new) from the current forest of class j
-    //       r     : 1 x (N_new*(C-1)) flattened column-major r_j(X_new)
-    //       probs : 1 x (N_new*C)     flattened-per-observation probs
-    //       y_rep : 1 x N_new; y_rep_i ~ Categorical(probs[i, ])
-    //   * keep_history = FALSE, empty map:
-    //       r_j, r, probs : the current values at training X
-    //       y_rep : 1 x N_train posterior-predictive draw
-    //   * keep_history = TRUE, empty map: one row per stored draw d, from
-    //       the stored r_{j,d}: r_j, r, probs = softmax(0, r_{1,d}, ...,
-    //       r_{C-1,d}) and y_rep ~ Categorical(probs_d[i, ]).
-    //   * keep_history = TRUE, X supplied: one row per stored draw d.
-    //       r_j   : n_draws x N_new; r_{j,d}(X_new)
-    //       r     : n_draws x (N_new*(C-1)); r_{j,d} = the forest of class j
-    //               stored at sweep d evaluated at X_new
-    //               (genbart_block::predict_history; the augmentation offset
-    //               log_phi is not part of r_j), same layout as above
-    //       probs : n_draws x (N_new*C); softmax(0, r_{1,d}, ..., r_{C-1,d})
-    //               per point (reference class 0), same layout as above
-    //       y_rep : n_draws x N_new; y_rep_{d,i} ~ Categorical(probs_d[i, ])
-    //       With more than one stored draw this requires keep_tree = TRUE
-    //       (the forests of the stored draws are stored only then); without
-    //       it the call raises an error. With keep_tree = FALSE and at most
-    //       one stored draw, the one row comes from the current forests.
-    //
-    // Uses predict_rng_ (const-preserving, persistent, seeded at
-    // construction). Does NOT modify MCMC state in any mode.
+    //   r_j   : N_new columns, class j's forest at X
+    //   r     : N_new*(C-1) columns, r_j flattened column-major
+    //   probs : N_new*C columns, softmax(0, r_1, ..., r_{C-1}) per point
+    //           (reference class 0), flattened per observation
+    //   y_rep : N_new columns; y_rep_i ~ Categorical(probs[i, ])
+    //   * keep_history = FALSE (or last_draw_only = TRUE): one row from the
+    //       current draw; r_j = the current r_j at the training X, or the
+    //       current forest of class j evaluated at the supplied X.
+    //   * keep_history = TRUE: one row per stored draw d; r_{j,d} = the
+    //       stored r_j of draw d at the training X, or the forest of class
+    //       j stored at sweep d evaluated at the supplied X
+    //       (genbart_block::predict_history; the augmentation offset log_phi
+    //       is not part of r_j). At a supplied X with more than one stored
+    //       draw this requires keep_tree = TRUE (the forests of the stored
+    //       draws are stored only then); without it the call raises an
+    //       error. With keep_tree = FALSE and at most one stored draw, the
+    //       one row comes from the current forests.
+    // For each row, X and the forest nodes r_1, ..., r_{C-1} (Ruling A: a
+    // forest is installed per draw) go into a replaced context, and
+    // impl_->predict_at computes r, probs and y_rep with the registered
+    // refreshers. Uses predict_rng_ (const-preserving, persistent, seeded
+    // at construction). Does NOT modify MCMC state in any mode.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -709,133 +762,43 @@ public:
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("GBartMultinomial::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        const bool has_X = new_data.find("X") != new_data.end();
-        for (const auto& kv : new_data) {
-            if (kv.first != "X") {
-                ai4b::stop("GBartMultinomial::predict_at: unknown key "
-                           "'%s'. Valid keys: 'X' (flattened column-major "
-                           "N_new x p) or empty map for posterior "
-                           "predictive at training X.",
-                           kv.first.c_str());
-            }
-        }
-
-        if (!has_X) {
-            // ---- Empty-map prediction ----------------------------------
-            if (use_history) {
-                // History mode: pull each class's r history (block names
-                // "r_1", ..., "r_{C-1}"), softmax to probs (ref f^(0)=1),
-                // sample categorical y_rep per draw.
-                AI4BayesCode::history_map hist = impl_->get_history();
-                std::vector<arma::mat> r_class_hist;
-                r_class_hist.reserve(C_ - 1);
-                for (std::size_t j = 1; j < C_; ++j) {
-                    auto it = hist.find(std::string("r_") +
-                                        std::to_string(j));
-                    if (it == hist.end()) {
-                        ai4b::stop("GBartMultinomial::predict_at: "
-                                   "keep_history requires r_%d history "
-                                   "(missing).", (int)j);
-                    }
-                    r_class_hist.push_back(it->second);
-                }
-                const std::size_t n_draws = r_class_hist[0].n_rows;
-                const std::size_t N_local = r_class_hist[0].n_cols;
-                std::uniform_real_distribution<double> unif(0.0, 1.0);
-                arma::mat yrep_mat(n_draws, N_local);
-                arma::mat r_mat(n_draws, N_local * (C_ - 1));
-                arma::mat probs_mat(n_draws, N_local * C_);
-                for (std::size_t j = 0; j + 1 < C_; ++j)
-                    r_mat.cols(j * N_local, (j + 1) * N_local - 1) = r_class_hist[j];
-                for (std::size_t d = 0; d < n_draws; ++d) {
-                    for (std::size_t i = 0; i < N_local; ++i) {
-                        // Softmax over (ref f^(0)=1, r_1..r_{C-1}), class
-                        // index 0 = reference (r = 0). Same convention as
-                        // softmax_with_ref / the refresher.
-                        double max_r = 0.0;
-                        for (std::size_t c = 0; c + 1 < C_; ++c)
-                            max_r = std::max(max_r,
-                                             r_class_hist[c](d, i));
-                        std::vector<double> probs_i(C_);
-                        double denom = std::exp(0.0 - max_r);  // ref
-                        probs_i[0] = std::exp(0.0 - max_r);
-                        for (std::size_t c = 0; c + 1 < C_; ++c) {
-                            probs_i[c + 1] =
-                                std::exp(r_class_hist[c](d, i) - max_r);
-                            denom += probs_i[c + 1];
-                        }
-                        for (std::size_t c = 0; c < C_; ++c)
-                            probs_mat(d, i * C_ + c) = probs_i[c] / denom;
-                        const double u = unif(predict_rng_);
-                        double acc = 0.0;
-                        std::size_t chosen = C_ - 1;
-                        for (std::size_t c = 0; c < C_; ++c) {
-                            acc += probs_i[c] / denom;
-                            if (u < acc) { chosen = c; break; }
-                        }
-                        yrep_mat(d, i) = static_cast<double>(chosen);
-                    }
-                }
-                AI4BayesCode::history_map out;
-                for (std::size_t j = 0; j + 1 < C_; ++j)
-                    out.emplace(r_key(j + 1), r_class_hist[j]);
-                out.emplace("r",     std::move(r_mat));
-                out.emplace("probs", std::move(probs_mat));
-                out.emplace("y_rep", std::move(yrep_mat));
-                return out;
-            }
-
-            // Stateful mode: y_rep from the current draw, with the current
-            // r_j, r and probs (probs kept current by declare_invalidates).
-            const block_context empty;
-            block_context result = impl_->predict_at(empty, predict_rng_);
-            AI4BayesCode::history_map out;
-            {
-                const std::size_t N_local = impl_->data().get(r_key(1)).n_elem;
-                arma::mat r_mat(1, N_local * (C_ - 1));
-                for (std::size_t j = 0; j + 1 < C_; ++j) {
-                    const arma::vec& rj = impl_->data().get(r_key(j + 1));
-                    for (std::size_t i = 0; i < N_local; ++i)
-                        r_mat(0, j * N_local + i) = rj[i];
-                    out.emplace(r_key(j + 1), arma::mat(rj.t()));
-                }
-                out.emplace("r", std::move(r_mat));
-                out.emplace("probs", arma::mat(impl_->data().get("probs").t()));
-            }
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t i = 0; i < kv.second.n_elem; ++i)
-                    m(0, i) = kv.second[i];
-                out.emplace(kv.first, std::move(m));
-            }
-            return out;
-        }
-
-        // ---- New-X prediction --------------------------------------
-        const arma::vec& x_flat = new_data.at("X");
-        if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-            ai4b::stop("GBartMultinomial::predict_at: flattened X length "
-                       "%d is not a multiple of p = %d",
+        // Data input X: the supplied value, else the training value.
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_flat.n_elem == 0 || (x_flat.n_elem % x_ncol_) != 0) {
+            ai4b::stop("GBartMultinomial::predict_at: X has %d elements, not a "
+                       "positive multiple of p = %d",
                        (int)x_flat.n_elem, (int)x_ncol_);
         }
         const std::size_t N_new = x_flat.n_elem / x_ncol_;
-        arma::mat X_new = arma::reshape(x_flat, N_new, x_ncol_);
 
-        if (use_history) {
-            // History mode: one row per stored draw d, computed from the C-1
-            // class forests stored at sweep d.
-            // r_hist[j](d, i): forest of class j + 1 stored at sweep d, at
-            // row i of X_new.
-            std::vector<arma::mat> r_hist(C_ - 1);
+        // The forest nodes r_1, ..., r_{C-1}: r_draws[j](d, i) is class
+        // j + 1 at row i of X in draw d.
+        std::vector<arma::mat> r_draws(C_ - 1);
+        if (!use_history) {
             for (std::size_t j = 0; j < C_ - 1; ++j) {
                 auto& g = dynamic_cast<genbart_block&>(impl_->child(1 + j));
-                r_hist[j] = g.predict_history(X_new);
+                r_draws[j] = has_X
+                    ? arma::mat(g.predict_r(arma::reshape(x_flat, N_new, x_ncol_)).t())
+                    : arma::mat(impl_->data().get(r_key(j + 1)).t());
             }
-            const std::size_t n_draws = r_hist[0].n_rows;
+        } else if (!has_X) {
+            const AI4BayesCode::history_map hist = impl_->get_history();
+            for (std::size_t j = 0; j < C_ - 1; ++j)
+                r_draws[j] = hist.at(r_key(j + 1));        // n_draws x N
+        } else {
             for (std::size_t j = 0; j < C_ - 1; ++j) {
                 auto& g = dynamic_cast<genbart_block&>(impl_->child(1 + j));
-                if (r_hist[j].n_rows != n_draws || g.history_size() != n_draws) {
+                r_draws[j] = g.predict_history(arma::reshape(x_flat, N_new, x_ncol_));
+            }
+            const std::size_t n_rows = r_draws[0].n_rows;
+            for (std::size_t j = 0; j < C_ - 1; ++j) {
+                auto& g = dynamic_cast<genbart_block&>(impl_->child(1 + j));
+                if (r_draws[j].n_rows != n_rows || g.history_size() != n_rows) {
                     // The forests are stored only with keep_tree = TRUE;
                     // without them predict_history returns one row (the
                     // current forest), which differs from the number of
@@ -852,91 +815,34 @@ public:
                     ai4b::stop("GBartMultinomial::predict_at: inconsistent "
                                "history sizes (forests of r_1=%d, forests of "
                                "r_%d=%d, r_%d=%d)",
-                               (int)n_draws, (int)(j + 1),
-                               (int)r_hist[j].n_rows, (int)(j + 1),
+                               (int)n_rows, (int)(j + 1),
+                               (int)r_draws[j].n_rows, (int)(j + 1),
                                (int)g.history_size());
                 }
             }
-            arma::mat r_mat(n_draws, N_new * (C_ - 1));
-            arma::mat probs_mat(n_draws, N_new * C_);
-            arma::mat yrep_mat(n_draws, N_new);
-            std::uniform_real_distribution<double> unif(0.0, 1.0);
-            std::vector<arma::vec> r_d(C_ - 1);
-            std::vector<const arma::vec*> ptrs(C_ - 1);
-            arma::vec probs;
-            for (std::size_t d = 0; d < n_draws; ++d) {
-                for (std::size_t j = 0; j < C_ - 1; ++j) {
-                    r_d[j] = r_hist[j].row(d).t();
-                    ptrs[j] = &r_d[j];
-                    for (std::size_t i = 0; i < N_new; ++i)
-                        r_mat(d, j * N_new + i) = r_d[j][i];
-                }
-                // Same softmax and categorical draw as the "probs" and
-                // "y_rep" refreshers.
-                softmax_with_ref(N_new, C_, ptrs, probs);
-                for (std::size_t k = 0; k < probs.n_elem; ++k)
-                    probs_mat(d, k) = probs[k];
-                for (std::size_t i = 0; i < N_new; ++i) {
-                    const double u = unif(predict_rng_);
-                    double acc = 0.0;
-                    std::size_t chosen = C_ - 1;
-                    for (std::size_t c = 0; c < C_; ++c) {
-                        acc += probs[i * C_ + c];
-                        if (u < acc) { chosen = c; break; }
-                    }
-                    yrep_mat(d, i) = static_cast<double>(chosen);
-                }
-            }
-            AI4BayesCode::history_map out;
-            for (std::size_t j = 0; j < C_ - 1; ++j)
-                out.emplace(r_key(j + 1), std::move(r_hist[j]));
-            out.emplace("r",     std::move(r_mat));
-            out.emplace("probs", std::move(probs_mat));
-            out.emplace("y_rep", std::move(yrep_mat));
-            return out;
         }
 
-        std::vector<arma::vec> r_new(C_ - 1);
-        for (std::size_t j = 0; j < C_ - 1; ++j) {
-            auto& g = dynamic_cast<genbart_block&>(impl_->child(1 + j));
-            r_new[j] = g.predict_r(X_new);
-        }
-        std::vector<const arma::vec*> ptrs(C_ - 1);
-        for (std::size_t j = 0; j < C_ - 1; ++j) ptrs[j] = &r_new[j];
-        arma::vec probs;
-        softmax_with_ref(N_new, C_, ptrs, probs);
-
-        // r flattened column-major (N_new x (C-1)).
-        arma::mat r_mat(1, N_new * (C_ - 1));
-        for (std::size_t j = 0; j < C_ - 1; ++j) {
-            for (std::size_t i = 0; i < N_new; ++i) {
-                r_mat(0, j * N_new + i) = r_new[j][i];
-            }
-        }
-        arma::mat probs_mat(1, probs.n_elem);
-        for (std::size_t i = 0; i < probs.n_elem; ++i)
-            probs_mat(0, i) = probs[i];
-        // y_rep_i ~ Categorical(probs[i, ]): the draw of the "y_rep"
-        // refresher.
-        arma::mat yrep_mat(1, N_new);
-        std::uniform_real_distribution<double> unif(0.0, 1.0);
-        for (std::size_t i = 0; i < N_new; ++i) {
-            const double u = unif(predict_rng_);
-            double acc = 0.0;
-            std::size_t chosen = C_ - 1;
-            for (std::size_t c = 0; c < C_; ++c) {
-                acc += probs[i * C_ + c];
-                if (u < acc) { chosen = c; break; }
-            }
-            yrep_mat(0, i) = static_cast<double>(chosen);
-        }
-
+        // One impl_->predict_at call per row: X and r_1, ..., r_{C-1}
+        // installed, r, probs and y_rep computed by the refreshers; r_j is
+        // added to the output, since impl_->predict_at returns no key of
+        // the replaced context.
+        const arma::uword n_draws = r_draws[0].n_rows;
         AI4BayesCode::history_map out;
-        for (std::size_t j = 0; j < C_ - 1; ++j)
-            out.emplace(r_key(j + 1), arma::mat(r_new[j].t()));
-        out.emplace("r", std::move(r_mat));
-        out.emplace("probs", std::move(probs_mat));
-        out.emplace("y_rep", std::move(yrep_mat));
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["X"] = x_flat;
+            for (std::size_t j = 0; j < C_ - 1; ++j)
+                replaced[r_key(j + 1)] = arma::vec(r_draws[j].row(d).t());
+            block_context res = impl_->predict_at(replaced, predict_rng_);
+            for (std::size_t j = 0; j < C_ - 1; ++j)
+                res[r_key(j + 1)] = replaced[r_key(j + 1)];
+            for (const auto& kv : res) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
+        }
         return out;
     }
 
@@ -967,6 +873,7 @@ private:
     std::vector<std::unique_ptr<genbart::likelihood>> lik_pool_; // C-1 entries
     std::size_t                                       C_;
     std::size_t                                       x_ncol_ = 0;
+    std::size_t                                       N_      = 0;   // fixed: genBART keeps N
     bool                                              keep_tree_    = false;
     bool                                              keep_history_ = false;
 };
@@ -994,29 +901,31 @@ RCPP_MODULE(GBartMultinomial_module) {
         .method("step", (void (GBartMultinomial::*)())    &GBartMultinomial::step, "Run one sweep.")
         .method("step", (void (GBartMultinomial::*)(int)) &GBartMultinomial::step,
                 "Run n Gibbs sweeps.")
-        .method("get_current", &GBartMultinomial::get_current,
-                "Return the current draw as a named list with $r "
-                "(flattened N x (C-1)), $probs (flattened N x C), and "
-                "$log_phi. Forests are available via get_tree().")
-        .method("get_tree",    &GBartMultinomial::get_tree,
-                "Return all C-1 serialized BART forests joined into one "
-                "string (round-trips through set_tree()).")
-        .method("set_tree",    &GBartMultinomial::set_tree,
-                "Restore the C-1 BART forests from a serialized snapshot "
-                "string previously obtained from get_tree().")
+        AI4BAYESCODE_BIND_GET_CURRENT(GBartMultinomial)
         .method("set_current", &GBartMultinomial::set_current,
-                "Overwrite y and/or X from a named list. Supported keys: "
-                "y, X (flattened column-major N x p). r/probs/log_phi are "
-                "read-only.")
+                "Write any subset of the keys from a named list. Parameter: "
+                "log_phi_aug (length-N log augmentation variable of the "
+                "block of that name, finite; redrawn in every sweep unless "
+                "the block is frozen). DATA: X (the N x p design, flattened "
+                "column-major, length N * p) and y (length-N labels in "
+                "{0, ..., n_classes - 1}). N is fixed (genBART keeps the "
+                "number of observations): another length raises an error; "
+                "construct a new model to change N or p. Read-only keys of "
+                "get_current(): r (forest fits at the training X, flattened "
+                "N x (C-1)) and probs (their softmax, flattened N x C); "
+                "accepted, no state change; set_tree() restores the forests. "
+                "STRUCTURE: n_classes, fixed at construction. Any other key "
+                "is ignored with one warning. A value equal to the stored "
+                "one is not written; no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartMultinomial::*)(Rcpp::List) const)
                     &GBartMultinomial::predict_at_r,
-                "Predict at new data. Pass list(X = as.vector(X_new)) "
-                "(flattened column-major) or an empty list for posterior "
-                "predictive at training X. keep_history = TRUE: one row per "
-                "stored draw (at new X r, probs and y_rep, which requires "
-                "keep_tree = TRUE when more than one draw is stored). Const, "
-                "no state mutation.")
+                "Predict at new data. Pass list(X = X_new) (an N_new x p "
+                "matrix, or flattened column-major) or an empty list for the "
+                "training X. keep_history = TRUE: one row per stored draw "
+                "(at new X this requires keep_tree = TRUE when more than one "
+                "draw is stored). Any other key is ignored with one warning. "
+                "Const, no state mutation.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartMultinomial::*)(Rcpp::List, bool) const)
                     &GBartMultinomial::predict_at_r,
@@ -1027,6 +936,12 @@ RCPP_MODULE(GBartMultinomial_module) {
         .method("get_history", &GBartMultinomial::get_history,
                 "Return the history as a named list of matrices "
                 "(log_phi_aug, r_1..r_{C-1}, each n_draws x N).")
+        .method("get_tree",    &GBartMultinomial::get_tree,
+                "Return all C-1 serialized BART forests joined into one "
+                "string (round-trips through set_tree()).")
+        .method("set_tree",    &GBartMultinomial::set_tree,
+                "Restore the C-1 BART forests from a serialized snapshot "
+                "string previously obtained from get_tree().")
         .method("get_tree_history", &GBartMultinomial::get_tree_history,
                 "Return per-class serialized BART forests (latest per "
                 "class, or per-draw when keep_tree=TRUE).")
@@ -1053,9 +968,7 @@ PYBIND11_MODULE(GBartMultinomial, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (GBartMultinomial::*)())    &GBartMultinomial::step, "Run one sweep.")
         .def("step", (void (GBartMultinomial::*)(int)) &GBartMultinomial::step, pybind11::arg("n_steps"))
-        .def("get_current",      &GBartMultinomial::get_current)
-        .def("get_tree",         &GBartMultinomial::get_tree)
-        .def("set_tree",         &GBartMultinomial::set_tree, pybind11::arg("tree_s"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GBartMultinomial)
         .def("set_current",      &GBartMultinomial::set_current, pybind11::arg("params"))
         .def("predict_at",
              &GBartMultinomial::predict_at_py,
@@ -1063,6 +976,8 @@ PYBIND11_MODULE(GBartMultinomial, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",          &GBartMultinomial::get_dag)
         .def("get_history",      &GBartMultinomial::get_history)
+        .def("get_tree",         &GBartMultinomial::get_tree)
+        .def("set_tree",         &GBartMultinomial::set_tree, pybind11::arg("tree_s"))
         .def("get_tree_history", &GBartMultinomial::get_tree_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GBartMultinomial);
 }
@@ -1088,8 +1003,8 @@ int main() {
     const std::size_t C = 3;
 
     std::mt19937_64 gen(20260622ULL);
-    std::uniform_real_distribution<double> unif(-1.5, 1.5);
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::uniform_real_distribution<double> unif(-1.5, 1.5);  // Uniform on [-1.5, 1.5); E[X] = 0
+    std::uniform_real_distribution<double> u01(0.0, 1.0);    // Uniform on [0, 1); E[X] = 0.5
 
     arma::mat X(N, p);
     arma::vec y(N);
@@ -1130,7 +1045,7 @@ int main() {
         model.step(1);
         const auto gc = model.get_current();          // copy (avoids dangling ref)
         const arma::vec& probs = gc.at("probs");      // key from get_current()
-        const arma::vec& log_phi = gc.at("log_phi");  // key from get_current()
+        const arma::vec& log_phi = gc.at("log_phi_aug");  // key from get_current()
         probs_sum += probs;
         log_phi_check += log_phi[0];
     }

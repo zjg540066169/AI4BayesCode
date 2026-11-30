@@ -22,9 +22,8 @@ sampler, escalate:
 
 2. **Reparameterise to log-scale.** A `POSITIVE` sub-param in
    `joint_nuts_block` already does this -- it samples `log(theta)` and
-   adds the Jacobian internally. Only reach for a hand-rolled REAL
-   slice plus a manual `+log(theta)` if you need an unusual transform.
-   Removes boundary-related step-size collapse.
+   adds the Jacobian internally. Removes boundary-related step-size
+   collapse.
 
 3. **Whitening (Murray & Adams 2010) -- DEFAULT in
    `GPClassification.cpp`.** Replace explicit `f` with `z ~ N(0, I)`

@@ -47,7 +47,9 @@
 //        predict_at({}) is one row, get_current()$sampled_DAG; the
 //        clear_history() contract (clear_history_contract.hpp) holds for
 //        get_history() and predict_at({})
-//    P4  a non-empty new_data is an error
+//    P4  a key of new_data (no data input is declared) is ignored with one
+//        warning: predict_at({X}) equals predict_at({}), predict_at({X}, true)
+//        equals predict_at({}, true), no error
 // ============================================================================
 #ifndef MCMC_ENABLE_ARMA_WRAPPERS
 # define MCMC_ENABLE_ARMA_WRAPPERS
@@ -473,23 +475,30 @@ void P3_no_stored_sweep() {
              wrapper_case, K1, K2);
 }
 
-void P4_new_data_rejected() {
+void P4_new_data_ignored() {
     std::printf("\n--- P4: OrderMCMCBN, non-empty new_data ---\n");
     auto m = make_model(53, true);
     m->step(10);
     ab::state_map nd;
     nd["X"] = arma::vec{1.0, 2.0};
-    int thrown = 0;
+    // X is not a declared data input: ignored, with one warning on stderr.
+    int thrown = 0, differ = 0;
     for (int k = 0; k < 2; ++k) {
         try {
-            if (k == 0) (void)m->predict_at(nd);
-            else        (void)m->predict_at(nd, true);
+            const arma::mat P  = dag_entry(k == 0 ? m->predict_at(nd)
+                                                  : m->predict_at(nd, true));
+            const arma::mat P0 = dag_entry(k == 0 ? m->predict_at(kNoData)
+                                                  : m->predict_at(kNoData, true));
+            if (P.is_empty() || !chk::same_bits(P, P0)) ++differ;
         } catch (const std::exception&) {
             ++thrown;
         }
     }
-    check(thrown == 2, "P4 predict_at with a non-empty new_data is an error (both forms)",
-               "errors = " + std::to_string(thrown) + " of 2");
+    check(thrown == 0 && differ == 0,
+               "P4 predict_at({X}) equals predict_at({}) and predict_at({X}, true) equals "
+               "predict_at({}, true); no error",
+               "errors = " + std::to_string(thrown) + ", mismatches = " +
+               std::to_string(differ) + " of 2");
 }
 
 }  // namespace
@@ -505,6 +514,6 @@ int main() {
     P1_history_mode();
     P2_single_draw_mode();
     P3_no_stored_sweep();
-    P4_new_data_rejected();
+    P4_new_data_ignored();
     return chk::finish("test_fix_order-mcmc_dag_history");
 }

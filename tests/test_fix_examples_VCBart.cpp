@@ -6,9 +6,10 @@
 //  examples/VCBart.cpp: sigma is drawn inside the BART kernel of beta_0 (no
 //  loader exists for it) and copied to the shared "sigma" after each beta_0
 //  update; get_current() reports the shared value.
-//    C1  set_current with another sigma throws and leaves the reported sigma
-//        unchanged (a value written only to the shared data would be
-//        replaced by beta_0's own sigma at the next sweep);
+//    C1  sigma is a read-only key of set_current: another sigma throws
+//        nothing and leaves the reported sigma unchanged (a value written
+//        only to the shared data would be replaced by beta_0's own sigma at
+//        the next sweep);
 //    C2  set_current with a y of the wrong length throws and leaves y, the
 //        working responses and mu unchanged;
 //    C3  set_current(get_current()) is accepted and changes nothing;
@@ -28,13 +29,14 @@
 //        last row equals the last_draw_only prediction bit for bit;
 //    C8  keep_history without keep_tree: new (X, Z) gives one row (mu from
 //        the current forests, equal to last_draw_only) after 0 and after 1
-//        sweep; after 5 sweeps it still gives that one row (as in 1.1.2, with
-//        a warning that names keep_tree = TRUE), and last_draw_only gives
-//        1 x N_new; after clear_history() and K more sweeps every
-//        history-mode prediction has K rows.
+//        sweep; after 5 sweeps it throws an error that names keep_tree =
+//        TRUE, last_draw_only = TRUE and the 5 stored draws, and
+//        last_draw_only gives 1 x N_new; after clear_history() and K more
+//        sweeps every history-mode prediction has K rows.
 //  predict_at y_rep (row d = mu_d + sigma_d * eps, eps iid N(0, 1) drawn
-//  from predict_rng_ with d outer, i inner). Each check copies predict_rng_
-//  before the call and draws the same eps from the copy:
+//  from predict_rng_ with d outer, i inner, by the y_rep refresher, which
+//  runs once per row with its own N(0, 1) distribution). Each check copies
+//  predict_rng_ before the call and draws the same eps from the copy:
 //    C9  single draw (training data and new (X, Z)): sigma is the current
 //        sigma; history mode (training data, and new (X, Z) with keep_tree):
 //        sigma_d is row d of get_history() sigma; mu is the mu of the same
@@ -50,14 +52,47 @@
 //        is the first element, as in 1.1.2, where it was the only key;
 //        predict_at({Z}) returns beta_0..beta_p only, and predict_at({X})
 //        throws an error that names Z.
+//  The DATA keys X, Z, y (p = 2, keep_history and keep_tree on):
+//    C13 get_current(true) is get_current() plus X, Z and y (the constructor
+//        values, flattened column-major); set_current of a new X writes X,
+//        the weights w_j = 1/|x_j| and recomputes wr_j and mu (relative
+//        tolerance 1e-12), adds no history row, and X survives step();
+//    C14 set_current of a new Z makes beta_j the fit of the current forest
+//        at the new Z (= predict_at({Z, X}, last_draw_only) bit for bit),
+//        recomputes mu, adds no history row, and Z survives step(); X, Z or y
+//        with another N, an X with a zero entry, and a non-finite y throw
+//        and leave get_current(true) unchanged; an ignored key next to y:
+//        y is written;
+//    C15 set_tree(get_tree()) leaves the history row counts unchanged and
+//        get_current() equal up to 1e-12; get_tree_history() has (p + 1) x
+//        stored draws elements; a snapshot with a forest missing throws and
+//        leaves get_tree() unchanged.
+//    C16 a Z write under existing trees (N = 600, 50 trees): after Z + 0.5
+//        is written and one sweep, at least one leaf of beta_1, beta_2 holds
+//        no observation (b = 0 in heterdrawnodemu, heterbartfuns.h); after the
+//        training Z is written back, a new y is written and one sweep, step()
+//        throws nothing and every get_current() entry, sigma included, is
+//        finite.
+//    C17 set_tree of a snapshot whose forest 2 of p + 1 = 3 is rejected
+//        after 7 of its 10 trees were parsed (an older snapshot with the
+//        separator after tree 7 of forest 2 replaced; its forest 1 is loaded):
+//        the error is raised with ai4b::stop and names forest 2; forests 1 and
+//        2 are loaded back from their previous trees, so get_tree() and
+//        get_tree_history() are unchanged, beta_2 and sigma are bit-identical,
+//        beta_0, beta_1 and mu (fits of the reloaded forests) are equal up to
+//        1e-12 and the history row counts are unchanged; step(5) adds 5
+//        history rows, beta_j are the fits of the live forests at the
+//        training Z (to 1e-9) and set_tree(get_tree()) round-trips.
 // ============================================================================
 #include <armadillo>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 
 #include "AI4BayesCode/composite_block.hpp"
@@ -124,14 +159,24 @@ double max_rel(const arma::mat& a, const arma::mat& b) {
 
 arma::mat as_row(const arma::vec& v) { return arma::mat(v.t()); }
 
-// mu(d, i) + sig[d] * eps, the eps drawn from g with d outer, i inner.
+// mu(d, i) + sig[d] * eps, the eps drawn from g with d outer, i inner, by one
+// N(0, 1) distribution per row d (the y_rep refresher runs once per row).
 arma::mat replay_y_rep(std::mt19937_64& g, const arma::mat& mu, const arma::vec& sig) {
-    std::normal_distribution<double> n01(0.0, 1.0);
     arma::mat out(mu.n_rows, mu.n_cols);
-    for (arma::uword d = 0; d < mu.n_rows; ++d)
+    for (arma::uword d = 0; d < mu.n_rows; ++d) {
+        std::normal_distribution<double> n01(0.0, 1.0);
         for (arma::uword i = 0; i < mu.n_cols; ++i)
             out(d, i) = mu(d, i) + sig[d] * n01(g);
+    }
     return out;
+}
+
+// The same keys, and the same row count for each key.
+bool same_rows(const AI4BayesCode::history_map& a, const AI4BayesCode::history_map& b) {
+    if (a.size() != b.size()) return false;
+    for (const auto& kv : a)
+        if (!b.count(kv.first) || b.at(kv.first).n_rows != kv.second.n_rows) return false;
+    return true;
 }
 
 // The keys of a map in its iteration order, joined by ','.
@@ -163,6 +208,40 @@ yrep_check check_y_rep(VCBart& m, const AI4BayesCode::state_map& nd, bool last,
     return c;
 }
 
+// The leaves of a forest (bart_model::get_tree: the tree count, then per tree
+// the node count, one line "id v c theta" per node and "---") that hold no
+// value of z (one covariate with cutpoints xi): z_i goes to the left child
+// 2 id of node id iff z_i < xi[c] (tree::bn). theta is read as a string, so
+// a leaf value "nan" parses.
+std::size_t empty_leaves(const std::string& forest, const arma::vec& z,
+                         const std::vector<double>& xi) {
+    std::istringstream is(forest);
+    std::size_t n_trees = 0, n_empty = 0;
+    is >> n_trees;
+    for (std::size_t t = 0; t < n_trees; ++t) {
+        std::size_t nn = 0;
+        is >> nn;
+        std::map<std::size_t, std::size_t> cut;        // node id -> cutpoint index
+        std::string theta, sep;
+        for (std::size_t k = 0; k < nn; ++k) {
+            std::size_t id = 0, v = 0, c = 0;
+            is >> id >> v >> c >> theta;
+            cut[id] = c;
+        }
+        is >> sep;                                      // "---"
+        std::map<std::size_t, std::size_t> n_obs;       // leaf id -> observations
+        for (const auto& kv : cut)
+            if (!cut.count(2 * kv.first)) n_obs[kv.first] = 0;
+        for (const double zi : z) {
+            std::size_t id = 1;
+            while (cut.count(2 * id)) id = 2 * id + (zi < xi[cut[id]] ? 0 : 1);
+            ++n_obs[id];
+        }
+        for (const auto& kv : n_obs) n_empty += (kv.second == 0);
+    }
+    return n_empty;
+}
+
 }  // namespace
 
 int main() {
@@ -188,8 +267,9 @@ int main() {
     const bool t1 = throws(m, s1);
     std::printf("C1 set_current(sigma x 3): threw = %d, reported sigma %.4f (before %.4f)\n",
                 t1 ? 1 : 0, m.get_current().at("sigma")[0], c0.at("sigma")[0]);
-    check(t1 && same_bits(c0.at("sigma"), m.get_current().at("sigma")),
-          "C1 another sigma is rejected and the reported sigma is the one in use");
+    check(!t1 && same_bits(c0.at("sigma"), m.get_current().at("sigma")),
+          "C1 sigma is read-only: another sigma changes nothing and the reported sigma "
+          "is the one in use");
 
     // C2
     const arma::vec wr0 = d.get("wr_0"), mu0 = d.get("mu");
@@ -308,25 +388,22 @@ int main() {
     check(ok01, "C8 keep_tree = false: 0 and 1 stored draws give one row at new (X, Z)");
     mn.step(4);
     const arma::mat p8l = mn.predict_at(nd_new, true).at("mu");
-    bool one_row = false;
-    try {
-        const auto r8 = mn.predict_at(nd_new);
-        one_row = r8.at("mu").n_rows == 1 && r8.at("y_rep").n_rows == 1 &&
-                  arma::approx_equal(r8.at("mu"), p8l, "absdiff", 0.0);
-    } catch (const std::exception& e) {
-        std::printf("C8 keep_tree = false, 5 sweeps: threw \"%s\"\n", e.what());
-    }
-    const bool threw = !one_row;
+    std::string msg8;
+    try { mn.predict_at(nd_new); } catch (const std::exception& e) { msg8 = e.what(); }
+    std::printf("C8 keep_tree = false, 5 sweeps: \"%s\"\n", msg8.c_str());
+    const bool named8 = msg8.find("keep_tree = TRUE") != std::string::npos &&
+                        msg8.find("last_draw_only = TRUE") != std::string::npos &&
+                        msg8.find("5 stored draws") != std::string::npos;
     mh.clear_history();
     mh.step(static_cast<int>(K2));
     const std::size_t r0 = mh.predict_at(empty).at("mu").n_rows;
     const std::size_t r1 = mh.predict_at(nd_new).at("mu").n_rows;
-    std::printf("C8 keep_tree = false: new (X, Z) one row = %d, last_draw_only %d x %d; "
+    std::printf("C8 keep_tree = false: error names keep_tree = TRUE = %d, last_draw_only %d x %d; "
                 "after clear_history() + %d sweeps: rows %d (training), %d (new)\n",
-                threw ? 0 : 1, (int)p8l.n_rows, (int)p8l.n_cols, (int)K2, (int)r0, (int)r1);
-    check(!threw && p8l.n_rows == 1 && p8l.n_cols == Nn && r0 == K2 && r1 == K2,
-          "C8 new (X, Z) without keep_tree: one row from the current forests (as in 1.1.2); "
-          "row counts follow clear_history()");
+                named8 ? 1 : 0, (int)p8l.n_rows, (int)p8l.n_cols, (int)K2, (int)r0, (int)r1);
+    check(named8 && p8l.n_rows == 1 && p8l.n_cols == Nn && r0 == K2 && r1 == K2,
+          "C8 new (X, Z) without keep_tree and 5 stored draws: an error that names "
+          "keep_tree = TRUE and last_draw_only = TRUE; row counts follow clear_history()");
 
     // C9: m5 is a single-draw model; mh holds the K2 draws stored after C8.
     const arma::vec none;
@@ -447,6 +524,242 @@ int main() {
                    "beta_0..beta_p (mu first, as in 1.1.2)");
     check(z12 && ex.find("supply Z") != std::string::npos,
           "C12 predict_at({Z}) gives beta_0..beta_p only; predict_at({X}) throws naming Z");
+
+    // C13-C15: the DATA keys and the forests (p = 2, keep_history, keep_tree).
+    {
+        VCBart md(X2, Z2, y3, 10, 2.0, 2.0, 0.95, 3.0, 100, 17, true, true);
+        md.step(6);
+        const auto& dd = (md.*member_of(impl_tag{}))->data();
+
+        // C13
+        const auto g0 = md.get_current();
+        const auto gT = md.get_current(true);
+        bool keys13 = gT.size() == g0.size() + 3 &&
+                      same_bits(gT.at("X"), arma::vec(arma::vectorise(X2))) &&
+                      same_bits(gT.at("Z"), arma::vec(arma::vectorise(Z2))) &&
+                      same_bits(gT.at("y"), y3);
+        for (const auto& kv : g0) keys13 = keys13 && same_bits(kv.second, gT.at(kv.first));
+        const auto h13 = md.get_history();
+        const arma::mat X3 = X2 * 1.1 + 0.05;
+        AI4BayesCode::state_map sx;
+        sx["X"] = arma::vec(arma::vectorise(X3));
+        md.set_current(sx);
+        auto rel = [](double a, double b) { return std::abs(a - b) / std::max(1.0, std::abs(b)); };
+        double e13 = 0.0;
+        {
+            const arma::vec& b0 = dd.get("beta_0");
+            const arma::vec& b1 = dd.get("beta_1");
+            const arma::vec& b2 = dd.get("beta_2");
+            for (std::size_t i = 0; i < N2; ++i) {
+                const double x1 = X3(i, 0), x2 = X3(i, 1);
+                e13 = std::max({e13,
+                    rel(dd.get("wr_0")[i], y3[i] - x1 * b1[i] - x2 * b2[i]),
+                    rel(dd.get("wr_1")[i], (y3[i] - b0[i] - x2 * b2[i]) / x1),
+                    rel(dd.get("wr_2")[i], (y3[i] - b0[i] - x1 * b1[i]) / x2),
+                    rel(dd.get("mu")[i], b0[i] + x1 * b1[i] + x2 * b2[i]),
+                    rel(dd.get("w_1")[i], 1.0 / std::abs(x1)),
+                    rel(dd.get("w_2")[i], 1.0 / std::abs(x2))});
+            }
+        }
+        const bool rows13 = same_rows(h13, md.get_history());
+        md.step(1);
+        const bool kept13 = same_bits(md.get_current(true).at("X"), sx.at("X"));
+        std::printf("C13 get_current(true) keys %d (+3), set_current(X): max rel error of wr_j, "
+                    "mu, w_j = %.3g, history rows unchanged %d, X kept by step() %d\n",
+                    (int)gT.size(), e13, rows13 ? 1 : 0, kept13 ? 1 : 0);
+        check(keys13 && e13 <= 1e-12 && rows13 && kept13,
+              "C13 get_current(true) adds X, Z, y; set_current(X) recomputes w_j, wr_j and mu");
+
+        // C14
+        const auto h14 = md.get_history();
+        const arma::mat Z3 = Z2 * 0.9 + 0.02;
+        AI4BayesCode::state_map sz;
+        sz["Z"] = arma::vec(arma::vectorise(Z3));
+        md.set_current(sz);
+        AI4BayesCode::state_map nd14;
+        nd14["Z"] = sz.at("Z");
+        nd14["X"] = sx.at("X");
+        const auto p14 = md.predict_at(nd14, true);
+        bool fit14 = true;
+        for (const char* k : {"beta_0", "beta_1", "beta_2"})
+            fit14 = fit14 && same_bits(arma::vec(p14.at(k).row(0).t()), dd.get(k));
+        double e14 = 0.0;
+        for (std::size_t i = 0; i < N2; ++i)
+            e14 = std::max(e14, rel(dd.get("mu")[i], dd.get("beta_0")[i] +
+                                    X3(i, 0) * dd.get("beta_1")[i] +
+                                    X3(i, 1) * dd.get("beta_2")[i]));
+        const bool rows14 = same_rows(h14, md.get_history());
+        md.step(1);
+        const bool kept14 = same_bits(md.get_current(true).at("Z"), sz.at("Z"));
+        const auto g14 = md.get_current(true);
+        std::vector<AI4BayesCode::state_map> bad(5);
+        bad[0]["X"] = arma::vec(arma::vectorise(arma::mat(X3.rows(0, N2 - 2))));
+        bad[1]["Z"] = arma::vec(arma::vectorise(arma::mat(Z3.rows(0, N2 - 2))));
+        bad[2]["y"] = arma::vec(y3.head(N2 - 1));
+        arma::mat X0 = X3;
+        X0(3, 1) = 0.0;
+        bad[3]["X"] = arma::vec(arma::vectorise(X0));
+        arma::vec yn = y3;
+        yn[5] = NAN;
+        bad[4]["y"] = yn;
+        bool rej14 = true;
+        for (const auto& b : bad) {
+            rej14 = rej14 && throws(md, b);
+            const auto g = md.get_current(true);
+            for (const auto& kv : g14) rej14 = rej14 && same_bits(kv.second, g.at(kv.first));
+        }
+        AI4BayesCode::state_map sy14;
+        sy14["no_such_key_xyz"] = arma::vec{1.0};
+        sy14["y"] = arma::vec(y3 + 0.5);
+        const bool y14 = !throws(md, sy14) && same_bits(md.get_current(true).at("y"), sy14.at("y"));
+        std::printf("C14 set_current(Z): beta_j = fit at the new Z %d, max rel mu error %.3g, "
+                    "history rows unchanged %d, Z kept by step() %d; 5 invalid writes "
+                    "rejected without change %d; y next to an ignored key written %d\n",
+                    fit14 ? 1 : 0, e14, rows14 ? 1 : 0, kept14 ? 1 : 0, rej14 ? 1 : 0,
+                    y14 ? 1 : 0);
+        check(fit14 && e14 <= 1e-12 && rows14 && kept14,
+              "C14 set_current(Z) loads Z into every ensemble and recomputes mu");
+        check(rej14 && y14, "C14 another N, a zero in X and a non-finite y are rejected and "
+                            "change nothing; an ignored key does not stop the write of y");
+
+        // C15
+        const auto h15 = md.get_history();
+        const auto c15 = md.get_current();
+        const std::string t15 = md.get_tree();
+        md.set_tree(t15);
+        const auto c15b = md.get_current();
+        double e15 = 0.0;
+        for (const auto& kv : c15)
+            e15 = std::max(e15, max_rel(as_row(c15b.at(kv.first)), as_row(kv.second)));
+        const bool rows15 = same_rows(h15, md.get_history());
+        const std::size_t n_stored = h15.at("beta_0").n_rows;
+        const std::size_t n_th = md.get_tree_history().size();
+        const std::string t15b = md.get_tree();
+        const std::string cut =
+            t15.substr(0, t15.rfind(std::string("\n===VCBART-ENSEMBLE===\n")));
+        bool threw15 = false;
+        try { md.set_tree(cut); } catch (const std::exception&) { threw15 = true; }
+        const bool kept15 = md.get_tree() == t15b;
+        std::printf("C15 set_tree(get_tree()): max rel change of get_current() %.3g, history "
+                    "rows unchanged %d; get_tree_history() %d elements for %d stored draws; "
+                    "a snapshot with 2 forests rejected %d, forests unchanged %d\n",
+                    e15, rows15 ? 1 : 0, (int)n_th, (int)n_stored, threw15 ? 1 : 0,
+                    kept15 ? 1 : 0);
+        check(e15 <= 1e-12 && rows15 && n_th == 3 * n_stored && threw15 && kept15,
+              "C15 the p + 1 forests round-trip through get_tree / set_tree");
+    }
+
+    // C16: the set_current sequence of R1 (a DATA write, one sweep, the
+    // training value written back) for Z, then a write of y and one sweep.
+    {
+        const std::size_t N4 = 600;
+        arma::mat X4(N4, 2), Z4(N4, 1);
+        arma::vec y4(N4);
+        for (std::size_t i = 0; i < N4; ++i) {
+            Z4(i, 0) = uZ(g); X4(i, 0) = uX(g); X4(i, 1) = uX(g);
+            y4[i] = 2.0 * std::max(Z4(i, 0), 0.0) + Z4(i, 0) * Z4(i, 0) * X4(i, 0)
+                    - Z4(i, 0) * X4(i, 1) + eps(g);
+        }
+        VCBart me(X4, Z4, y4, 50, 2.0, 2.0, 0.95, 3.0, 100, 19, true, true);
+        me.step(10);
+        AI4BayesCode::state_map sz, sz0, sy;
+        sz0["Z"] = me.get_current(true).at("Z");
+        sz["Z"]  = sz0.at("Z") + 0.5;
+        sy["y"]  = 1.05 * y4 + 0.1;
+        std::size_t n_empty = 0;
+        std::string err16;
+        try {
+            me.set_current(sz);
+            me.step(1);
+            const auto& ie = me.*member_of(impl_tag{});
+            for (std::size_t j = 1; j <= 2; ++j) {
+                const auto& bj = dynamic_cast<const AI4BayesCode::bart_block&>(ie->child(j));
+                n_empty += empty_leaves(bj.get_tree(), sz.at("Z"), bj.get_full_history().xinfo[0]);
+            }
+            me.set_current(sz0);
+            me.set_current(sy);
+            me.step(1);
+        } catch (const std::exception& e) { err16 = e.what(); }
+        bool fin16 = err16.empty();
+        for (const auto& kv : me.get_current()) fin16 = fin16 && kv.second.is_finite();
+        std::printf("C16 Z + 0.5 written, 1 sweep: %d leaves of beta_1, beta_2 hold no observation; "
+                    "training Z written back, y written, 1 sweep: error \"%s\", sigma %.4f, every "
+                    "get_current() entry finite %d\n", (int)n_empty, err16.c_str(),
+                    me.get_current().at("sigma")[0], fin16 ? 1 : 0);
+        check(n_empty > 0 && fin16, "C16 after a leaf without observations, writing the training Z "
+                                    "back and stepping gives finite values");
+    }
+
+    // C17: a snapshot whose forest 2 is rejected after some of its trees were
+    // parsed (p = 2, keep_history, keep_tree; the data of C5-C15).
+    {
+        VCBart mt(X2, Z2, y3, 10, 2.0, 2.0, 0.95, 3.0, 100, 23, true, true);
+        mt.step(3);
+        const std::string older = mt.get_tree();
+        mt.step(3);
+        // The older snapshot with the separator after tree 7 of forest 2
+        // replaced: forest 1 of it is loaded, then bart_model::set_tree
+        // parses trees 1..7 of forest 2 and rejects it.
+        const std::string fsep = "\n===VCBART-ENSEMBLE===\n";
+        std::string bad = older;
+        std::size_t pos = bad.find(fsep);
+        if (pos != std::string::npos) pos += fsep.size();
+        for (int k = 0; k < 7 && pos != std::string::npos; ++k)
+            pos = bad.find("---\n", k == 0 ? pos : pos + 4);
+        if (pos != std::string::npos) bad.replace(pos, 3, "+++");
+        const std::string t0 = mt.get_tree();
+        const std::vector<std::string> th0 = mt.get_tree_history();
+        const auto c0 = mt.get_current();
+        const auto h0 = mt.get_history();
+        std::string msg;
+        bool runtime = false;
+        try { mt.set_tree(bad); }
+        catch (const std::runtime_error& e) { runtime = true; msg = e.what(); }
+        catch (const std::exception& e) { msg = e.what(); }
+        const auto c1 = mt.get_current();
+        const bool trees17 = pos != std::string::npos && mt.get_tree() == t0 &&
+                             mt.get_tree_history() == th0 && older != t0;
+        double e17 = 0.0;
+        for (const auto& kv : c0)
+            e17 = std::max(e17, c1.count(kv.first) ? max_rel(as_row(c1.at(kv.first)), as_row(kv.second))
+                                                   : INFINITY);
+        const bool bits17 = c1.size() == c0.size() &&
+                            same_bits(c1.at("beta_2"), c0.at("beta_2")) &&
+                            same_bits(c1.at("sigma"), c0.at("sigma"));
+        const bool rows17 = same_rows(h0, mt.get_history());
+        bool rows5 = false;
+        double gap = INFINITY, e_rt = INFINITY;
+        try {
+            mt.step(5);
+            const auto h5 = mt.get_history();
+            rows5 = h5.size() == h0.size();
+            for (const auto& kv : h0) rows5 = rows5 && h5.at(kv.first).n_rows == kv.second.n_rows + 5;
+            const auto c5 = mt.get_current();
+            const auto p5 = mt.predict_at(nd_train, true);
+            gap = 0.0;
+            for (const char* k : {"beta_0", "beta_1", "beta_2"})
+                gap = std::max(gap, arma::abs(arma::vec(p5.at(k).row(0).t()) - c5.at(k)).max());
+            mt.set_tree(mt.get_tree());
+            const auto c6 = mt.get_current();
+            e_rt = same_rows(h5, mt.get_history()) ? 0.0 : INFINITY;
+            for (const auto& kv : c5) e_rt = std::max(e_rt, max_rel(as_row(c6.at(kv.first)), as_row(kv.second)));
+        } catch (const std::exception& e) {
+            std::printf("C17 step(5) / set_tree(get_tree()) after the rejected snapshot threw: %s\n", e.what());
+        }
+        std::printf("C17 forest 2 rejected: std::runtime_error %d, \"%s\"; get_tree() and get_tree_history() "
+                    "unchanged %d; beta_2 and sigma bit-identical %d, max rel change of get_current() %.3g; "
+                    "history rows unchanged %d; after step(5): rows +5 %d, max |beta_j - fit of the live "
+                    "forest| = %.3g; set_tree(get_tree()) max rel change %.3g\n",
+                    runtime ? 1 : 0, msg.c_str(), trees17 ? 1 : 0, bits17 ? 1 : 0, e17,
+                    rows17 ? 1 : 0, rows5 ? 1 : 0, gap, e_rt);
+        check(runtime && msg.find("VCBart::set_tree: forest 2 of the snapshot was rejected") == 0 &&
+              msg.find("expected '---' separator") != std::string::npos,
+              "C17 a forest rejected after some parsed trees raises ai4b::stop naming that forest");
+        check(trees17 && bits17 && e17 <= 1e-12 && rows17,
+              "C17 the forests, get_current() and the history row counts are unchanged");
+        check(rows5 && gap <= 1e-9 && e_rt <= 1e-12,
+              "C17 after the rejected snapshot step(5) and set_tree(get_tree()) work");
+    }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

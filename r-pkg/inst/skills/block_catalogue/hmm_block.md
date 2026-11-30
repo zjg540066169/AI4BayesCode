@@ -6,7 +6,9 @@ p(z_1:T | y, A, pi, theta) via log-space forward filter + backward
 sampling. K and T fixed per construction; A (K*K row-major), pi
 (length K), and emission log-density are read from context each
 sweep (typically sampled by sibling `dirichlet_gibbs_block` for A
-and pi, and `nuts_block` / `beta_gibbs_block` for emission theta).
+and pi, and `cluster_atom_block` by default (an exact conjugate block,
+e.g. `normal_gamma_cluster_gibbs_block`, only on an exact match) for
+emission theta).
 `emission_logp` must depend only on (t, k, ctx); the forward filter is
 reused while the context is bitwise unchanged.
 

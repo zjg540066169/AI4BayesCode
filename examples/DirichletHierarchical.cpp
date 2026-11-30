@@ -123,6 +123,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -294,18 +295,22 @@ public:
         const double theta_init = beta_a / (beta_a + beta_b);
 
         // ---- Precompute sufficient statistic L_i = sum_k log s_{k,i} ------
-        arma::vec L(static_cast<arma::uword>(P), arma::fill::zeros);
         for (int k = 0; k < K; ++k) {
             for (int i = 0; i < P; ++i) {
                 const double sk = S_obs(k, i);
-                if (sk <= 0.0) {
-                    ai4b::stop("S_obs entries must be strictly positive");
+                if (!(sk > 0.0 && std::isfinite(sk))) {
+                    ai4b::stop("S_obs entries must be finite and strictly positive");
                 }
-                L[i] += std::log(sk);
             }
         }
+        // S_obs flattened column-major (the encoding of set_current and
+        // get_current(TRUE)); L from it by the helper set_current also uses.
+        const arma::vec S_flat = arma::vectorise(S_obs);
+        const arma::vec L = log_col_sums_(S_flat, static_cast<std::size_t>(K),
+                                          static_cast<std::size_t>(P));
 
         // ---- Install fixed data -------------------------------------------
+        impl_->data().set("S_obs",  S_flat);   // DATA: get_current(TRUE), set_current
         impl_->data().set("L",      L);
         impl_->data().set("K",      arma::vec{static_cast<double>(K)});
         impl_->data().set("beta_a", arma::vec{beta_a});
@@ -340,9 +345,9 @@ public:
         impl_->data().declare_context_edges("beta_a", {"theta"});
         impl_->data().declare_context_edges("beta_b", {"theta"});
 
-        // y_rep: one new simplex observation ~ Dirichlet(kappa * s), length K.
-        // (Same stochastic refresher as DirichletHierarchical.cpp.)
-        impl_->data().set("y_rep", arma::vec(static_cast<arma::uword>(K),
+        // y_rep: one new simplex observation ~ Dirichlet(kappa * s), length P
+        // (independent of the number of observed rows K).
+        impl_->data().set("y_rep", arma::vec(static_cast<arma::uword>(P),
                                               arma::fill::zeros));
         impl_->data().register_stochastic_refresher(
             "y_rep",
@@ -350,11 +355,12 @@ public:
                std::mt19937_64& rng) {
                 const arma::vec& s  = d.get("s");
                 const double kappa  = d.get("kappa")[0];
-                const std::size_t K = s.n_elem;
-                arma::vec y_rep(K);
+                const std::size_t P = s.n_elem;
+                arma::vec y_rep(P);
                 double sum_g = 0.0;
-                for (std::size_t k = 0; k < K; ++k) {
+                for (std::size_t k = 0; k < P; ++k) {
                     const double alpha_k = std::max(kappa * s[k], 1e-10);
+                    // Gamma(shape alpha_k, scale 1), scale not rate; E[X] = alpha_k
                     std::gamma_distribution<double> gam(alpha_k, 1.0);
                     double g = gam(rng);
                     if (g < 1e-300) g = 1e-300;
@@ -393,6 +399,11 @@ public:
             cfg.n_warmup_first_call = 800;
             impl_->add_child(std::make_unique<joint_nuts_block>(std::move(cfg)));
         }
+        // Shared s, kappa and theta = the block's natural-scale values (the
+        // initial values mapped to the unconstrained scale and back), so a
+        // slot frozen before the first step() has after step() the value
+        // get_current() reported before it, bit for bit.
+        impl_->sync_child(0);
 
         if (keep_history_) {
             impl_->set_keep_history(true);
@@ -412,47 +423,106 @@ public:
         return out;
     }
 
+    /// get_current(true): get_current() plus the DATA key S_obs (the K x P
+    /// matrix last passed to the constructor or to set_current, flattened
+    /// column-major).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) out["S_obs"] = impl_->data().get("S_obs");   // DATA, constructor name
+        return out;
+    }
+
+    /// Keys: s, kappa, theta (parameters) and S_obs (DATA). A key outside
+    /// {s, kappa, theta, S_obs} is ignored with one warning. Every key is
+    /// validated before anything is written.
     void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("DirichletHierarchical::set_current", params,
+                                            {"s", "kappa", "theta",   // parameters
+                                             "S_obs"});               // DATA, constructor name
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
         const std::size_t P = jblk.sub_param_dim("s");
-        arma::vec cat_new = jblk.current();   // [s(0)...s(P-1), kappa, theta]
-        bool touched = false;
+        const auto end      = params.end();
+        const auto it_s     = params.find("s");
+        const auto it_kappa = params.find("kappa");
+        const auto it_theta = params.find("theta");
+        const auto it_S     = params.find("S_obs");
 
-        auto it_s = params.find("s");
-        if (it_s != params.end()) {
+        // Validate every key; nothing is written before this block ends.
+        arma::vec cat_new = jblk.current();   // [s(0)...s(P-1), kappa, theta]
+        if (it_s != end) {
             arma::vec s_new = it_s->second;
-            if (s_new.n_elem != P) ai4b::stop("s has wrong length");
-            if (arma::any(s_new <= 0.0)) ai4b::stop("s entries must be strictly positive");
+            if (s_new.n_elem != P)
+                ai4b::stop("DirichletHierarchical::set_current: s has length %d, expected P = %d",
+                           static_cast<int>(s_new.n_elem), static_cast<int>(P));
+            for (arma::uword i = 0; i < P; ++i)
+                if (!(s_new[i] > 0.0 && std::isfinite(s_new[i])))
+                    ai4b::stop("DirichletHierarchical::set_current: s[%d] = %g, expected a finite value > 0",
+                               static_cast<int>(i) + 1, s_new[i]);
             const double ssum = arma::sum(s_new);
-            if (std::abs(ssum - 1.0) > 1e-8) s_new /= ssum;
-            for (std::size_t i = 0; i < P; ++i) cat_new[i] = s_new[i];
-            touched = true;
+            if (std::abs(ssum - 1.0) > 1e-8) s_new /= ssum;   // rescaled onto the simplex
+            cat_new.subvec(0, P - 1) = s_new;
         }
-        auto it_kappa = params.find("kappa");
-        if (it_kappa != params.end()) {
-            if (it_kappa->second.n_elem < 1) ai4b::stop("kappa must have length 1");
+        if (it_kappa != end) {
+            if (it_kappa->second.n_elem != 1)
+                ai4b::stop("DirichletHierarchical::set_current: kappa has length %d, expected 1",
+                           static_cast<int>(it_kappa->second.n_elem));
             const double k_new = it_kappa->second[0];
-            if (k_new <= 0.0) ai4b::stop("kappa must be > 0");
+            if (!(k_new > 0.0 && std::isfinite(k_new)))
+                ai4b::stop("DirichletHierarchical::set_current: kappa = %g, expected a finite value > 0",
+                           k_new);
             cat_new[P] = k_new;
-            touched = true;
         }
-        auto it_theta = params.find("theta");
-        if (it_theta != params.end()) {
-            if (it_theta->second.n_elem < 1) ai4b::stop("theta must have length 1");
+        if (it_theta != end) {
+            if (it_theta->second.n_elem != 1)
+                ai4b::stop("DirichletHierarchical::set_current: theta has length %d, expected 1",
+                           static_cast<int>(it_theta->second.n_elem));
             const double th_new = it_theta->second[0];
-            if (th_new <= 0.0) ai4b::stop("theta must be > 0");
+            if (!(th_new > 0.0 && std::isfinite(th_new)))
+                ai4b::stop("DirichletHierarchical::set_current: theta = %g, expected a finite value > 0",
+                           th_new);
             cat_new[P + 1] = th_new;
-            touched = true;
         }
-        if (touched) {
-            jblk.set_current(cat_new);
-            impl_->data().set("s",     cat_new.subvec(0, P - 1));
-            impl_->data().set("kappa", arma::vec{cat_new[P]});
-            impl_->data().set("theta", arma::vec{cat_new[P + 1]});
+        std::size_t K_new = 0;
+        if (it_S != end) {
+            const arma::vec& S_new = it_S->second;
+            if (S_new.n_elem == 0 || S_new.n_elem % P != 0)
+                ai4b::stop("DirichletHierarchical::set_current: S_obs has %d elements, not a positive "
+                           "multiple of P = %d (S_obs is K x P, flattened column-major); P is fixed "
+                           "by s, construct a new model to change it",
+                           static_cast<int>(S_new.n_elem), static_cast<int>(P));
+            for (arma::uword j = 0; j < S_new.n_elem; ++j)
+                if (!(S_new[j] > 0.0 && std::isfinite(S_new[j])))
+                    ai4b::stop("DirichletHierarchical::set_current: S_obs element %d = %g, expected a "
+                               "finite value > 0", static_cast<int>(j) + 1, S_new[j]);
+            K_new = S_new.n_elem / P;
+        }
+
+        // Write every copy step() uses.
+        if (it_s != end || it_kappa != end || it_theta != end) {
+            // An unchanged value is not reloaded, so set_current(get_current())
+            // leaves the block's unconstrained state bit-identical. sync_child
+            // writes the block's natural-scale s, kappa and theta to the
+            // shared keys.
+            if (!same_bits_(cat_new, jblk.current())) jblk.set_current(cat_new);
+            impl_->sync_child(0);
+        }
+        if (it_S != end) {
+            // Dynamic K: S_obs may be written with any number of rows. L and K
+            // (the context of the joint block) are recomputed from it; y_rep
+            // has length P whatever K is. A new K discards the stored draws.
+            const arma::vec& S_new = it_S->second;
+            const std::size_t K_old =
+                static_cast<std::size_t>(impl_->data().get("K")[0]);
+            impl_->data().set("S_obs", S_new);
+            impl_->data().set("L", log_col_sums_(S_new, K_new, P));
+            impl_->data().set("K", arma::vec{static_cast<double>(K_new)});
+            if (K_new != K_old && keep_history_) clear_history();   // the mixin's
         }
     }
 
-    // Posterior-predictive: y_rep ~ Dirichlet(kappa * s), one new simplex obs.
+    // Posterior-predictive: y_rep ~ Dirichlet(kappa * s), one new simplex obs
+    // of length P. No data inputs are declared: every key of new_data is
+    // ignored, with one warning.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -466,57 +536,38 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        if (!new_data.empty()) {
-            ai4b::stop("DirichletHierarchical has no covariate inputs. "
-                       "predict_at() takes an empty map/list.");
-        }
+        ai4b::warn_ignored_predict_keys("DirichletHierarchical::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
         if (!use_history) {
+            // One row from the current state; s and kappa are installed as the
+            // history path installs them per draw.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            for (const char* k : {"s", "kappa"}) replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: s and kappa are sub-outputs of the joint block (keyed
-        // by sub-param name in get_history()). Compute y_rep manually per
-        // draw (cf. IRT1PL_joint.cpp -- composite predict_at rejects sub-param
-        // keys as replaced context for joint sub-outputs).
-        AI4BayesCode::history_map hist = impl_->get_history();
+        // History path: s and kappa are joint sub-outputs keyed by sub-param
+        // name in get_history(), both declared predict-DAG sources of y_rep;
+        // draw d's values go in a fresh replaced context.
+        const AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& s_hist     = hist.at("s");      // n_draws x P
         const arma::mat& kappa_hist = hist.at("kappa");  // n_draws x 1
-        const std::size_t n_draws = s_hist.n_rows;
-        const std::size_t P       = s_hist.n_cols;
-
-        // y_rep has length K = P (same simplex dimensionality as the observations)
-        const std::size_t K_rep = P;
-        arma::mat yrep(n_draws, K_rep);
-
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double kappa = kappa_hist(d, 0);
-            double sum_g = 0.0;
-            for (std::size_t k = 0; k < K_rep; ++k) {
-                const double alpha_k = std::max(kappa * s_hist(d, k), 1e-10);
-                std::gamma_distribution<double> gam(alpha_k, 1.0);
-                double g = gam(predict_rng_);
-                if (g < 1e-300) g = 1e-300;
-                yrep(d, k) = g;
-                sum_g += g;
-            }
-            if (sum_g > 0.0) {
-                for (std::size_t k = 0; k < K_rep; ++k)
-                    yrep(d, k) /= sum_g;
+        const arma::uword n_draws   = s_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["s"]     = s_hist.row(d).t();
+            replaced["kappa"] = kappa_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-
-        out.emplace("y_rep", std::move(yrep));
         return out;
     }
 
@@ -524,8 +575,8 @@ public:
 
     AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
 
-    /// Re-tune NUTS metric (mass matrix + step size + dual averaging) without
-    /// advancing chain state.
+    /// Re-tune the NUTS step size (dual averaging; the mass matrix is kept)
+    /// without advancing chain state.
     // FORK MARKER (2026-07-26 restore) [target_accept API expose, default=0.55]
     // 4-arg CORE + 3-arg backward-compat forwarder. Rcpp modules ignore
     // C++ default args so both arities are also exposed as separate
@@ -547,6 +598,25 @@ public:
     }
 
 private:
+    // L_i = sum_k log S(k, i) for the K x P matrix S flattened column-major,
+    // S(k, i) = S_flat[k + i K]; the rows are added in the order k = 0..K-1,
+    // so an equal S gives a bit-identical L.
+    static arma::vec log_col_sums_(const arma::vec& S_flat, std::size_t K,
+                                   std::size_t P) {
+        arma::vec L(static_cast<arma::uword>(P), arma::fill::zeros);
+        for (std::size_t k = 0; k < K; ++k)
+            for (std::size_t i = 0; i < P; ++i)
+                L[i] += std::log(S_flat[k + i * K]);
+        return L;
+    }
+
+    // Same length and the same bits in every element.
+    static bool same_bits_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem &&
+               (a.n_elem == 0 ||
+                std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_;
@@ -571,14 +641,13 @@ RCPP_MODULE(DirichletHierarchical_module) {
         .method("step", (void (DirichletHierarchical::*)())    &DirichletHierarchical::step, "Run one sweep.")
         .method("step", (void (DirichletHierarchical::*)(int)) &DirichletHierarchical::step,
                 "Run n sweeps (each: one JOINT NUTS update of (s, kappa, theta)).")
-        .method("get_current", &DirichletHierarchical::get_current,
-                "Return current draw as a named list.")
+        AI4BAYESCODE_BIND_GET_CURRENT(DirichletHierarchical)
         .method("set_current", &DirichletHierarchical::set_current,
-                "Overwrite s, kappa, or theta from a named list.")
+                "set_current(params), params a named list of any subset of: s (parameter; length P, entries > 0, rescaled to sum 1); kappa, theta (parameters; one value > 0 each); S_obs (DATA; the K x P matrix of observed simplexes flattened column-major, entries > 0; P is fixed by s, K may change: dynamic K, S_obs is the only observation-indexed key; L and K are recomputed from it, and a new K discards the stored draws). A key outside {s, kappa, theta, S_obs} is ignored with one warning. No read-only keys; no STRUCTURE arguments (beta_a and beta_b are settings fixed at construction). set_current does not re-tune NUTS; call readapt_NUTS(n, FALSE, -1L) after an S_obs write to re-tune the step size for the new data.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DirichletHierarchical::*)(const AI4BayesCode::state_map&) const)
                     &DirichletHierarchical::predict_at,
-                "No covariate inputs; takes empty list, returns y_rep.")
+                "No data inputs: every key of new_data is ignored with one warning; returns y_rep ~ Dirichlet(kappa * s) of length P.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DirichletHierarchical::*)(const AI4BayesCode::state_map&, bool) const)
                     &DirichletHierarchical::predict_at,
@@ -606,7 +675,7 @@ PYBIND11_MODULE(DirichletHierarchical, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (DirichletHierarchical::*)())    &DirichletHierarchical::step, "Run one sweep.")
         .def("step", (void (DirichletHierarchical::*)(int)) &DirichletHierarchical::step,    pybind11::arg("n_steps"))
-        .def("get_current",  &DirichletHierarchical::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(DirichletHierarchical)
         .def("set_current",  &DirichletHierarchical::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (DirichletHierarchical::*)(const AI4BayesCode::state_map&, bool) const)
@@ -615,10 +684,7 @@ PYBIND11_MODULE(DirichletHierarchical, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",      &DirichletHierarchical::get_dag)
         .def("get_history",  &DirichletHierarchical::get_history)
-        .def("readapt_NUTS", (void (DirichletHierarchical::*)(int, bool, int, double)) &DirichletHierarchical::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(DirichletHierarchical)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(DirichletHierarchical);
 }
 #endif
@@ -653,6 +719,7 @@ arma::vec dh_rdirichlet(const arma::vec& alpha, std::mt19937_64& rng) {
     arma::vec out(P);
     double sum_g = 0.0;
     for (std::size_t i = 0; i < P; ++i) {
+        // Gamma(shape max(alpha_i, 1e-10), scale 1), scale not rate; E[X] = shape
         std::gamma_distribution<double> gam(std::max(alpha[i], 1e-10), 1.0);
         double g = gam(rng);
         if (g < 1e-300) g = 1e-300;

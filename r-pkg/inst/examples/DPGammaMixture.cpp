@@ -65,7 +65,8 @@
 //   grp <- sample(1:2, n, TRUE, c(0.6, 0.4))            # 2 well-separated groups
 //   y   <- ifelse(grp == 1, rgamma(n, 9, 3), rgamma(n, 40, 2))
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(DPGammaMixture, y, 12L, as.integer(seed), TRUE),
+//       function(seed) new(DPGammaMixture, y = y, K_trunc = 12L,
+//                          rng_seed = as.integer(seed), keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 15000)
 //   print(ai4bayescode_rhat_summary(run, keys = c("alpha", "pi", "stick_V", "shape", "rate"), order_components = TRUE))  # label-invariant (sorted per draw)
 //   ai4bayescode_diagnose(run$histories[[1]])
@@ -78,8 +79,9 @@
 //   y = np.where(grp == 0, rng.gamma(9.0, 1/3.0, n), rng.gamma(40.0, 1/2.0, n))
 //   Mod = AI4BayesCode.example("DPGammaMixture")
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.DPGammaMixture(y, 12, rng_seed=int(seed), keep_history=True),
+//       lambda seed: Mod.DPGammaMixture(y, K_trunc=12, rng_seed=int(seed), keep_history=True),
 //       seeds=[11, 22, 33, 44], n_burn=1000, n_keep=15000)
+//   print(AI4BayesCode.rhat_summary(chains, keys=["alpha", "pi", "stick_V", "shape", "rate"], order_components=True))  # label-invariant (sorted per draw)
 //   AI4BayesCode.diagnose(chains[0]["hist"])
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
@@ -103,6 +105,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <random>
@@ -225,7 +228,7 @@ public:
           rng_(rng_seed == 0 ? std::random_device{}()
                              : static_cast<std::mt19937_64::result_type>(rng_seed)),
           predict_rng_(rng_seed == 0 ? std::random_device{}()
-                                     : static_cast<std::mt19937_64::result_type>(rng_seed) + 7919u) {
+                                     : static_cast<std::uint64_t>(rng_seed) ^ 0x9E3779B97F4A7C15ULL) {
         if (y.n_elem < 2)      ai4b::stop("DPGammaMixture: need at least 2 observations");
         if (!y.is_finite())    ai4b::stop("DPGammaMixture: y must be finite");
         if (y.min() <= 0.0)    ai4b::stop("DPGammaMixture: Gamma data must be strictly positive");
@@ -283,6 +286,9 @@ public:
         impl_->data().declare_invalidates("z", {"cluster_counts"});
         impl_->data().declare_dependencies("label_swap", {"z", "shape", "rate", "pi", "stick_V", "alpha"});
         impl_->data().declare_invalidates("label_swap", {"cluster_counts"});
+        // set_current(z) recomputes cluster_counts (sync_child(0)), also
+        // while z is frozen.
+        impl_->data().declare_refreshed_after_set_current({"cluster_counts"});
 
         // ---- child(0) z : exact categorical draw --------------------------
         // Sampling note: z is a discrete cluster label, drawn exactly from its
@@ -385,7 +391,7 @@ public:
                 const arma::vec& pi = dat.get("pi");
                 const arma::vec& sh = dat.get("shape");
                 const arma::vec& rt = dat.get("rate");
-                std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                std::uniform_real_distribution<double> uniform(0.0, 1.0);  // U(0, 1); E[X] = 0.5
                 arma::vec out(N);
                 for (std::size_t i = 0; i < N; ++i) {
                     const double u = uniform(rng);
@@ -396,23 +402,32 @@ public:
                         if (u < cumul) { z_i = k; break; }
                     }
                     // std::gamma_distribution is (shape, SCALE) = (shape, 1/rate).
-                    std::gamma_distribution<double> gd(sh[z_i], 1.0 / rt[z_i]);
+                    std::gamma_distribution<double> gd(sh[z_i], 1.0 / rt[z_i]);  // Gamma(shape, scale 1/rate); E[X] = shape / rate
                     out[i] = gd(rng);
                 }
                 return out;
             });
 
-        // cluster_counts of the initial z: with z frozen, the first sweep
-        // runs cluster_params, pi and alpha on it before label_swap
-        // recomputes it.
+        // cluster_counts of the initial z: with z frozen from the start, the
+        // sweeps run cluster_params, pi and alpha on it (label_swap is held
+        // while z is frozen, see step()).
         impl_->data().refresh_all();
 
         keep_history_ = keep_history;
-        if (keep_history) impl_->set_keep_history(true);
+        if (keep_history_) impl_->set_keep_history(true);
     }
 
+    void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) ai4b::stop("n_steps must be >= 0");
+        if (n_steps < 0) ai4b::stop("DPGammaMixture::step: n_steps must be >= 0");
+        // label_swap (child 4) relabels z, shape, rate, pi and stick_V
+        // together. While freeze() holds z, cluster_params or pi, these
+        // sweeps run with label_swap frozen as well, so step() leaves the
+        // held values unchanged.
+        struct release_t {
+            AI4BayesCode::block_sampler* b;
+            ~release_t() { if (b) b->unfreeze(); }
+        } release{hold_label_swap_()};
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -427,67 +442,71 @@ public:
         return out;
     }
 
-    /// Accepts any subset of (y, z, pi, shape, rate, alpha). y is the data
-    /// inflow an outer sampler uses to push a revised response inward
-    /// (imputation, a working response from a sibling block, newly arrived
-    /// observations); the remaining keys inject parameter state. K_trunc,
-    /// which get_current() reports, is accepted when it equals the
-    /// construction value, so set_current(get_current()) round-trips.
-    /// Every supplied key is checked before anything is written, so a call
-    /// that throws leaves the model unchanged.
+    /// include_data = true adds the DATA key y (length N, the units of the
+    /// constructor argument).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) out["y"] = impl_->data().get("y");
+        return out;
+    }
+
+    /// Accepts any subset of (y, z, pi, shape, rate, alpha, K_trunc); a key
+    /// outside it is ignored, with one warning. y is the data inflow an
+    /// outer sampler uses to push a revised response inward (imputation, a
+    /// working response from a sibling block, newly arrived observations);
+    /// the remaining keys inject parameter state. K_trunc, a read-only key
+    /// of get_current(), is fixed at construction: any value changes
+    /// nothing, so set_current(get_current()) round-trips. Every supplied
+    /// key is checked before anything is written, so a call that throws
+    /// leaves the model unchanged.
     void set_current(const AI4BayesCode::state_map& params) {
-        for (const auto& kv : params) {
-            const std::string& k = kv.first;
-            if (k != "y" && k != "z" && k != "pi" && k != "shape" &&
-                k != "rate" && k != "alpha" && k != "K_trunc")
-                ai4b::stop("DPGammaMixture::set_current: unknown key '%s'. "
-                           "Valid: y, z, pi, shape, rate, alpha, K_trunc "
-                           "(construction value only).", k.c_str());
-        }
-        if (params.count("K_trunc") &&
-            (params.at("K_trunc").n_elem != 1 ||
-             params.at("K_trunc")[0] != static_cast<double>(K_)))
-            ai4b::stop("set_current: K_trunc is fixed at construction "
-                       "(K_trunc = %zu)", K_);
+        ai4b::warn_ignored_set_current_keys("DPGammaMixture::set_current", params,
+            {"z", "pi", "shape", "rate", "alpha",   // parameters
+             "K_trunc",                             // read-only key of get_current()
+             "y"});                                 // DATA
         if (params.count("y")) {
             const arma::vec& y_new = params.at("y");
             // STRICT-N: z has length N and the per-component sufficient
             // statistics are sized for N observations, so N is fixed at
-            // construction. To change N, reconstruct the wrapper.
+            // construction. To change N, construct a new model.
             if (y_new.n_elem != N_)
-                ai4b::stop("set_current: DPGammaMixture fixes N at "
-                           "construction (z is length-N). Supplied y has %zu "
-                           "elements but requires N = %zu. To change N, "
-                           "reconstruct.",
+                ai4b::stop("DPGammaMixture::set_current: y has %zu elements; N "
+                           "= %zu is fixed at construction (z is length-N). "
+                           "Construct a new model to change N.",
                            static_cast<std::size_t>(y_new.n_elem), N_);
-            if (!y_new.is_finite()) ai4b::stop("set_current: y must be finite");
+            if (!y_new.is_finite())
+                ai4b::stop("DPGammaMixture::set_current: y must be finite");
             if (y_new.min() <= 0.0)
-                ai4b::stop("set_current: Gamma data must be strictly positive");
+                ai4b::stop("DPGammaMixture::set_current: Gamma data y must be "
+                           "strictly positive (min = %g)", y_new.min());
         }
         if (params.count("z")) {
             const arma::vec& znew = params.at("z");
             if (znew.n_elem != N_)
-                ai4b::stop("set_current: z length must equal N");
+                ai4b::stop("DPGammaMixture::set_current: z has length %zu, "
+                           "expected N = %zu",
+                           static_cast<std::size_t>(znew.n_elem), N_);
             for (std::size_t i = 0; i < N_; ++i) {
                 const long lab = static_cast<long>(std::llround(znew[i]));
                 if (lab < 1 || static_cast<std::size_t>(lab) > K_)
-                    ai4b::stop("set_current: z[i] out of {1, ..., K_trunc}");
+                    ai4b::stop("DPGammaMixture::set_current: z[%zu] = %g is "
+                               "not in {1, ..., K_trunc = %zu}", i, znew[i], K_);
             }
         }
         if (params.count("pi")) {
-            // The conditions and exceptions of
-            // stick_breaking_block::set_current.
+            // The conditions of stick_breaking_block::set_current.
             const arma::vec& pinew = params.at("pi");
             if (pinew.n_elem != K_)
-                ai4b::stop("set_current: pi length must equal K_trunc");
+                ai4b::stop("DPGammaMixture::set_current: pi has length %zu, "
+                           "expected K_trunc = %zu",
+                           static_cast<std::size_t>(pinew.n_elem), K_);
             if (std::abs(arma::sum(pinew) - 1.0) > 1e-8)
-                throw std::invalid_argument(
-                    "stick_breaking_block::set_current: pi must sum to 1");
+                ai4b::stop("DPGammaMixture::set_current: pi must sum to 1 "
+                           "(sum = %.17g)", arma::sum(pinew));
             for (std::size_t k = 0; k < K_; ++k)
                 if (!(pinew[k] > 0.0))
-                    throw std::invalid_argument(
-                        "stick_breaking_block::set_current: pi entries must "
-                        "be > 0");
+                    ai4b::stop("DPGammaMixture::set_current: pi entries must "
+                               "be > 0 (pi[%zu] = %g)", k, pinew[k]);
         }
         // shape and rate are the two sub-parameters of the single
         // cluster_atom_block, whose state is one atom-major vector
@@ -500,21 +519,28 @@ public:
             if (params.count("shape")) sh = params.at("shape");
             if (params.count("rate"))  rt = params.at("rate");
             if (sh.n_elem != K_ || rt.n_elem != K_)
-                ai4b::stop("set_current: shape and rate must each have "
-                           "length K_trunc");
+                ai4b::stop("DPGammaMixture::set_current: shape and rate must "
+                           "each have length K_trunc = %zu (got %zu and %zu)",
+                           K_, static_cast<std::size_t>(sh.n_elem),
+                           static_cast<std::size_t>(rt.n_elem));
             // Finite and > 0, as cluster_atom_block::set_current requires.
             for (std::size_t k = 0; k < K_; ++k) {
                 if (!(std::isfinite(sh[k]) && sh[k] > 0.0))
-                    ai4b::stop("set_current: shape must be finite and > 0");
+                    ai4b::stop("DPGammaMixture::set_current: shape must be "
+                               "finite and > 0 (shape[%zu] = %g)", k, sh[k]);
                 if (!(std::isfinite(rt[k]) && rt[k] > 0.0))
-                    ai4b::stop("set_current: rate must be finite and > 0");
+                    ai4b::stop("DPGammaMixture::set_current: rate must be "
+                               "finite and > 0 (rate[%zu] = %g)", k, rt[k]);
             }
         }
-        if (params.count("alpha") && params.at("alpha").n_elem < 1)
-            ai4b::stop("set_current: alpha must have length 1");
+        if (params.count("alpha") && params.at("alpha").n_elem != 1)
+            ai4b::stop("DPGammaMixture::set_current: alpha has length %zu, "
+                       "expected 1",
+                       static_cast<std::size_t>(params.at("alpha").n_elem));
         const double a_new = params.count("alpha") ? params.at("alpha")[0] : 0.0;
         if (params.count("alpha") && !(a_new > 0.0))
-            ai4b::stop("set_current: alpha must be > 0");
+            ai4b::stop("DPGammaMixture::set_current: alpha must be > 0 "
+                       "(got %g)", a_new);
 
         if (params.count("y")) impl_->data().set("y", params.at("y"));
         if (params.count("z")) {
@@ -549,9 +575,9 @@ public:
         }
     }
 
-    /// Posterior-predictive y_rep at the training data. An EMPTY map is the
-    /// only supported argument: the mixture carries no covariates, so there
-    /// is no new design to predict at.
+    /// Posterior-predictive y_rep at the training data. The mixture carries
+    /// no covariates (no declared data input), so every key of new_data is
+    /// ignored, with one warning.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -566,54 +592,39 @@ public:
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("DPGammaMixture::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        if (!new_data.empty())
-            ai4b::stop("DPGammaMixture: predict_at takes an empty list/map -- "
-                       "the model has no covariates. Pass list() to draw "
-                       "y_rep at the training y.");
-
+        // The parents of y_rep, installed per draw.
+        static const char* const kParents[] = {"pi", "shape", "rate"};
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            // No-history mode: one posterior-predictive draw, emitted as a
-            // 1 x N row so both modes share get_history()'s shape.
+            // No-history mode: one posterior-predictive draw from the current
+            // state, emitted as a 1 x N row so both modes share
+            // get_history()'s shape.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                const arma::vec& v = kv.second;
-                arma::mat m(1, v.n_elem);
-                for (std::size_t j = 0; j < v.n_elem; ++j) m(0, j) = v[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            for (const char* k : kParents) replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: draw y_rep per retained posterior draw. shape and
-        // rate are sub-outputs of the "cluster_params" block; pi is its own.
-        AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& pi_hist = hist.at("pi");     // n_draws x K
-        const arma::mat& sh_hist = hist.at("shape");  // n_draws x K
-        const arma::mat& rt_hist = hist.at("rate");   // n_draws x K
-        const std::size_t n_draws = pi_hist.n_rows;
-
-        arma::mat yrep_mat(n_draws, N_);
-        std::uniform_real_distribution<double> unif(0.0, 1.0);
-        for (std::size_t draw = 0; draw < n_draws; ++draw) {
-            for (std::size_t i = 0; i < N_; ++i) {
-                const double u = unif(predict_rng_);
-                double cumul = 0.0;
-                std::size_t z_i = K_ - 1;
-                for (std::size_t k = 0; k < K_; ++k) {
-                    cumul += pi_hist(draw, k);
-                    if (u < cumul) { z_i = k; break; }
-                }
-                // std::gamma_distribution is (shape, SCALE) = (shape, 1/rate).
-                std::gamma_distribution<double> gd(
-                    sh_hist(draw, z_i), 1.0 / rt_hist(draw, z_i));
-                yrep_mat(draw, i) = gd(predict_rng_);
+        // History mode: one row per retained draw, the predict DAG evaluated
+        // at that draw's pi, shape and rate (n_draws x N).
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::uword n_draws = hist.at("pi").n_rows;
+        for (arma::uword r = 0; r < n_draws; ++r) {
+            block_context replaced;
+            for (const char* k : kParents) replaced[k] = hist.at(k).row(r).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(r) = kv.second.t();
             }
         }
-        out.emplace("y_rep", std::move(yrep_mat));
         return out;
     }
 
@@ -621,6 +632,44 @@ public:
     AI4BayesCode::dag_info    get_dag()     const { return impl_->get_dag(); }
 
 private:
+    // When freeze() holds z, cluster_params or pi, each held block first
+    // loads its shared value (label_swap may have relabelled it after the
+    // block's last step), so the block holds, and its history records, the
+    // value get_current() reports. Then label_swap, unless already frozen,
+    // is frozen with zero accepted moves; the return value is label_swap in
+    // that case (step() unfreezes it), else nullptr.
+    AI4BayesCode::block_sampler* hold_label_swap_() {
+        bool z_held = false, cp_held = false, pi_held = false;
+        for (const std::string& nm : impl_->get_frozen()) {
+            const std::string top = nm.substr(0, nm.find('.'));
+            z_held  = z_held  || top == "z";
+            cp_held = cp_held || top == "cluster_params";
+            pi_held = pi_held || top == "pi";
+        }
+        if (!(z_held || cp_held || pi_held)) return nullptr;
+        const auto& dat = impl_->data();
+        if (z_held) impl_->child(0).set_current(dat.get("z"));
+        if (cp_held) {
+            // cluster_atom_block state: [shape_0, rate_0, shape_1, rate_1, ...]
+            const arma::vec& sh = dat.get("shape");
+            const arma::vec& rt = dat.get("rate");
+            arma::vec atoms(2u * K_);
+            for (std::size_t k = 0; k < K_; ++k) {
+                atoms[2 * k]     = sh[k];
+                atoms[2 * k + 1] = rt[k];
+            }
+            impl_->child(1).set_current(atoms);
+        }
+        const arma::vec& pi = dat.get("pi");
+        if (pi_held && std::abs(arma::sum(pi) - 1.0) <= 1e-8 && pi.min() > 0.0)
+            impl_->child(2).set_current(pi);
+        AI4BayesCode::block_sampler& swap = impl_->child(4);
+        if (swap.is_frozen()) return nullptr;
+        swap.set_current(arma::vec(2, arma::fill::zeros));
+        swap.freeze();
+        return &swap;
+    }
+
     std::unique_ptr<composite_block> impl_;
     std::mt19937_64 rng_;
     mutable std::mt19937_64 predict_rng_;   // predict_at() const advances it
@@ -638,8 +687,10 @@ int main() {
     // Two well-separated Gamma groups: (shape 9, rate 3) mean 3, and
     // (shape 40, rate 2) mean 20.
     arma::vec y(n);
-    std::bernoulli_distribution grp(0.4);
-    std::gamma_distribution<double> g1(9.0, 1.0 / 3.0), g2(40.0, 1.0 / 2.0);
+    std::bernoulli_distribution grp(0.4);  // Bernoulli(p = 0.4); E[X] = 0.4
+    // std::gamma_distribution is (shape, SCALE): g1 = Gamma(shape 9, scale 1/3),
+    // g2 = Gamma(shape 40, scale 1/2).
+    std::gamma_distribution<double> g1(9.0, 1.0 / 3.0), g2(40.0, 1.0 / 2.0);  // E[X] = 3 and 20
     for (std::size_t i = 0; i < n; ++i) y[i] = grp(gen) ? g2(gen) : g1(gen);
 
     DPGammaMixture m(y, 12, 1, true);
@@ -675,21 +726,37 @@ int main() {
 #include "AI4BayesCode/rcpp_wrap.hpp"
 RCPP_MODULE(DPGammaMixture) {
     Rcpp::class_<DPGammaMixture>("DPGammaMixture")
-        .constructor<arma::vec, int, int, bool>()
-        .method("step",        &DPGammaMixture::step)
-        .method("get_current", &DPGammaMixture::get_current)
-        .method("set_current", &DPGammaMixture::set_current)
+        .constructor<arma::vec, int, int, bool>(
+            "DPGammaMixture(y, K_trunc = 20, rng_seed = 1, keep_history = "
+            "FALSE): y is the length-N vector of strictly positive data.")
+        .method("step", (void (DPGammaMixture::*)())    &DPGammaMixture::step, "Run one sweep.")
+        .method("step", (void (DPGammaMixture::*)(int)) &DPGammaMixture::step, "Run n sweeps.")
+        AI4BAYESCODE_BIND_GET_CURRENT(DPGammaMixture)
+        .method("set_current", &DPGammaMixture::set_current,
+                "set_current(params): any subset of the keys below; another "
+                "key is ignored with one warning. Parameters: z (length N, "
+                "labels 1..K_trunc), pi (length K_trunc, > 0, sums to 1), "
+                "shape and rate (length K_trunc each, finite and > 0), alpha "
+                "(one value > 0). Read-only: K_trunc (fixed at construction; "
+                "any value changes nothing). DATA: y (length N, finite and "
+                "> 0); N is fixed at construction (a y of another length "
+                "raises; construct a new model to change N). No STRUCTURE "
+                "arguments.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DPGammaMixture::*)(const AI4BayesCode::state_map&) const)
                     &DPGammaMixture::predict_at,
-                "Predict at new_data. Unchanged.")
+                "predict_at(new_data): posterior predictive y_rep (N columns) "
+                "at the training data, one row per retained draw. The model "
+                "has no data input: every key of new_data is ignored with "
+                "one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DPGammaMixture::*)(const AI4BayesCode::state_map&, bool) const)
                     &DPGammaMixture::predict_at,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
-                "single-draw path without discarding the history.")
-        .method("get_history", &DPGammaMixture::get_history)
+                "single-draw path (current state) without discarding the "
+                "history.")
         .method("get_dag",     &DPGammaMixture::get_dag)
+        .method("get_history", &DPGammaMixture::get_history)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(DPGammaMixture)
         ;
 }
@@ -708,16 +775,24 @@ PYBIND11_MODULE(DPGammaMixture, m) {
              pybind11::arg("K_trunc") = 20,
              pybind11::arg("rng_seed")     = 1,
              pybind11::arg("keep_history") = false)
-        .def("step",        &DPGammaMixture::step)
-        .def("get_current", &DPGammaMixture::get_current)
-        .def("set_current", &DPGammaMixture::set_current, pybind11::arg("params"))
+        .def("step", (void (DPGammaMixture::*)())    &DPGammaMixture::step, "Run one sweep.")
+        .def("step", (void (DPGammaMixture::*)(int)) &DPGammaMixture::step, pybind11::arg("n_steps"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(DPGammaMixture)
+        .def("set_current", &DPGammaMixture::set_current, pybind11::arg("params"),
+             "set_current(params): any subset of z, pi, shape, rate, alpha "
+             "(parameters), K_trunc (read-only; changes nothing) and y (DATA, "
+             "length N, > 0; N fixed at construction). Another key is "
+             "ignored with one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (DPGammaMixture::*)(const AI4BayesCode::state_map&, bool) const)
                  &DPGammaMixture::predict_at,
              pybind11::arg("new_data"),
-             pybind11::arg("last_draw_only") = false)
-        .def("get_history", &DPGammaMixture::get_history)
+             pybind11::arg("last_draw_only") = false,
+             "Posterior predictive y_rep at the training data; the model has "
+             "no data input, so every key of new_data is ignored with one "
+             "warning.")
         .def("get_dag",     &DPGammaMixture::get_dag)
+        .def("get_history", &DPGammaMixture::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(DPGammaMixture)
         ;
 }

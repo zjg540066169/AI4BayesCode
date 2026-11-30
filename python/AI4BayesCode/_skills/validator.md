@@ -13,9 +13,8 @@ description: |
 > the `AI4BAYESCODE_BIND_KERNEL_CONTROL` macro, the base class hooks in
 > `block_sampler.hpp`, the composite dispatch in `composite_block.hpp`,
 > and the `joint_nuts_block` slot-level override (Approach B per
-> `joint_nuts_block`) are all shipped. 42 of the 43 examples migrated
-> (ARDLasso remains hand-Gibbs; not yet mixin-enrolled). Layer-3 R2.f
-> (frozen-parameter exclusion) is active for any wrapper that freezes
+> `joint_nuts_block`) are all shipped. All 43 examples migrated. Layer-3
+> R2.f (frozen-parameter exclusion) is active for any wrapper that freezes
 > at least one child.
 
 Validation of a generated sampler proceeds in **three** layers, from
@@ -110,6 +109,10 @@ runner, as a throwaway L3 harness; it is never delivered.
 
 - MAY read anything and compile. It runs the generated model and the
   runner only in L3.
+- Runs the runner(s) and the `@example` blocks with the output folder (the
+  folder that holds `<ClassName>.cpp` and the runner) as the working
+  directory and a null graphics device (R: `pdf(NULL)`; Python: `MPLBACKEND=Agg`),
+  so no plot file such as `Rplots.pdf` is written there.
 - MAY write throwaway files (AD-twin, probes, the R1 script) in its OWN
   scratch directory, and deletes them before it returns.
 - On Windows, call R and Python as `start.md` Sec.1b "On Windows" says (the full
@@ -174,13 +177,14 @@ report and hash check.
 ### 0.7 The R2 gate
 
 **The R2 GATE is rank-R-hat >= 1.05; 1.01 is the strict bar you investigate
-against, not a second gate.** Above 1.01, treat it as a MIXING failure by
+against, not a second gate.** **Above 1.01, treat it as a MIXING failure by
 default -- not a property of the
 posterior.** Do NOT report FAILED with a "multimodal" / "genuinely hard
 posterior" / "ridge R-hat cannot reconcile" rationale UNLESS you can SHOW
 explicit evidence of genuine multimodality: over-dispersed independent chains
-settling in SEPARATED modes with a gap between them, from a KNOWN structural
-symmetry (mixture / label-switching / sign flip) -- NOT two points on one
+settling in SEPARATED modes with a gap between them, that remains after label
+switching is resolved per R2.L (a mixture / label-switching / sign-flip
+symmetry is not itself a FAIL reason) -- NOT two points on one
 connected ridge, and NOT a scale<->coefficient funnel. Absent that evidence it
 is presumed fixable -- look for the parameterization fix before concluding
 failure. If the model uses a `joint_nuts_block`, you are ENCOURAGED (not
@@ -204,7 +208,7 @@ registry is the authoritative cross-reference.
 | 2 | Parallel vs sequential update | Semantic | validator.md Sec.2 | any Gibbs block with vector parameter |
 | 3 | Dead parameters | Semantic | validator.md Sec.3 | always |
 | 4 | Missing intercept / offset | Semantic | validator.md Sec.4 | regression-style likelihood |
-| 5 | Jacobian handling | Semantic | validator.md Sec.5 | any `nuts_block` with a constraint wrap |
+| 5 | Jacobian handling | Semantic | validator.md Sec.5 | any `nuts_block` with a constraint wrap, or a `joint_nuts_block` with a constrained slot |
 | 6 | DAG consistency | Semantic | validator.md Sec.6 | always |
 | 7 | Dependency declaration | Semantic | validator.md Sec.7 | always |
 | 8 | Rcpp API correctness | Semantic | validator.md Sec.8 | always |
@@ -219,10 +223,10 @@ registry is the authoritative cross-reference.
 | 17 | No hand-written Gibbs samplers outside whitelist | Semantic | codegen_priors.md Sec.2e | always |
 | 18 | Dense metric justification + pilot scaling | Semantic | validator.md Sec.18 | joint block with `cfg.use_dense_metric = true` |
 | 19 | Vectorized gradient computation (BLAS compliance) | Semantic | validator.md Sec.19 | any `nuts_block` / `joint_nuts_block*` whose log-density reads a design matrix from ctx |
-| 20 | n_warmup_per_step must stay 0 | Semantic | validator.md Sec.20 | any `nuts_block_config` in the generated cpp |
+| 20 | n_warmup_per_step must stay 0 | Semantic | validator.md Sec.20 | any `nuts_block_config` or `joint_nuts_block_config` in the generated cpp |
 | 21 | VI block contract conformance | Semantic | validator.md Sec.21 | any `vi_block` subclass in the wrapper's composite (inheritance + engine_kind + q-sample-write + history shape) |
-| 22 | VI optimizer = RAABBVI | Semantic | validator.md Sec.22 | any `vi_block` subclass (avgAdam + iterate averaging + R-hat-conv + SKL termination) |
-| 23 | readapt_NUTS state-preservation + RNG separation | Semantic | validator.md Sec.23 | wrapper exposes the kernel-control method `readapt_NUTS` (i.e., contains any `nuts_block` / `joint_nuts_block` child) |
+| 22 | VI optimizer = RAABBVI | Semantic | validator.md Sec.22 | any `vi_block` subclass (avgAdam + iterate averaging + fixed-length epochs + SKL termination) |
+| 23 | readapt_NUTS state-preservation + RNG separation | Semantic | validator.md Sec.23 | the composite contains a child whose `supports_readapt()` is true (`nuts_block`, `joint_nuts_block`, or a block that owns a NUTS kernel; decided from the children, never from the bindings) |
 | 24 | Joint-NUTS pathology pre-flight (funnel NCR / constraint kind / lambda completeness) | Semantic | validator.md Sec.24 + joint_nuts_failure.md | cpp constructs a `joint_nuts_block` |
 | 25 | Trans-dimensional / Dirac-spike must use `rjmcmc_block` (reducibility + silent-slab guard) | Semantic | validator.md Sec.25 + codegen_priors.md Sec.3a Class 2b/4 | model is Sec.3a Class 2b (Dirac point-mass spike) or Class 4 (parameter-space dimension is a random variable) -- i.e. posterior support is a union of manifolds of different dimension |
 | 26 | Kernel-control conformance (freeze / unfreeze / get_frozen / clear_history present + whitelist/blacklist gate + refreeze warning + stale-derived warning) | Semantic | validator.md Sec.26 | always (kernel-control is a universal wrapper category per interface.md Sec.1) |
@@ -271,7 +275,7 @@ contract), #22 (VI optimizer), #23 (readapt_NUTS), #24 (joint-NUTS
 pathology pre-flight), and #25 (rjmcmc / Dirac-spike) fire
 conditionally -- only when the relevant pattern is present (see each
 check's **Trigger**). Check #26 (kernel-control conformance) fires on
-EVERY wrapper -- freeze/unfreeze/get_frozen is a universal category.
+EVERY wrapper -- freeze/unfreeze/get_frozen/clear_history is a universal category.
 
 ### 1. Distribution parameterization
 
@@ -345,7 +349,7 @@ on component k's current value (e.g. spike-and-slab with correlated X).
 some block during the Gibbs sweep.
 
 **What to look for:**
-- A key is `set()` in the constructor but no block updates that key.
+- A parameter key is `set()` in the constructor but no block updates that key.
   A block "updates" a key when:
   - the key matches the block's `name()` (single-parameter blocks), OR
   - the block is a joint block (e.g. `joint_nuts_block`) that writes
@@ -353,10 +357,12 @@ some block during the Gibbs sweep.
     via `current_named_outputs()`. The joint block's own `name()` is
     a label, not a data key, and will not match any sub-parameter key.
 - A block is `add_child()`'d but none of the keys it writes back is
-  read by any other block's `declare_dependencies` (i.e. the block's
+  read by another block's `declare_dependencies`, by a refresher or a
+  predict edge, or returned by `get_current()` (i.e. the block's
   output is genuinely orphaned).
-- A parameter appears in `get_current()` output but its value never changes
-  across `step()` calls
+- A parameter appears in `get_current()` output but no code path of `step()`
+  changes its value (DATA keys, which `get_current(TRUE)` adds, derived
+  constants and the keys of frozen blocks are exempt)
 
 **Fix:** ensure the parameter has a block that samples it, or remove it
 from the model if it's meant to be fixed.
@@ -374,7 +380,8 @@ term `alpha`?
 - The user's model description mentions "regression" but the generated
   code has no constant term
 
-**Fix:** add an intercept block (scalar, real NUTS or normal Gibbs).
+**Fix:** add the intercept to the block that samples the coefficients it is
+coupled with (a REAL slice of their `joint_nuts_block`; codegen_cpp.md Sec.4a).
 
 ### 5. Jacobian handling
 
@@ -400,7 +407,8 @@ body. The wrap function adds them automatically.
 ### 6. DAG consistency
 
 **Check:** the predict DAG edges match the actual data flow in the
-code, AND every key consumed inside a predict refresher is reachable
+code, AND every key consumed inside a predict refresher, other than a
+size-only `d.get` of a DATA key ((C) below), is reachable
 from the predict DAG (so `predict_at(list(K = new))` actually feeds
 into the recomputation).
 
@@ -412,12 +420,13 @@ into the recomputation).
   computation.
 - **MISSING predict-edges or data-input declarations.** For every
   key `K` that a `register_stochastic_refresher` /
-  `register_refresher` lambda reads via `d.get("K")` (or
-  equivalent), at least one of the following must hold:
-    1. `K` is registered as a replaceable input via
-       `declare_data_input("K")`, OR
-    2. `K` appears as the source of a `declare_predict_edges("K", {...})`
-       chain that reaches the refreshed output.
+  `register_refresher` lambda of a computed predict-DAG node reads
+  via `d.get("K")` (or equivalent), except a DATA key whose value is
+  used only for its size (both as in (C) below), both of the
+  following must hold where they apply:
+    1. `declare_predict_edges("K", {<output>})` declares `K` as a direct
+       parent of the refreshed output;
+    2. `declare_data_input("K")` when `K` is user-replaceable data.
 
   **Common failure pattern (regression):** the `y_rep` refresher reads
   `X` via `d.get("X")` to compute `X @ beta`, but the code only
@@ -427,25 +436,33 @@ into the recomputation).
   silently runs with the OLD X (or an empty stub), producing
   meaningless predictions. Compile + R-hat all pass.
 
-**Fix:** for every key read inside a predict refresher, either
-register it as a `declare_data_input` (if it's user-replaceable
-data) or add a `declare_predict_edges` arrow from it to the
-refresher's output (if it's a sampled / derived upstream node).
+**Fix:** for every key read inside a predict refresher, other than a
+size-only `d.get` of a DATA key ((C)), add a
+`declare_predict_edges` arrow from it to the refresher's output, and
+also register it as a `declare_data_input` if it is user-replaceable
+data.
 
 **Sibling check -- predict_at takes and returns exactly what the
 declared predict DAG says.** `get_dag()` is the contract of
 `predict_at`; each of these failing is a FAIL:
 - (a) every key in `$data_inputs` is accepted, in history mode and
   with `last_draw_only = TRUE`;
-- (b) a key that is not in `$data_inputs` raises an error that names
-  it; it is not ignored;
+- (b) a key that is not in `$data_inputs` is ignored with ONE warning
+  (`ai4b::warn_ignored_predict_keys`) that names it and lists the declared
+  data inputs, and the other keys are used; it is never an error; a control
+  key passed in the helper's fourth argument (`n_draws`) is used and not
+  warned about;
 - (c) with every data input at its training value -- `predict_at(list())`
   means exactly this -- the returned keys are exactly the computed nodes
   of `$predict_edges` (every target of an edge), in both paths: a
   declared node missing from the output, or a returned key the graph
   does not declare, fails. A node whose parents are all parameters
   (`s = sds * z`) and a forest / kernel node (`f_bart`) are computed
-  nodes and are returned.
+  nodes and are returned;
+- (d) data inputs indexed by the same observations are declared as one
+  `declare_data_input_group` (row labels with `declare_data_input_labels`);
+  without it, an omitted member is taken at its training value, of the
+  training N.
 
 A strict subset of the data inputs returns the computed nodes outside
 its withheld cone (R1 partial-newdata checks).
@@ -586,13 +603,16 @@ Direct generative parents only. If the user's mermaid shows
 present, AND there must be NO other edges feeding into `theta`.
 
 **(3) `N` has its OWN dedicated refresher.**
-`register_refresher("N", ...)` for deterministic intermediates,
+`register_refresher("N", ...)` for deterministic intermediates (none for
+a forest / kernel node -- `f_bart`, `r`, `f_softbart` -- whose value its
+own block computes and the wrapper supplies per draw;
+composite_block.hpp:921-936),
 `register_stochastic_refresher("N", ...)` for stochastic ones. The
 refresher body reads `N`'s direct parents from `d.get(...)` and
 writes the recomputed value. **`N`'s computation must NOT live
 inside any other node's refresher**, even if it would be more
 "efficient" to inline. Inlining breaks the predict-DAG walk's
-ability to replace `N` (e.g. `predict_at(list(theta = theta_new))`)
+ability to recompute `N`
 and breaks `ai4bayescode_plot_dag(model)`'s ability to visualize the generative
 story.
 
@@ -604,8 +624,9 @@ must read `d.get("theta")`, NOT `d.get("f_bart")` /
 refresher is the symptom of an inlined intermediate -- even if the
 edge `N -> child` IS declared, the child's lambda is still doing
 `N`'s job. Look at every stochastic refresher's lambda body: every
-`d.get(K)` call must correspond to a direct predict-DAG parent of
-the refresher's output node.
+`d.get(K)` call other than a size-only `d.get` of a DATA key ((C))
+must correspond to a direct predict-DAG parent of the refresher's
+output node.
 
 ### Why "fully reconstruct"?
 
@@ -621,7 +642,7 @@ diagram. At `predict_at(list(X = X_new))` time, the framework:
 If `theta` has no slot / no edges / no refresher / its job is done
 inside `y_rep`'s lambda, then `theta` is **not part of the
 computation graph** -- it is a private intermediate in one lambda.
-The user can't query it, replace it, plot it, or audit it. The
+The user can't query it, plot it, or audit it. The
 sampler's posterior may still be correct (sampling lives on a
 different DAG), but the predict-time generative model is silently
 incomplete.
@@ -646,8 +667,9 @@ in R1, next to the R1 predictable-variable check.
 2. Extract from the `.cpp`'s `declare_predict_edges` / `declare_context_edges` /
    `declare_data_input` calls:
    `G = keys/values(predict_edges)  U  keys/values(context_edges)  U  data_inputs`.
-3. Apply the permitted renames (`y -> y_rep`, snake_case
-   conversions like `Z_mat -> Z_mat_flat`). Optional hyperparent
+3. Apply the permitted renames (`y -> y_rep`, in general
+   `<response> -> <response>_rep`, snake_case
+   conversions of a node that is not a data input, like `f_BART -> f_bart`). Optional hyperparent
    nodes that the user explicitly marked as prior-only (e.g.
    `tau_smooth` feeding only an RW2 penalty inside the prior, not
    the generative chain) MAY be omitted; otherwise keep them.
@@ -659,12 +681,19 @@ in R1, next to the R1 predictable-variable check.
 For every node `N  in  U \ {roots, terminals}` (i.e. every
 intermediate), grep the generated `.cpp` for
 `register_refresher("N", ...` OR `register_stochastic_refresher("N", ...`.
-Exactly one such call must exist. Missing => `N` is inlined
+Exactly one such call must exist (none for a forest / kernel node such as
+`f_bart`, which is installed per draw, Ruling A). Missing => `N` is inlined
 somewhere => bug.
 
 **(C) Direct-parent rule per refresher body.**
-For every `register_*refresher("N", lambda)` call, walk the lambda
-body. Collect every `d.get("K")` call. The set of `K`s must equal
+For every `register_*refresher("N", lambda)` call whose output `N` is
+a computed predict-DAG node (a target of `declare_predict_edges`, or
+`<response>_rep`; a derived key of the sampling DAG only, such as
+`XtX` or `cluster_counts`, is not one), walk the lambda body.
+Collect every `d.get("K")` call; a `d.get` of a DATA key whose
+value is used only for its size (`d.get("y").n_elem`, or the total of
+a count vector for a multinomial replicate) is not a parent read and
+is not collected. The set of `K`s must equal
 the direct predict-DAG parents of `N` (read off
 `declare_predict_edges` with target `N`). Reading a transitive
 ancestor (a parent's parent) => `N` is doing its parent's job => the
@@ -683,14 +712,17 @@ same variable, the two still agree.
 
 **(D) Replacement-roundtrip smoke test.**
 `composite_block::predict_at` accepts ONLY keys that are declared DATA
-INPUTS or CHILD BLOCK NAMES (`codegen_cpp.md Sec.6a`); a refresher output
-like `alpha` is neither, and passing it throws `unknown key 'alpha'`. So
+INPUTS, CHILD BLOCK NAMES or predict-DAG SOURCES (`codegen_cpp.md Sec.6a`),
+and the wrapper's `predict_at` accepts only the declared data inputs (any
+other key is ignored with a warning, (b) above); block names and sources
+are passed only in the `replaced` context the wrapper builds. So
 run this on the DATA-INPUT keys, not on every intermediate:
 
 For every declared data input `D`, calling
 `model$predict_at(list(D = D_new))` (where `D_new` is a plausible-shape
 replacement) must:
-- not error,
+- not error, unless the declared graph makes nothing reachable for `{D}`
+  (then the message names a withheld input; R1 partial-newdata (3)),
 - return a result where downstream nodes' values reflect `D_new`
   (NOT the original `D`).
 
@@ -713,14 +745,14 @@ U = {X, Z_mat, beta, tau, theta_raw, f_BART, Zbeta, theta, y, v2}
 
 Generated `get_dag()$predict_edges`:
 ```
-X -> f_bart, Z_mat_flat -> Zbeta, beta -> Zbeta,
+X -> f_bart, Z_mat -> Zbeta, beta -> Zbeta,
 f_bart -> y_rep, Zbeta -> y_rep, tau -> y_rep, v2 -> y_rep
-G = {X, f_bart, Z_mat_flat, Zbeta, beta, tau, v2, y_rep}
+G = {X, f_bart, Z_mat, Zbeta, beta, tau, v2, y_rep}
 ```
 
-After renames `y -> y_rep`, `Z_mat -> Z_mat_flat`:
+After renames `y -> y_rep`, `f_BART -> f_bart`:
 ```
-U' = {X, Z_mat_flat, beta, tau, theta_raw, f_bart, Zbeta, theta, y_rep, v2}
+U' = {X, Z_mat, beta, tau, theta_raw, f_bart, Zbeta, theta, y_rep, v2}
 G \ U'  = {}
 U' \ G  = {theta_raw, theta}     # <- FAIL (A): missing nodes
 ```
@@ -734,8 +766,8 @@ Diagnosing each missing piece:
       `y_rep`'s direct parents per the user DAG are only
       `{theta, v2}`. The four extra reads are exactly the parents
       of the dropped `theta` node.
-- (D) `model$predict_at(list(theta = some_theta_new))` errors with
-      "unknown key 'theta'" (no node to replace).
+- (D) `model$predict_at(list(X = X_new))` returns no `theta`: the node
+      is not in the predict walk.
 
 **All four signs of inlining present. Fix per codegen_cpp.md Sec.6c:**
 - Add `impl_->data().set("theta", arma::vec(N, fill::zeros))`.
@@ -753,13 +785,17 @@ matches the user-approved DAG exactly.
 **Sibling check -- `predict_at` Rcpp wrapper must forward to the
 framework BFS; must not hard-reject partial newdata or shadow-
 implement the predict computation.** Three forbidden patterns
-all violate the same rule: the framework's BFS
+all violate the same rule: wherever the framework's BFS
 (`shared_data.hpp::predict_downstream_of` +
-`predict_stochastic_sampleable`) is the SOLE authority on which
-downstream keys appear in the output. The wrapper's only job is
-to parse `new_data`, place the supplied keys in a
-`block_context replaced`, and call
-`impl_->predict_at(replaced, predict_rng_)`.
+`predict_stochastic_sampleable`) computes a node, it determines which
+downstream keys appear in the output. The wrapper parses `new_data`,
+places each supplied data input, and each omitted data input that is not
+withheld at its training value, in a `block_context replaced`, and calls
+`impl_->predict_at(replaced, predict_rng_)`; it injects forest / kernel
+nodes per draw (Ruling A below) and adds the declared deterministic
+targets that the walk does not recompute in that call (a node whose parents
+are all parameters), so that the output is exactly
+the declared-graph set (R1 compares outputs, not mechanism).
 
 **Forbidden pattern A -- reject ALL non-empty newdata:**
 
@@ -792,7 +828,8 @@ if (!has_v) {
 This pre-empts the framework's selective-output rule, forcing the
 user to either supply ALL N-scaled inputs or get no output. The
 correct behaviour: forward whatever the user supplied; if `v_sq`
-is missing, the BFS will skip `y_rep`, and the output will contain
+is missing, with X, Z and v_sq declared as one co-indexed group, the BFS
+will skip `y_rep`, and the output will contain
 the upstream nodes (`theta_pred`, `theta_mean`, etc.) that ARE
 computable from the supplied subset.
 
@@ -860,10 +897,11 @@ this wrapper have been observed:
 
 The correct behaviour: forward to
 `impl_->predict_at(replaced, predict_rng_)` and return whatever
-the BFS produces. With `replaced = {X, Z_mat_flat}` and `v_sq`
-absent, the output contains `f_bart`, `spline`, `theta_mean`,
-`theta_pred` but NOT `y_rep` -- matching the user's intent without
-any extra wrapper logic. The same code path serves history mode
+the BFS produces. With `replaced = {X, Z}` and `v_sq`
+absent, with X, Z and v_sq declared as one co-indexed group, the output
+contains `f_bart`, `spline`, `theta_mean`,
+`theta_pred` but NOT `y_rep` -- matching the user's intent, with
+f_bart injected per draw (Ruling A). The same code path serves history mode
 by looping draws and calling
 `impl_->predict_at(replaced, predict_rng_)` inside the loop with
 per-draw `replaced["f_bart"]`, `replaced["tau"]`, etc.
@@ -889,7 +927,7 @@ if (X_new.nrow() != N_ || X_new.ncol() != p_)
 **Static grep:**
 
 ```
-grep -E '(X|y).*\bnrow\s*\(\s*\)\s*!=\s*N_|(\.n_elem|\.size\(\))\s*!=\s*N_' examples/*.cpp
+grep -E '(X|y).*\bnrow\s*\(\s*\)\s*!=\s*N_([^A-Za-z0-9_]|$)|(\.n_elem|\.size\(\))\s*!=\s*N_([^A-Za-z0-9_]|$)' examples/*.cpp
 ```
 
 For every hit, the wrapper must either:
@@ -903,17 +941,25 @@ For every hit, the wrapper must either:
   - Clear history if `keep_history_ && N_changed`.
   - Cross-check `X.nrow == y.length` when both keys appear in the
     same call.
+  - While `X` and `y` differ in N (`X` written alone with a new N,
+    `y` not yet), `step()` raises `ai4b::stop` naming both keys.
 
 - **(B) Strict-N branch (LEGACY, DISCOURAGED).** Permitted ONLY when
   the model genuinely requires fixed N (e.g. HMM hidden-state
   length, ARMA / change-point models where N is a model invariant,
   Albert-Chib probit augmentation where the latent z is length-N).
-  Error message MUST name the reason and tell the user to
-  reconstruct:
+  Error message MUST name the current N and the reason, and tell the
+  user to reconstruct:
   ```
-  ai4b::stop("This model fixes N at construction because <REASON>. "
-             "To change N, reconstruct the wrapper.");
+  ai4b::stop("This model fixes N = %d at construction because <REASON>. "
+             "To change N, reconstruct the wrapper.", (int)N_);
   ```
+
+In both branches every check that can raise precedes the first write, so
+a call that raises changes nothing, and the `set_current` doc string
+lists the parameter keys, the DATA keys with their encoding and N rule,
+the read-only keys with the member that restores each, and the STRUCTURE
+arguments (`stateful_interface.md` Sec.4.5, 4.9).
 
 **Common failure trace.** User calls
 `m$set_current(list(X = X_obs, y = y_obs))` where `X_obs` and
@@ -925,9 +971,9 @@ from codegen_cpp.md Sec.7a.
 
 **Sibling check -- refresher must read N dynamically (not capture
 constructor-time `N`).** Any stochastic refresher whose output
-(`y_rep` etc.) depends on N MUST derive N inside the lambda body
-from `X_flat.n_elem / p` or `y.n_elem`, NOT capture it from
-construction scope:
+(`y_rep` etc.) depends on N through a declared data input MUST derive N
+inside the lambda body from that input (`X_flat.n_elem / p`), NOT capture
+it from construction scope:
 
 ```cpp
 // CORRECT:
@@ -946,14 +992,17 @@ construction scope:
 The wrong pattern silently breaks `predict_at(list(X = X_new))`
 with a different sample size -- refresher reads / writes out of
 bounds on the wrongly-sized `y_rep` buffer. Often invisible until
-the user exercises new-X prediction.
+the user exercises new-X prediction. A model with no declared data input
+may capture N; its N is then fixed (`set_current` raises for a `y` of
+another length, `stateful_interface.md` Sec.4.6).
 
 **Sibling check -- `keep_history_` requires a history-mode branch
 in `predict_at` that LOOPS draws (and inside the loop, forwards
 to the framework BFS).** If the class has a `keep_history_` field
 (a constructor parameter `keep_history` stored as a class field),
-the `predict_at` wrapper MUST include an `if (keep_history_)`
-branch that loops over ALL posterior draws and returns an
+the `predict_at` wrapper MUST include a history branch
+(`if (use_history)`, `use_history = keep_history_ && !last_draw_only`)
+that loops over ALL posterior draws and returns an
 `n_draws x N` matrix per refreshed key (e.g., `y_rep`). **Forbidden
 pattern (no loop, single-draw output):**
 
@@ -1008,7 +1057,8 @@ Acceptance conditions (all must hold):
    used as that parameter's prior hyperparameter in the wrapper /
    log-density. Grep: for each `declare_context_edges("K", {"P"})`,
    `K` must be a `data().set("K", ...)` slot AND the log-density / prior
-   for `P` must reference `K`. Inventing an edge with no code basis
+   for `P` must reference `K`, or `K` is the forest / kernel label of
+   condition 4. Inventing an edge with no code basis
    is a bug.
 2. **No-fabricated-constant-nodes.** If a prior is a hardcoded
    constant with no named slot (`mu ~ N(0,100^2)`,
@@ -1025,10 +1075,10 @@ Acceptance conditions (all must hold):
    context edge (`BART->f_bart`, `genBART->r`, `amplitude->K_matrix`),
    parallel to the `BART->f_bart` edge in `examples/BartNoise.cpp`.
 
-Detection (runtime, R1): `ai4bayescode_plot_dag(model)` must render the prior context faded and
-the solid predict sub-DAG unchanged; `predict_at(list())` output keys
-must be IDENTICAL with and without context edges (proves BFS
-isolation). See codegen_cpp.md Sec.6c "Generative-DAG context edges" and
+Detection: static, condition 3 above; R1's expected key set is built from
+`predict_edges` only, so context edges cannot change it.
+`ai4bayescode_plot_dag(model)` renders the prior context faded and the
+solid predict sub-DAG unchanged. See codegen_cpp.md Sec.6c "Generative-DAG context edges" and
 system_design.md Sec.4 "Generative DAG -- context edges".
 
 **Sibling check -- history-mode shadow carve-out (Q5 Ruling A) +
@@ -1047,15 +1097,19 @@ correctness bug (fixed 2026-05-15). Any wrapper whose
 (b) **History-mode shadow carve-out (Ruling A).** `keep_history=TRUE`
 `predict_at` MAY use a manual per-draw loop ONLY when the per-draw
 quantities are tree forests (bart/genbart/softbart) or
-`joint_nuts_block` sub-params (alpha/beta/u, Intercept/log_*, z) that
-the framework's replaced-key validation (data_inputs  U  block names)
-cannot accept. Conditions: the loop computes `y_rep` with the SAME
+`joint_nuts_block` sub-params (alpha/beta/u, Intercept/log_*, z) that are
+not predict-DAG sources, which the framework's replaced-key validation
+(data_inputs  U  block names  U  predict-DAG sources) cannot accept. Conditions: the loop computes `y_rep` with the SAME
 generative formula as the registered refreshers (gate: equivalence /
 R-reference); the STATEFUL path still routes through
 `impl_->predict_at` (no shadow there); `ai4bayescode_plot_dag` still reflects the
 fully reconstructed predict DAG. Forbidden pattern C does NOT apply
 to these. `examples/BartNoise.cpp` is conformant under this
-carve-out. See system_design.md Sec.5 (Q5 ruling).
+carve-out. See system_design.md Sec.5 (Q5 ruling). At new covariates a
+forest's row d comes from the forest of stored draw d, stored only with
+`keep_tree = TRUE`: with `keep_tree_` false and more than one stored draw
+the history path raises `ai4b::stop` whose message says to construct with
+`keep_tree = TRUE`.
 
 ### 7. Dependency declaration
 
@@ -1182,11 +1236,12 @@ slicing is off by one.
    Jacobian bookkeeping. If every slice is REAL the concatenated vector
    is already on the identity scale and no transform is applied.
 
-4. **Log |Jacobian| added once, per sub-parameter, on the right slice.**
+4. **No log|Jacobian| in the log-density; the block adds it once, per
+   sub-parameter, on the right slice.**
    If a sub-param is positive (log transform) or simplex (stick-
-   breaking), its Jacobian term appears exactly once and reads only
-   from its own slice of `theta_cat`. Double-counting or cross-slice
-   reads both produce silent miscalibration.
+   breaking), the block adds its Jacobian term once, from its own slice
+   of `theta_cat`; the log-density adds none. Double-counting or
+   cross-slice reads both produce silent miscalibration.
 
 5. **set_current / write-back splits by the same offset map used in
    log_density.** After each NUTS update, the concatenated draw is
@@ -1195,9 +1250,11 @@ slicing is off by one.
    lambda. A mismatch means the next Gibbs sweep reads swapped
    parameters and the chain silently produces garbage.
 
-6. **Construction-time dimension asserts.** The constructor must
-   assert `theta_cat.n_elem == sum(sub_param_dims)`; the log-density
-   lambda must assert on its input dim on first call. These cheap
+6. **Construction-time dimension asserts.** The `joint_nuts_block`
+   constructor asserts `initial_cat.n_elem == sum(sub_param dims)`
+   (joint_nuts_block.hpp:456-463); the log-density lambda must raise
+   `ai4b::stop`, not return -inf, when `theta_cat.n_elem` differs from
+   the dims it slices. These cheap
    asserts catch the majority of bugs 1, 3, and 5 before any chain
    runs.
 
@@ -1245,8 +1302,9 @@ differences against a plain-double log-density written from the confirmed
 model (`codegen_cpp.md` Sec.6b (2b)). FD precision is ~1e-5 vs AD's ~1e-8.
 
 The validator compiles the verify file, calls the verify function, and
-asserts every `max_grad` and `max_dlp` < 1e-8 for AD-backed blocks /
-< 1e-5 for FD-backed blocks. It deletes the verify file before it returns. The
+asserts every `max_grad` and `max_dlp`, divided by max(1, |the AD value|),
+< 1e-8 for AD-backed blocks / < 1e-5 for FD-backed blocks (an absolute bound
+is out of reach when |lp| is large, e.g. ~1e6). It deletes the verify file before it returns. The
 production `.cpp` is delivered unchanged -- no `#ifdef`, no autodiff
 code, no Eigen, no verification artifacts. User never sees verification code.
 
@@ -1396,7 +1454,7 @@ production, no probe scaffolding visible to the user).
 **Companion file template:**
 
 ```cpp
-#include <RcppArmadillo.h>
+#include <armadillo>
 #include "AI4BayesCode/rjmcmc_custom_bijection.hpp"
 #include <cmath>
 #include <iostream>
@@ -1546,17 +1604,18 @@ diagonal, escalate on diagnostics.
    - **Posterior class known to be intrinsically anisotropic.**
      E.g., "GP banana ridge per `codegen_priors.md Sec.2b`". Cite the
      documentation. **NOTE -- a CENTERED scale-governed hierarchical
-     effect is NOT a valid dense justification:** it is a hard Check
-     #24(a) FAIL, and the only accepted fix is non-centered
-     reparameterization (NCR), not dense metric. Dense cannot rescue a
-     funnel that freezes under any static metric (a centered
+     effect is NOT a valid dense justification:** without the
+     `// Sampling note:` line of Check #24(a) (a data property, e.g. many
+     observations per group) it is a hard Check #24(a) FAIL, and the fix
+     is non-centered reparameterization (NCR), not dense metric. Dense
+     cannot rescue a funnel that freezes under any static metric (a centered
      scale-governed hierarchical model -> ESS=NA; joint_nuts_failure.md
      Mode-1). Do NOT keep a centered
      scale-governed effect and justify it with dense.
 
 2. **Pilot scaling** -- `cfg.dense_metric_pilot_iters >= max(2000,
    100 * d)` where `d = sum(s.dim for s in cfg.sub_params)`. The
-   default `500` is undersized for any d >= 5. For an 11-dim joint
+   default `200` is undersized for any d >= 5. For an 11-dim joint
    block, that's `max(2000, 1100) = 2000`.
 
 3. **Warmup overhead** -- `cfg.n_warmup_first_call >=
@@ -1671,7 +1730,7 @@ or the full joint pattern in `codegen_cpp.md Sec.6.1` "Joint case".
 
 ### 20. n_warmup_per_step must stay 0
 
-**Trigger:** any `nuts_block_config` in the generated cpp.
+**Trigger:** any `nuts_block_config` or `joint_nuts_block_config` in the generated cpp.
 
 **Why:** setting `cfg.n_warmup_per_step > 0` re-enables a chain-state
 corruption mechanism that the 2026-04-12 mcmclib NUTS bugfix removed
@@ -1782,25 +1841,25 @@ unchanged and the framework dispatches via a virtual hook) the new
 VI block's hook implementation.
 
 **(c) get_history() shape for VI children.** Tier A wrapper's
-`get_history()` returns a `history_map` (name -> arma::mat) with one entry per child. For
-each VI child, the entry must be:
+`get_history()` returns a `history_map` (name -> arma::mat): every entry a
+matrix, all with one row per sweep (R1). For each VI child `<name>`, the
+library block supplies two entries after the first recorded sweep (before
+it, only `<name>`, with the fallback row: the q-mean, or phi for a
+categorical block):
 
-```cpp
-Rcpp::List::create(
-  Rcpp::Named("elbo")   = NumericVector(n_steps),
-  Rcpp::Named("mu")     = NumericMatrix(n_steps, K),
-  Rcpp::Named("log_sd") = NumericMatrix(n_steps, K),
-  Rcpp::Named("gamma")  = NumericVector(n_steps),
-  Rcpp::Named("epoch")  = IntegerVector(n_steps),
-  Rcpp::Named("final_khat") = NumericVector::create(NA_REAL)   // filled by step()
-);
-```
+- `<name>`: the per-sweep q-draws the composite wrote to shared_data;
+- `<name>__vi_history`: the optimizer trajectory, one row per sweep,
+  columns `[elbo, gamma, epoch, <q parameters>, final_khat]`
+  (`<q parameters>`: `mu, log_sd` for mean-field, `mu` and the packed
+  Cholesky factor for full-rank, `eta, phi` for categorical; `final_khat` in
+  the last column, the same value in every row, NaN before SKL
+  termination).
 
-NOT a posterior-draw matrix (which is what MCMC children return). The
+The `<name>__vi_history` rows are NOT a posterior-draw matrix. The
 draws-over-an-optimization-path are NOT posterior samples -- q is
 changing as lambda updates, so concatenating them is not a valid sample.
-Verify the wrapper's `get_history()` body distinguishes child engine
-kinds when assembling the output.
+Verify the wrapper's `get_history()` passes both entries through from
+`impl_->get_history()` and adds no list-valued or metadata entry.
 
 **(d) set_current(list(...)) dispatcher routes VI keys correctly.**
 For each VI child named `<param>`:
@@ -1809,17 +1868,19 @@ For each VI child named `<param>`:
   log_sd / L unchanged)
 - `list(<param>_mean = mu_vec, <param>_log_sd = ls_vec)` -> calls
   `vi_child->set_variational_state(mu_vec, ls_vec)` (mean + log_sd)
-- Unknown keys silently ignored (Sec.7 contract preserved)
-- Impossible keys (`<param>_chol_diag` for a mean-field VI block)
-  rejected via `ai4b::stop` with a precise message
+- Unknown keys ignored with ONE warning
+  (`ai4b::warn_ignored_set_current_keys`) that names them and lists the
+  accepted keys (R1 set_current (4))
+- Keys a mean-field VI block cannot take (`<param>_chol_diag`) are
+  ignored with the same warning
 
 **Common failure modes:**
 
 - Composite writes `current()` instead of `current_sample(rng)` ->
   Tier B implementation works fine standalone but breaks the moment a
   user composes the VI block with an MCMC sibling. Silent.
-- `get_history()` returns a posterior-draw matrix (e.g., flat
-  concatenation of mu_t over t) -> users interpret it as a posterior
+- `get_history()` returns the optimizer trajectory (e.g., mu_t over t)
+  under the bare `<name>` key -> users interpret it as a posterior
   sample and produce wrong inference downstream. Silent.
 - Subclass overrides `engine_kind()` to return `MCMC` because the
   developer thought "engine_kind is for composite dispatch only,
@@ -1837,8 +1898,8 @@ subclasses just have to derive from `vi_block` and not re-override
 
 **Static review on the generated `.cpp`** + the block's header:
 
-A VI block must use `vi_optimizer::raabbvi` (or the equivalent
-RAABBVI struct, header-only in `include/AI4BayesCode/vi_optimizer.hpp`)
+A VI block must use `vi_optimizer::raabbvi_config` + `avgAdam_step` +
+`skl_terminate` (header-only, `include/AI4BayesCode/vi_optimizer.hpp`)
 as its default step engine. Specifically, all four ingredients must
 be present:
 
@@ -1849,13 +1910,12 @@ be present:
 2. **Polyak-Ruppert iterate averaging**: the optimizer maintains a
    running average `lambda_bar_gamma` of the iterates within each
    learning-rate epoch gamma, separate from the raw `lambda`.
-3. **R-hat-based convergence detection per fixed gamma**: within each gamma
-   epoch, treat iterates as a single chain and compute
-   `R-hat_max(W) < 1.1` for adaptive window `W  in  [W_min, 0.95*k]`.
-   When detected, declare the epoch converged and shrink gamma.
-4. **SKL inefficiency-index termination**: outer loop computes
-   I = RSKL x RI between successive averaged iterates `lambda_bar_{gamma_k}`
-   and `lambda_bar_{gamma_{k-1}}`; when I < tau (default tau = 0.1), terminate.
+3. **Fixed-length gamma epochs (v1)**: `inner_iter_per_epoch` steps
+   (default 200) per learning rate, then gamma shrinks; R-hat-based
+   detection is v2.
+4. **RSKL termination (v1)**: RSKL = SKL(lambda-bar_k, lambda-bar_{k-1}) /
+   SKL(lambda-bar_k, lambda-bar_0) < tau (default 0.1) terminates; the RI
+   factor is v2.
 
 **Rejected as VI defaults**:
 - Plain stochastic gradient descent -- known-bad for VI; ELBO is
@@ -1878,12 +1938,12 @@ be present:
 **Verify by grep on the VI block's `.hpp` AND the wrapper `.cpp`:**
 
 ```bash
-# vi_block subclass must reference raabbvi (or vi_optimizer::*::raabbvi)
+# vi_block subclass must reference vi_optimizer (raabbvi_config, avgAdam_step, skl_terminate)
 grep -nE 'vi_optimizer|raabbvi' include/AI4BayesCode/<vi_block>.hpp
 
 # No plain Adam/SGD/ELBO-window in the block's update body
 grep -nE 'plain_adam|plain_sgd|elbo_window' include/AI4BayesCode/<vi_block>.hpp
-# (above should return nothing -- all updates go through raabbvi)
+# (above should return nothing -- all updates go through vi_optimizer)
 ```
 
 **Common failure modes:**
@@ -1910,9 +1970,11 @@ sweep, not here. What remains at L2 is the STATIC half: the separate RNG
 stream and the binding macros in the source. Never mark the behavioural half
 PASS from static reasoning.
 
-**Trigger:** Any wrapper whose composite CONTAINS at least one `nuts_block`
-or `joint_nuts_block` child. This is a property of the MODEL, not of the
-bindings, and the distinction is load-bearing.
+**Trigger:** Any wrapper whose composite CONTAINS at least one child whose
+`supports_readapt()` is true: a `nuts_block`, a `joint_nuts_block`, or a block
+that owns a NUTS kernel and overrides `supports_readapt()`
+(`composite_block::any_child_supports_readapt()`). This is a property of the
+MODEL, not of the bindings, and the distinction is load-bearing.
 
 An earlier wording made "exposes readapt_NUTS" and "contains a NUTS child"
 interchangeable. They are not: a wrapper that contains a NUTS kernel but
@@ -1921,18 +1983,20 @@ reading the trigger off the bindings made the check vanish for exactly the
 model that needed it -- the omission cancelled its own detection. Decide the
 trigger from the composite's children, never from the method list.
 
-**(0) The method must be there. Every model with a NUTS kernel exposes
+**(0) The method must be there. Every model with such a child exposes
 `readapt_NUTS`. No exception.** A NUTS chain that cannot be re-adapted cannot
 be used online or sequentially, and the caller has no way to discover that
 except by the method being absent. A missing binding is a FAIL of this check,
 never an N/A.
 
-Both arities must be bound, as separate `.method("readapt_NUTS", ...)`
-overloads with explicit casts -- `(int, bool, int)` and
-`(int, bool, int, double)` -- because Rcpp modules dispatch on arity and
-IGNORE C++ default arguments. Note this is why the binding cannot live in
+Both arities must be bound -- `(int, bool, int)` and
+`(int, bool, int, double)` -- by `AI4BAYESCODE_BIND_READAPT_NUTS(<ClassName>)`
+or by separate `.method("readapt_NUTS", ...)` overloads with explicit
+casts, because Rcpp modules dispatch on arity and IGNORE C++ default
+arguments; in PYBIND11_MODULE by `AI4BAYESCODE_PYBIND_READAPT_NUTS(<ClassName>)`
+or one `.def` with the four keyword arguments. Note this is why the binding cannot live in
 `AI4BAYESCODE_BIND_KERNEL_CONTROL`: that macro is unconditional and every
-wrapper inherits freeze/unfreeze/get_frozen from `kernel_control_mixin`,
+wrapper inherits freeze/unfreeze/get_frozen/clear_history from `kernel_control_mixin`,
 whereas `readapt_NUTS` exists only on the models that have a NUTS kernel
 (16 of the 43 shipped examples) and needs the concrete class name in its
 casts. Bind it in each model's RCPP_MODULE block.
@@ -1940,19 +2004,20 @@ casts. Bind it in each model's RCPP_MODULE block.
 **Sub-checks** -- (a) and (b) are static (L2); (c) is runtime (R1). All
 must pass:
 
-**(a) State preservation -- static grep.** The wrapper's
-`readapt_NUTS(int n, bool reset)` body must:
-
-1. Snapshot the chain state (composite's `shared_data` + each
-   block's current draw) BEFORE running internal `step()`s.
-2. Restore from the snapshot AFTER the n iterations complete.
+**(a) State preservation -- static review.** The wrapper's
+`readapt_NUTS(int n, bool reset, int max_tree_depth, double target_accept)`
+body forwards to `impl_->readapt_NUTS(n, reset, readapt_rng_, ...)`:
+`composite_block::readapt_NUTS` runs each NUTS child's readapt, and each
+NUTS child restores its own chain state at the end of it ("Compositional
+behavior" below). Wrapper state outside `impl_` that the body changes is
+snapshotted BEFORE the n iterations and restored AFTER them. A body that
+does not forward to `impl_->readapt_NUTS`, or that calls `step()` or writes
+`shared_data` itself, FAILS.
 
 No exception. The entire point of `readapt_NUTS` is that the chain
-state is preserved bitwise across the call. Acceptable patterns
-include a per-call `auto snapshot = impl_->snapshot_state();
-... ; impl_->restore_state(snapshot);` pair, or an equivalent
-RAII guard. If neither snapshot nor restore appears in the body,
-the check FAILS.
+state is preserved bitwise across the call; the criterion is the bitwise
+R1 test (c). `composite_block` has no `snapshot_state()` /
+`restore_state()` API, and the body calls none.
 
 **(b) RNG separation -- static grep.** Every RNG-consuming
 operation inside `readapt_NUTS` must use `readapt_rng_`, NOT
@@ -1961,8 +2026,8 @@ operation inside `readapt_NUTS` must use `readapt_rng_`, NOT
 contaminate `predict_at`). Grep:
 
 ```
-grep -nE "rng_\\b|predict_rng_\\b" examples/<ClassName>.cpp |
-  grep -A 0 "readapt_NUTS"      # must return zero matches
+grep -nwE "rng_|predict_rng_" examples/<ClassName>.cpp |
+  grep -A 0 "readapt_NUTS"      # must return zero matches; -w: readapt_rng_ is no match
 ```
 
 The wrapper's `readapt_NUTS` body should reference ONLY
@@ -1976,15 +2041,18 @@ equivalent form):
 ```r
 m <- new(<ClassName>, ...)
 for (i in 1:10) m$step(1L)             # advance to a non-init state
-s_before <- m$get_current()
+s_before <- by_name(m$get_current())   # by_name, hist_rows: R1 script code
+h_before <- hist_rows(m)
 m$readapt_NUTS(500L, FALSE, -1L)   # all three: Rcpp ignores C++ defaults
-s_after  <- m$get_current()
-stopifnot(identical(s_before, s_after))
+s_after  <- by_name(m$get_current())
+stopifnot(identical(s_before, s_after),
+          identical(h_before, hist_rows(m)))   # no history row added
 ```
 
 `identical()` is bitwise -- no floating-point tolerance -- because
 restore-from-snapshot is a pure assignment, NOT a re-derivation.
-If the test fails, the snapshot/restore implementation is buggy
+If the test fails, a NUTS child's end-of-readapt restore, or the restore
+of wrapper state outside `impl_`, is incomplete
 (missing keys, wrong order, partial restore, etc.).
 
 **Why this check exists**
@@ -2040,11 +2108,16 @@ the escalation ladder.
 **(a) Funnel NCR verification.** If the prompt declares a hierarchical
 funnel -- a positive scale parameter (tau, sigma) governing the spread of raw
 effects (`raw_j ~ Normal(*, scale)`) -- the cpp MUST use the non-centered
-form: a standardized `eta_j` sub-param (`REAL`) plus a DETERMINISTIC
+form, the default for every scale-governed random effect (one exception,
+the Sampling note below): a standardized `eta_j` sub-param (`REAL`) plus a DETERMINISTIC
 `theta_j := loc + scale * eta_j` computed inside the log-density (and/or a
 refresher), NOT a centered `theta_j ~ Normal(loc, scale)` sub-param.
 Static check: inspect the joint `sub_params` + log-density for the centered
-pattern; FAIL if a scale-governed effect is sampled centered. Rationale:
+pattern; FAIL if a scale-governed effect is sampled centered or partially
+non-centered with no line `// Sampling note: <reason>` within the 20 lines
+above the code that declares that level (its slot in the joint log-density
+layout or its block), the reason stating the data property (e.g. many
+observations per group). Rationale:
 centered + joint NUTS FREEZES on the funnel (empirically a centered
 scale-governed hierarchical model -> random-effect ESS = NA and R-hat
 blows up; the non-centered form is the verified fix). Fix:
@@ -2055,7 +2128,8 @@ blows up; the non-centered form is the verified fix). Fix:
   centered vs non-centered are the SAME posterior in different sampler
   coordinates, so NCR is a sampler-level choice, not part of the model. If
   the funnel pattern matches, NCR is MANDATORY regardless of what the model
-  is called -- a name (or filename) containing "centered" is NOT a spec
+  is called (the Sampling-note exception above requires a data property,
+  never a name) -- a name (or filename) containing "centered" is NOT a spec
   instruction to sample centered and is NOT a valid reason to skip NCR.
   FAIL any 24(a) waiver whose justification is "the name asks for centered"
   (or similar name-derived reasoning): re-read the prompt's math; if it is a
@@ -2067,7 +2141,9 @@ blows up; the non-centered form is the verified fix). Fix:
 
 **(b) Constraint-kind consistency.** Each sub-param's `joint_constraint`
 must match the prompt's declared support: a positive scale -> `POSITIVE`; a
-real mean / effect / coefficient -> `REAL`. Static match against the prompt.
+real mean / effect / coefficient -> `REAL` (the diagonal of a lower-triangular
+factor-loading matrix -> `POSITIVE` under the default identification of
+`joint_nuts_failure.md` Form E). Static match against the prompt.
 FAIL on mismatch (e.g. a variance declared `REAL` would be sampled
 unconstrained and admit negative draws). The block adds each POSITIVE
 slice's `log|Jacobian|` via `constraints::positive::wrap` -- so the user's
@@ -2110,8 +2186,10 @@ user Jacobian; `continuous_update` hook for mixing).
   `beta_j` forced to 0 in the spike state. The state space
   `{(0,0)}  U  {1}xR` is not a fixed-dim manifold; the chain is **not
   irreducible** -- the `gamma` indicator ratchets to all-active and FREEZES.
-  This mode IS runtime-detectable (Layer-3 R2 sees `gamma` ESS~=0 / R-hat=Inf /
-  zero within-chain variance), but the static catch is cleaner and earlier.
+  Layer-3 R2 does not reliably detect this mode: once both chains hold the
+  all-active `gamma`, its columns are constant and identical across chains,
+  their R-hat / ESS are NA, and `diag_one` drops them (`na.rm`); the static
+  catch is the reliable one.
 
 - **(B) Marginalize-gamma-into-a-NUTS-lambda** -- integrating `gamma` out and
   putting the marginal on `beta_j` inside a `nuts_block` / `joint_nuts_block`
@@ -2140,10 +2218,11 @@ deliberate MODELING choice elicited at gen-time (Sec.3a), not guessed.
 this is reducible (mode A, freezes) or silently slab-only (mode B, passes all
 runtime diagnostics). Route via Sec.3a Class 2b/4 -> rjmcmc_block."
 
-**Relationship to other checks:** complements Layer-3 R2 (which catches mode A's
-freeze but is blind to mode B) and R2.s (which handles R-hat *exclusion* once
-the Dirac spike is sampled CORRECTLY by rjmcmc). #25 is the only line of
-defense against mode B.
+**Relationship to other checks:** complements Layer-3 R2 (blind to mode B, and
+to mode A once both chains hold the same all-active `gamma`) and R2.s (which
+handles R-hat *exclusion* once the Dirac spike is sampled CORRECTLY by
+rjmcmc). #25 is the only line of defense against mode B and the only reliable
+one against mode A.
 
 ---
 
@@ -2199,8 +2278,9 @@ res <- tryCatch(m$freeze(), error = identity)
 stopifnot(inherits(res, "error"))
 ```
 
-If the composite contains any block from the freeze BLACKLIST
-(`bart_block` / `genbart_block` / `hmm_block` / any `vi_block` subclass),
+If the composite contains any block from the freeze BLACKLIST (every
+child whose `supports_freeze()` is false: `bart_block` / `genbart_block` /
+`softbart_block` / `hmm_block` / any `vi_block` subclass),
 the R1 script ALSO asserts:
 
 ```r
@@ -2215,15 +2295,17 @@ includes:
 
 ```r
 m$freeze("<whitelist_block_name>")
-w <- tryCatch(m$freeze("<whitelist_block_name>"),
-              warning = function(w) w)
-stopifnot(inherits(w, "warning"))    # redundant refreeze warns
+w <- warnings_of(m$freeze("<whitelist_block_name>"))   # warnings_of: R1 script code
+stopifnot(any(grepl("already frozen", w, fixed = TRUE)))   # redundant refreeze warns
 
-# state preserved across freeze + step()
-before <- m$get_current()[["<whitelist_block_name>"]]
+# state preserved across freeze + step(), on the get_current() keys of the
+# block: its name; a joint_nuts_block's slot names; an rjmcmc_block's
+# gamma_key and beta_key
+keys   <- c("<get_current() keys of whitelist_block_name>")
+before <- m$get_current()[keys]
 m$step(1L)
-after  <- m$get_current()[["<whitelist_block_name>"]]
-stopifnot(identical(before, after))  # frozen block's value unchanged
+after  <- m$get_current()[keys]
+stopifnot(all(keys %in% names(before)), identical(before, after))  # frozen block's values unchanged
 
 # unfreeze() with no arg = all
 m$unfreeze()
@@ -2237,7 +2319,7 @@ freeze:
 # joint_nuts_block("<joint_name>", slots = list(..., <slot_name>, ...))
 m$set_current(list(<slot_name> = <value>))
 m$freeze("<slot_name>")               # slot-level, NOT whole-block
-stopifnot(m$get_frozen() == "<slot_name>")   # slot name, not the joint block name
+stopifnot(identical(m$get_frozen(), "<joint_name>.<slot_name>"))   # canonical dot path
 before <- m$get_current()[["<slot_name>"]]
 m$step(1L)                             # remaining slots continue to sample jointly
 after  <- m$get_current()[["<slot_name>"]]
@@ -2278,14 +2360,15 @@ If the composite includes any `rjmcmc_block`, ALSO test sub-key freeze:
 # NOT nested under the block name. See the rjmcmc row in
 # families.md Sec.13 for the
 # get_current() shape spec.
-m$freeze("<rj_name>.gamma")            # freeze ONLY the trans-dim sweep
-stopifnot("<rj_name>.gamma" %in% m$get_frozen())
-# active betas still sample via continuous_update
+# rjmcmc_block freezes BOTH sub-keys or the whole block: with exactly one
+# sub-key frozen, the next step() raises an error.
+m$freeze(c("<rj_name>.<gamma_key>", "<rj_name>.<beta_key>"))
+stopifnot(all(c("<rj_name>.<gamma_key>", "<rj_name>.<beta_key>") %in% m$get_frozen()))
 gamma_before <- m$get_current()[["<gamma_key>"]]
+beta_before  <- m$get_current()[["<beta_key>"]]
 m$step(10L)
-gamma_after  <- m$get_current()[["<gamma_key>"]]
-stopifnot(identical(gamma_before, gamma_after))   # active-set unchanged
-# beta may have changed via continuous_update
+stopifnot(identical(gamma_before, m$get_current()[["<gamma_key>"]]),   # active set unchanged
+          identical(beta_before,  m$get_current()[["<beta_key>"]]))
 m$unfreeze()
 ```
 
@@ -2322,10 +2405,13 @@ Also test the checkpoint restore round-trip closure (freeze -> get_frozen
 # Freeze a mix of forms first. get_dag() exposes the DAG edges
 # (gibbs_reads / gibbs_invalidates / predict_edges / context_edges /
 # data_inputs) -- NOT a block list, so pick the targets from the
-# composition in the generated .cpp: add "<component_name>" if the model
-# has a joint_nuts_block, "<rj_name>.gamma" if it has an rjmcmc_block,
-# and always the whitelisted block name.
-targets <- c("<whitelist_block_name>")   # + the forms this model supports
+# composition in the generated .cpp, in the canonical form get_frozen()
+# returns: add "<joint_name>.<slot_name>" if the model has a
+# joint_nuts_block, both "<rj_name>.<gamma_key>" and "<rj_name>.<beta_key>"
+# if it has an rjmcmc_block, and the name of a whitelisted child other than
+# those blocks (get_frozen() lists a whole-block-frozen child by its name
+# only, without its sub-names).
+targets <- c(<the forms above that this model has>)   # skip this test if none
 m$freeze(targets)
 
 # Snapshot get_frozen output (dot-paths preserved; DFS pre-order per Sec.10.b/c)
@@ -2343,20 +2429,18 @@ m$unfreeze()
 ```
 
 **(d) Stale-derived warning -- runtime R test.** For any wrapper whose
-composite has a deterministic refresher (`register_refresher(key, fn)`)
-that reads a whitelisted block's `name()`, the validator's R1 script
-includes a test that freezing that block emits an `Rcpp::warning`
+composite has a whitelisted block with a `declare_invalidates` key that
+is not declared with `declare_refreshed_after_set_current` -- the case in
+which `composite_block::freeze` emits this warning -- the validator's R1
+script includes a test that freezing that block emits an `Rcpp::warning`
 mentioning the downstream derived key:
 
 ```r
-w <- tryCatch(m$freeze("<upstream_of_derived_key>"),
-              warning = function(w) w)
-stopifnot(inherits(w, "warning"),
-          grepl("derived key", conditionMessage(w)))
+w <- warnings_of(m$freeze("<upstream_of_derived_key>"))
+stopifnot(any(grepl("derived key", w, fixed = TRUE)))
 ```
 
-If the composite has NO deterministic refresher over any whitelisted
-block's output, this sub-check is skipped.
+If no whitelisted block has such a key, this sub-check is skipped.
 
 **Why this check exists**
 
@@ -2390,11 +2474,11 @@ before the sampler ships.
 `composite_block::freeze(names)` validates every name is a known child
 and belongs to a WHITELIST family; unknown -> ai4b::stop; blacklist ->
 ai4b::stop; already-frozen -> Rcpp::warning; static-Gibbs-DAG check
-emits Rcpp::warning if the frozen name is upstream of a registered
-refresher whose key the wrapper has not declared with
+emits Rcpp::warning if the frozen block has a `declare_invalidates` key
+not declared with
 `declare_refreshed_after_set_current`. Validator does NOT check this dispatch logic -- it's
 covered by `composite_block`'s own unit tests. The wrapper-level
-audit above only ensures the three methods are correctly bound and
+audit above only ensures the four methods are correctly bound and
 behave through the R interface.
 
 ---
@@ -2418,10 +2502,16 @@ in which case the comparison means nothing.
 
 ### R1. Smoke test
 
+`skills/stateful_interface.md` states, for the generator, the constructor
+and member-function rules that R1 checks.
+
 **Owner:** the validator, in its own scratch script, on a fresh model,
 before any chain. Every runtime test in this section -- and the runtime
 parts of Checks #6, #23 and #26 -- goes in that one script; the runner does
-not repeat them. R1 also runs the `.cpp`'s `@example` block(s) as written;
+not repeat them. The fresh model is `new(<Class>, <DATA and STRUCTURE
+arguments by name>, rng_seed = <seed>, keep_history = TRUE)`, plus
+`keep_tree = TRUE` for a model with a `bart_block` / `genbart_block` /
+`softbart_block` child; every other argument is omitted (its default applies). R1 also runs the `.cpp`'s `@example` block(s) as written;
 an error in one is an R1 FAIL.
 For a model with a `bart_block` or `genbart_block`, a `sin`, `cos` or `tan`
 term in the DGP of the `@example` blocks or the `int main()` demo is also an
@@ -2445,32 +2535,55 @@ runtime, by actually calling it. "PASS (static)" -- concluding a method works
 from reading the source or the binding list without calling it -- is not a
 valid R1 result: binding, dispatch and state bugs only surface on a real call.
 
-1. Enumerate the bound methods from the module itself (R: `names(m)`), not
-   from documentation.
+1. Enumerate the bound methods from the class's method table (R:
+   `names(<Class>@methods)`), not from documentation and not from
+   `names(m)`, which lists the object's environment: the reference-class
+   internals and only the methods already called through `$`. Every check below runs unconditionally; none is guarded by a
+   test on method names.
 2. Presence: the core six (`step`, `get_current`, `set_current`,
    `predict_at`, `get_dag`, `get_history`) and the kernel-control members
    (`freeze`, `unfreeze`, `get_frozen`, `clear_history`) must all be bound. `readapt_NUTS`
    must be bound IF AND ONLY IF the composite has a NUTS-family child --
-   missing with one, or present without one, is a FAIL.
-3. Call every bound method at least once and check its invariants:
+   missing with one, or present without one, is a FAIL. `get_tree` /
+   `set_tree` / `get_tree_history` must be bound IF AND ONLY IF the
+   composite has a `bart_block` / `genbart_block` / `softbart_block` child.
+3. Call every bound method at least once and check its invariants. Every
+   `identical()` comparison of two `get_current()` lists compares the
+   name-sorted lists (`by_name()`, R1 script code).
    - `step()` and `step(n)`: run; every value in `get_current()` finite after.
-   - `get_current()`: returns; every entry finite.
+   - `get_current()`: returns; every entry finite. `get_current(TRUE)`
+     returns the same entries plus every DATA constructor argument under
+     its constructor name (bound by `AI4BAYESCODE_BIND_GET_CURRENT(<Class>)`;
+     the PYBIND11_MODULE chain carries
+     `AI4BAYESCODE_PYBIND_GET_CURRENT(<Class>)`).
    - `get_history()` (keep_history mode): every key is a MATRIX; all keys
-     share the same row count; after `step(n)` that count grows by n.
-   - `set_current()`: the four checks below.
+     share the same row count, which is 1 (the fallback row) before the
+     first `step()`; after a first `step()`, `step(n)` grows that count by
+     n; no list-valued or metadata entry.
+   - `set_current()`: the five checks below.
    - `predict_at()`: the no-mutation and predict-DAG checks below.
    - `get_dag()`: returns with gibbs_reads / gibbs_invalidates /
      predict_edges / context_edges / data_inputs all present.
    - `freeze` / `unfreeze` / `get_frozen`: freezing an unknown name errors;
      freezing a blacklisted child errors; a frozen child's value is unchanged
      by `step()`; no-argument `unfreeze()` clears; `get_frozen()` reflects
-     every transition.
+     every transition, in the canonical names `<child>`,
+     `<child>.<sub_name>` and `<inner>.<leaf>`.
    - `clear_history()` (keep_history mode): `get_current()` is identical
      before and after the call; after `clear_history()` and `step(k)` with
      `k >= 1`, every `get_history()` entry and every `predict_at(list())`
      entry has `k` rows.
-   - `readapt_NUTS` (when bound): the call returns and leaves chain state
-     unchanged (`get_current()` identical before and after).
+   - `readapt_NUTS` (NUTS-family): the call returns and leaves chain state
+     unchanged (`get_current()` identical before and after, every
+     `get_history()` row count unchanged).
+   - `get_tree` / `set_tree` / `get_tree_history` (BART-family):
+     `set_tree(get_tree())` returns, leaves every `get_history()` row count
+     unchanged and `get_current()` equal up to `all.equal()` (the fit is
+     recomputed from the forest); `get_tree_history()` returns one forest
+     per stored draw with `keep_tree = TRUE`, else the current forest as
+     one element; with k BART-family children, `get_tree()` returns the k
+     forests joined by one separator line and `get_tree_history()` k times
+     as many elements, child by child.
 
 **Linear-ODE check -- MANDATORY for any model with an ODE state equation.
 Failing it is an R1 FAIL.** Write the right-hand side out and decide whether
@@ -2502,30 +2615,46 @@ passes. A linear model calling rk45 FAILS regardless of how well its
 chains mix.
 
 **Constructor-default checks -- MANDATORY, no skip. Any one failing is an R1
-FAIL.** Read `ai4bayescode_doc(<Class>)$constructor` and classify every
-argument: DATA (whatever the model treats as observations -- the design, the
-response, censoring indicators, group indices, detection limits) versus
-everything else (prior hyperparameters, tuning knobs, the RNG seed, the
-keep_history flag).
+FAIL.** Read `ai4bayescode_doc(<Class>)$constructor` (`NULL` means the
+declaration could not be parsed: FAIL) and classify every argument
+(`stateful_interface.md` Sec.1.1): DATA (what the likelihood treats as
+given observations and design -- the response, design / basis matrices,
+group / node / document index vectors, censoring and missingness
+indicators and bounds, exposures / offsets, known variances), STRUCTURE
+(arguments that fix the dimension or the structure of the model and have
+no canonical value -- the number of groups, components or topics, the
+number of nodes and the adjacency graph, cardinalities, the cutpoints of a
+piecewise model, OrderMCMCBN's `structure_prior`), and SETTINGS (prior
+hyperparameters, initial values, tuning knobs, flags, the RNG seed,
+keep_history, keep_tree).
 
-**(1) Only data may be required.** Every non-data argument MUST carry a
+**(1) Only DATA and STRUCTURE may be required.** A DATA argument has no
+default. Every SETTINGS argument MUST carry a
 default in the C++ SIGNATURE, so that `$constructor` reports one, and the
 default must be a LITERAL: a boolean, a plain number (a literal suffix or
-brace-init is fine) or a default-constructed armadillo container. R
-reconstructs only those; an expression, a named constant, a non-empty
-initialiser or a string is reported but treated as NO default, so the
-argument stays required in R while optional in Python. A user
+brace-init is fine) or a default-constructed armadillo container written
+`arma::vec()` / `arma::mat()` (also `colvec`, `rowvec`, `uvec`, `ivec`,
+`umat`, `imat`). R
+reconstructs only those; an expression, a named constant, any other
+initialiser (including `{}` and `arma::vec{}`) or a string is reported but treated as NO default, so the
+argument stays required in R while optional in Python. A default that
+contains a comma (`arma::vec(3, arma::fill::zeros)`, `{1.0, 2.0}`) leaves
+the class with no named constructor at all (`stateful_interface.md`
+Sec.1.4). A user
 cannot be expected to know what a tree-depth penalty, a cutpoint count or a
 candidate-set size should be, and a positional list of numbers they do not
 understand is also a list they can silently transpose. The default is the
 value pre-generation validation settled on, falling back to the library block
-config or the source paper. An argument stays required ONLY when it is a
-modelling choice with no canonical default -- the model would be a DIFFERENT
-model under a different value -- or when the user asked for none.
+config or the source paper. A STRUCTURE argument may stay required: it
+fixes the dimension or the structure of the model (a prior hyperparameter,
+flag or tuning knob is SETTINGS, never STRUCTURE); an existing
+STRUCTURE default (FiniteGaussianMixture's `K = 5`) stays.
 
-**(2) The minimal call constructs.** Supplying ONLY the data arguments, by
-name, must succeed. If it raises "missing required argument(s)", that names
-the offenders and this check has failed.
+**(2) The minimal call constructs.** Supplying ONLY the DATA and STRUCTURE
+arguments, by name, must succeed. If it raises "missing required argument(s)", that names
+the offenders and this check has failed. With no DATA or STRUCTURE argument,
+pass `rng_seed` by name: a zero-argument `new(<Class>)` returns Rcpp's dummy
+object and calls no C++ constructor.
 
 **(3) The default lives in the C++ signature, not only in a binding.** A
 `pybind11::arg("x") = v` whose C++ parameter has no `= v` makes the argument
@@ -2543,7 +2672,8 @@ definitions, naming neither the argument nor the model.
 FAIL.** Rcpp dispatches a module constructor on ARITY ALONE and drops
 argument names, so a stock module class cannot be constructed by name at
 all. `ai4bayescode_source()` installs a name-matching constructor per class
-to fix that, which is why a generated sampler needs to do nothing for it --
+to fix that, which is why a generated sampler needs only a constructor
+declaration the parser can split (`stateful_interface.md` Sec.1.4) --
 and exactly why nothing tells you when it is NOT in place. It fails the same
 way whether the signature could not be parsed, the class was declined, or the
 session is running an older build: the names are silently dropped and the
@@ -2560,9 +2690,11 @@ argument given by name, in an order DIFFERENT from the declaration, must
 construct. Reordering is the point: a call that happens to be in declaration
 order also passes under stock arity dispatch, so it proves nothing.
 
-**(2) Data only.** Supplying just the data arguments by name, omitting every
-argument that carries a default, must construct. This is the call the
-documented minimal usage rests on.
+**(2) DATA and STRUCTURE only.** Supplying just the DATA and STRUCTURE
+arguments by name, omitting every SETTINGS argument, must construct. With no
+DATA or STRUCTURE argument, pass `rng_seed` by name: a zero-argument
+`new(<Class>)` returns Rcpp's dummy object and calls no C++ constructor.
+This is the call the documented minimal usage rests on.
 
 **(3) A wrong name is an ERROR that names it.** An argument name that
 matches nothing must raise, and the message must say which name was not
@@ -2573,7 +2705,8 @@ stock dispatch does and is how a typo becomes a silently different prior.
 observable, in the order construct -> step -> record, then construct again
 -> step -> record; never construct both before stepping either. With
 `rng_seed` given BY NAME: equal seeds must give equal `get_current()`
-scalars and a different seed a different one. The order matters because a
+scalars and a different seed a different value of at least one sampled
+scalar. The order matters because a
 kernel that draws from its own process-wide stream, seeded from `rng_seed`
 at construction, is reseeded by the SECOND construction, so interleaving
 the constructions before the steps compares two points of one stream. If
@@ -2627,9 +2760,11 @@ the model's OWN declared graph, so they cannot see a predictable variable
 the model never returns. `PREDICTABLE` is the list of Check #6 (E),
 written out from the confirmed spec (never from the `.cpp`), under the
 (A).3 renames. `SMOKE_NEWDATA` contains one entry that supplies every
-declared data input at its training value; that call must return every
+declared data input at its training value (`as.numeric(m$get_current(TRUE)[[D]])`
+for each data input `D`); that call must return every
 variable in `PREDICTABLE` that it does not supply. A missing one is a FAIL
-that names it.
+that names it. Every name in `$data_inputs` is a DATA constructor argument
+and a key of `get_current(TRUE)`; a missing one is a FAIL that names it.
 
 **`predict_at` partial-newdata checks -- MANDATORY, no skip. Any one
 failing is an R1 FAIL.** Read the declared predict edges out of
@@ -2677,8 +2812,10 @@ message must name the missing input.
 
 **(4) The result must be sized by the NEW data.** A refresher that
 CAPTURED the training N reads a replaced design with the old column
-stride and returns training-sized output. Check the returned matrices
-have `N_new` columns, with `N_new` deliberately DIFFERENT from the
+stride and returns training-sized output. Check that every returned key
+downstream of the replaced observation-indexed input has `N_new` columns
+times its per-observation width (a key indexed by groups or parameters
+keeps its own width), with `N_new` deliberately DIFFERENT from the
 training N -- an equal-N smoke fixture passes this bug straight through.
 
 **`set_current` checks -- MANDATORY, no skip. Any one failing is an R1 FAIL.**
@@ -2687,33 +2824,41 @@ AI4BayesCode. An incomplete or wrong interface is the most severe bug class
 for the generated samplers. Pushing DATA inward is this interface's PRIMARY
 purpose: it is how an outer sampler supplies imputed covariates, a working
 response, or newly arrived observations (missing data / hierarchical working
-latents / online Bayes). "Data" is whatever the constructor takes as data,
-under whatever name the model uses. A wrapper whose `set_current` accepts
+latents / online Bayes). "Data" is every DATA argument of the constructor
+(constructor-default checks above), under the constructor's name for it. A wrapper whose `set_current` accepts
 only what `get_current()` reports cannot be composed at all (see
 `codegen_cpp.md` Sec.7a).
 
-Emit all four.
+Emit all five.
 
-**(1) Every data key HAS a setter.** Enumerate the constructor's arguments,
-drop the ones that are fixed hyperparameters, the RNG seed and the
-keep_history flag; everything left is data and MUST be accepted by
-`set_current(list(<key> = ...))` under the model's own name for it -- the
-constructor argument / shared_data key.
+**(1) Every data key HAS a setter.** Every DATA argument of the
+constructor MUST be accepted by `set_current(list(<key> = ...))`, written
+alone with the current N, under the model's own name for it -- the
+constructor argument name -- and `get_current(TRUE)` MUST report it under
+that name. STRUCTURE and SETTINGS arguments need no setter.
 
-**(2) The value lands, and (3) it SURVIVES `step()`.** For each data key:
+**(2) The value lands, and (3) it SURVIVES `step()`.** For each data key
+(`<v>`: a numeric vector of the length of `as.numeric(.before[["<key>"]])`,
+in that key's encoding and index base and valid under the STRUCTURE
+arguments -- an index vector within its range (1..G), an indicator 0/1, a
+variance positive -- with values different from the current ones):
 
 ```r
-.before <- model$get_current()
-model$set_current(list(<key> = <a value clearly different from the current one>))
-stopifnot(isTRUE(all.equal(model$get_current()[["<key>"]], <that value>)))
+.before <- model$get_current(TRUE)
+stopifnot("<key>" %in% names(.before))           # (1): get_current(TRUE) reports it
+.h0 <- hist_rows(model)                          # by_name, hist_rows, warnings_of: R1 script code
+.w  <- warnings_of(model$set_current(setNames(list(<v>), "<key>")))
+stopifnot(!length(.w),                           # (1): accepted, not ignored
+          isTRUE(all.equal(as.numeric(model$get_current(TRUE)[["<key>"]]), as.numeric(<v>))),
+          identical(.h0, hist_rows(model)))      # no history row appended
 model$step(1L)
-stopifnot(isTRUE(all.equal(model$get_current()[["<key>"]], <that value>)))   # SURVIVES
+stopifnot(isTRUE(all.equal(as.numeric(model$get_current(TRUE)[["<key>"]]), as.numeric(<v>))))   # SURVIVES
 ```
 
-The second `stopifnot` is the one that discriminates. A wrapper can write a
+The last `stopifnot` is the one that discriminates. A wrapper can write a
 key into its child and into shared_data and still have `step()` read a THIRD
 copy -- a reference panel, a cached design matrix -- and revert it on the next
-sweep. `get_current()` reads back correctly right after the write, so
+sweep. `get_current(TRUE)` reads back correctly right after the write, so
 verification naturally stops there and the defect survives: the outer Gibbs
 loop then runs one-way, parameters flowing out while refreshed data never
 flows in, and the chain converges confidently to the wrong posterior. Nothing
@@ -2721,34 +2866,67 @@ else in R1/R2/R3 exercises set_current -> step() -> read-back: R-hat, ESS,
 posterior predictive p-values and PSIS-LOO are all computed from a run that
 never pushes data inward, so they pass unchanged against the broken build.
 
-**(4) An unknown key is REJECTED, not silently ignored.**
+**(4) An unknown key is IGNORED with ONE warning, never silently and never
+as an error.** The warning names the key and lists the accepted keys. A
+STRUCTURE argument name is such a key: `set_current` never changes the
+model specification. The accepted keys of the same call are applied.
 
 ```r
-res <- tryCatch(model$set_current(list(no_such_key_xyz = 1)), error = identity)
-stopifnot(inherits(res, "error"))
+for (k in c("no_such_key_xyz", STRUCTURE_KEYS)) {   # STRUCTURE_KEYS: the STRUCTURE argument names
+    .s0 <- by_name(model$get_current(TRUE))
+    .w  <- warnings_of(model$set_current(setNames(list(1), k)))
+    stopifnot(length(.w) == 1L, grepl(k, .w, fixed = TRUE),
+              identical(.s0, by_name(model$get_current(TRUE))))   # nothing changed
+}
+# <key>, <v2>: a DATA key and another new value for it, valid as <v> in (2)
+.w <- warnings_of(model$set_current(c(list(no_such_key_xyz = 1), setNames(list(<v2>), "<key>"))))
+stopifnot(length(.w) == 1L,
+          isTRUE(all.equal(as.numeric(model$get_current(TRUE)[["<key>"]]), as.numeric(<v2>))))
 ```
 
 Silent acceptance is how a caller believes it swapped the data and did not.
 
-**Budget:** ~10 steps total, apart from the `@example` block(s), which run
-as written. Do not add a dead-parameter check here --
+**(5) The round trip is inert.** Every key `get_current()` returns is
+accepted: parameters are written back, read-only (derived) keys change
+nothing. `set_current(get_current())` emits no warning, leaves
+`get_current()` identical and every `get_history()` row count unchanged.
+
+```r
+.s0 <- by_name(model$get_current()); .h0 <- hist_rows(model)
+.w  <- warnings_of(model$set_current(model$get_current()))
+stopifnot(!length(.w), identical(.s0, by_name(model$get_current())),
+          identical(.h0, hist_rows(model)))
+```
+
+**Budget:** ~10 steps on the main fixture, apart from the `@example`
+block(s), which run as written, and the named tests (#23 (c), the #26 (c)
+rjmcmc test and pilot guard), which run with the step counts they state. Do not add a dead-parameter check here --
 with this few steps, slow-mixing variables give false positives. Dead-
 parameter detection lives in Semantic #3 (code review) and is covered
-by the R-hat check in R2 (a dead parameter trivially fails R-hat).
+by the R-hat check in R2 (only when the two chains hold it at different
+values; identical constant columns are dropped).
 
 **R1 script code (the validator writes it in its scratch directory):**
 ```r
+# Helpers used by every R1 snippet in this file (#23 (c), #26, the checks above).
+by_name     <- function(x) x[order(names(x))]       # identical() on name-sorted lists
+hist_rows   <- function(m) vapply(by_name(m$get_history()), nrow, integer(1))
+warnings_of <- function(expr) {                      # the warnings expr emits; expr runs to its end
+    w <- character(0)
+    withCallingHandlers(expr, warning = function(cond) {
+        w <<- c(w, conditionMessage(cond)); invokeRestart("muffleWarning") })
+    w
+}
+
 model$step(10L)
 d <- model$get_current()
 stopifnot(all(sapply(d, function(x) all(is.finite(x)))))
 
 # predict_at must not mutate live state (Semantic #10)
-if ("predict_at" %in% names(model)) {
-    s_before <- model$get_current()
-    try(model$predict_at(list()), silent = TRUE)
-    s_after  <- model$get_current()
-    stopifnot(identical(s_before, s_after))
-}
+s_before <- by_name(model$get_current())
+try(model$predict_at(list()), silent = TRUE)
+s_after  <- by_name(model$get_current())
+stopifnot(identical(s_before, s_after))
 
 # freeze -> predict_at regression (kernel-control x predict_at). A WHOLE-BLOCK
 # frozen child's step() is skipped, so it must still record its HELD value each
@@ -2757,25 +2935,26 @@ if ("predict_at" %in% names(model)) {
 # kept draws) trips "inconsistent history sizes (a=N, b=M)". Freeze a
 # freezable child, take a few steps, and re-run predict_at: it must NOT error
 # and must NOT mutate live state.
-#   <FREEZABLE_BLOCK> = the name of any NON-blacklisted child (NOT a BART / VI /
-#   HMM / genBART block -- those refuse freeze). Emit this block ONLY if the
+#   <FREEZABLE_BLOCK> = the name of any NON-blacklisted child (supports_freeze()
+#   true: NOT a BART / softBART / genBART / VI / HMM block -- those refuse
+#   freeze). Emit this block ONLY if the
 #   model has at least one freezable child; omit it entirely for a model whose
 #   only child is blacklisted (e.g. a pure single-BART regression).
-if (all(c("predict_at", "freeze", "unfreeze") %in% names(model))) {
-    model$freeze("<FREEZABLE_BLOCK>")
-    model$step(5L)                         # frozen child held; siblings advance
-    s_before <- model$get_current()
-    pf <- try(model$predict_at(list()), silent = TRUE)
-    s_after  <- model$get_current()
-    model$unfreeze("<FREEZABLE_BLOCK>")
-    stopifnot(!inherits(pf, "try-error"))  # freeze + predict_at must not error
-    stopifnot(identical(s_before, s_after))
-}
+model$freeze("<FREEZABLE_BLOCK>")
+model$step(5L)                         # frozen child held; siblings advance
+s_before <- by_name(model$get_current())
+pf <- try(model$predict_at(list()), silent = TRUE)
+s_after  <- by_name(model$get_current())
+model$unfreeze("<FREEZABLE_BLOCK>")
+stopifnot(!inherits(pf, "try-error"))  # freeze + predict_at must not error
+stopifnot(identical(s_before, s_after))
 
 # --- Predictable-variable check (Semantic #6) --------------------------
 # PREDICTABLE: the list of Check #6 (E), written by the validator from the
 # confirmed spec under the (A).3 renames, never read off the .cpp. FULL_NEWDATA: the SMOKE_NEWDATA
-# entry that supplies every data input at its training value.
+# entry that supplies every data input D at its training value,
+# as.numeric(model$get_current(TRUE)[[D]]) (a vector: an n x 1 matrix fails the
+# column-count check of a matrix input).
 # Single-draw path; a wrapper with no history path has only the one-argument call.
 pa1 <- function(nd) tryCatch(model$predict_at(nd, TRUE), error = function(e)
     if (grepl("takes ONE list argument", conditionMessage(e))) model$predict_at(nd) else stop(e))
@@ -2811,14 +2990,6 @@ predict_dag_smoke <- function(model, sample_newdata = list()) {
         }
         seen
     }
-    # (b) a key that is not a declared data input is an error, on both paths
-    for (last in c(FALSE, TRUE)) {
-        res <- tryCatch(if (last) model$predict_at(list(no_such_key_xyz = 1), TRUE)
-                        else model$predict_at(list(no_such_key_xyz = 1)),
-                        error = identity)
-        if (!inherits(res, "error"))
-            stop("[R1] predict_at accepted the undeclared key 'no_such_key_xyz'")
-    }
     # The single-draw path (last_draw_only = TRUE) and the one-argument call,
     # which is the history path with keep_history = TRUE. A wrapper with no
     # history path has no second arity (the mixin's stub answers "takes ONE
@@ -2826,6 +2997,21 @@ predict_dag_smoke <- function(model, sample_newdata = list()) {
     single_draw <- function(nd) tryCatch(model$predict_at(nd, TRUE), error = function(e)
         if (grepl("takes ONE list argument", conditionMessage(e))) model$predict_at(nd) else stop(e))
     paths <- list(single_draw = single_draw, history = function(nd) model$predict_at(nd))
+    # (b) a key that is not a declared data input is ignored with ONE warning
+    # that names it, on both paths; the other keys are used; never an error
+    for (path in names(paths)) {
+        w <- character(0)
+        res <- tryCatch(withCallingHandlers(paths[[path]](list(no_such_key_xyz = 1)),
+                            warning = function(cond) {
+                                w <<- c(w, conditionMessage(cond)); invokeRestart("muffleWarning") }),
+                        error = identity)
+        if (inherits(res, "error") || length(w) != 1L ||
+            !grepl("no_such_key_xyz", w, fixed = TRUE) ||
+            !setequal(names(res), names(paths[[path]](list()))))
+            stop(sprintf(paste0("[R1] predict_at [%s]: the undeclared key 'no_such_key_xyz' must be ",
+                                "ignored with one warning that names it, the call returning the keys ",
+                                "of predict_at(list())"), path))
+    }
     for (nd in sample_newdata) {
         nd_keys <- if (length(nd) == 0L) character(0) else names(nd)
         # the withheld cone: unsupplied members of any group that has a
@@ -2874,24 +3060,29 @@ the validator builds in its R1 script from the `.cpp`'s DGP. Minimum coverage:
 
 1. `list()` -- empty newdata, i.e. every data input at its training
    value; every computed node of the declared graph must be returned.
-2. One entry per declared `data_input`, where the omitted inputs cause
-   exactly the downstream stochastic refreshers that read those inputs
-   to be absent from the output. Example for the
-   `Y ~ N(theta, v2), theta ~ N(BART(X) + spline(Z), tau^2)` model:
+2. One entry per declared `data_input`. An omitted input that is an
+   unsupplied member of a partially supplied co-indexed group is
+   withheld, with everything downstream of it; any other omitted input
+   stays at its training value. Example for the
+   `Y ~ N(theta, v2), theta ~ N(BART(X) + spline(Z), tau^2)` model, with
+   `X`, `Z` and `v2` declared as one co-indexed group:
    ```r
    SMOKE_NEWDATA <- list(
-       list(),                                       # all defaults; y_rep present
-       list(X = X_new),                              # theta updated; y_rep ?
-       list(X = X_new, Z = Z_new),                   # theta updated; y_rep absent (v2 missing)
+       list(),                                       # all at training values; y_rep present
+       list(X = X_new),                              # f_bart only (Z, v2 withheld)
+       list(X = X_new, Z = Z_new),                   # theta updated; y_rep absent (v2 withheld)
        list(X = X_new, Z = Z_new, v2 = v2_new)       # theta + y_rep both present
    )
    ```
    The third row is the smoke trigger for the silent-default-substitution
    bug: y_rep MUST be absent because v2 (per-observation variance, sized
-   to N) cannot be defaulted from training when N changes.
+   to N), a member of the group, is not supplied and cannot be defaulted
+   from training when N changes. Data inputs indexed by the same
+   observations that are not declared as one `declare_data_input_group`
+   are a FAIL of Check #6 (`stateful_interface.md` Sec.5.3).
 3. One entry that supplies every declared data input at its training
-   value (`FULL_NEWDATA`) -- the full prediction of the predictable-variable
-   check.
+   value (`FULL_NEWDATA`, taken from `get_current(TRUE)`) -- the full
+   prediction of the predictable-variable check.
 
 ### R2. 2-chain MCMC convergence
 
@@ -2943,14 +3134,16 @@ The escalation mirrors the R-hat ladder exactly: budget bump first
 (Stage 1 -> Stage 2 within the current attempt, no `max_attempts`
 consumed), then full regenerate.
 
-**R code to emit (run the two chains in PARALLEL via `doParallel` + `foreach`):**
+**R code to emit (the two chains run in parallel here via `doParallel` +
+`foreach`; run one after the other, as a runner may do, they give the same
+R2 result):**
 ```r
 suppressPackageStartupMessages({
     library(doParallel)
     library(foreach)
 })
 
-# ----- chain runner: builds the model, runs warmup + keep, returns history --
+# ----- chain runner: builds the model, runs warmup + keep, returns the kept draws --
 # `newdata` is the predict_at input (defaults to list() = posterior predictive
 # at training X). Pass `list(X = X_new, Z = Z_new, ...)` to get R3's BPV /
 # LOO at held-out covariates. Whatever the user passes is forwarded
@@ -2960,6 +3153,10 @@ suppressPackageStartupMessages({
 # Name and signature per codegen_r_runner.md's HARD RULE: model-specific name,
 # every data input a PARAMETER (never closed over from the outer scope), and
 # n_burnin / n_keep. The %dopar% call below uses exactly this.
+# <data_args>: the DATA and STRUCTURE arguments, by name. A model with a bart /
+# genbart / softbart child is also constructed with keep_tree = TRUE
+# (history-path prediction at new X). A run that freezes a block calls
+# m$freeze(...) after new() and lists the names in frozen_names (R2.f).
 run_chain_<ClassName> <- function(<data_args>, seed, n_burnin, n_keep,
                                   newdata = list()) {
     m <- new(<ClassName>, <data_args>, rng_seed = as.integer(seed), keep_history = TRUE)
@@ -2967,8 +3164,13 @@ run_chain_<ClassName> <- function(<data_args>, seed, n_burnin, n_keep,
     m$step(n_burnin)
     m$step(n_keep)
     t1 <- Sys.time()
-    list(hist     = m$get_history(),
-         pp       = m$predict_at(newdata),   # for R3
+    # get_history() and predict_at() hold one row per sweep (burn-in + keep):
+    # return the kept rows only, as codegen_r_runner.md's run_chain does.
+    keep_idx <- (n_burnin + 1L):(n_burnin + n_keep)
+    slice <- function(lst) lapply(lst, function(x)
+        if (is.null(dim(x))) x[keep_idx] else x[keep_idx, , drop = FALSE])
+    list(hist     = slice(m$get_history()),
+         pp       = slice(m$predict_at(newdata)),   # for R3
          wall_sec = as.numeric(difftime(t1, t0, units = "secs")))
 }
 
@@ -2984,19 +3186,19 @@ on.exit(parallel::stopCluster(cl), add = TRUE)
 
 parallel::clusterEvalQ(cl, {
     library(AI4BayesCode)
-    ai4bayescode_source("models/<MODEL_ID>/<MODEL_ID>.cpp")  # relative to project root
+    ai4bayescode_source("<ClassName>.cpp")  # relative to the output folder (Sec.0.3)
 })
 # NOTE: run_chain_<ClassName>() takes every data input as a PARAMETER
 # (codegen_r_runner.md HARD RULE -- never closes over globals), so the
 # only thing the workers need exported is the data objects passed at the
 # call site below:
-parallel::clusterExport(cl, c("y_full"))   # e.g. add "X_obs", "K_data", etc.
+parallel::clusterExport(cl, c("y_obs"))   # e.g. add "X_obs", "K_data", etc.
 
 # ----- Stage 1 -- default budget ---------------------------------------------
 n_burn <- 4000L; n_keep <- 4000L
 t_par_0 <- Sys.time()
 chains  <- foreach(seed = c(101L, 202L)) %dopar%
-               run_chain_<ClassName>(y_full, seed, n_burnin, n_keep)
+               run_chain_<ClassName>(y_obs, seed, n_burn, n_keep)
 total_wall_sec <- as.numeric(difftime(Sys.time(), t_par_0, units = "secs"))
 c1 <- chains[[1L]]; c2 <- chains[[2L]]
 
@@ -3010,17 +3212,22 @@ pack2 <- function(x1, x2) {
         arr
     }
 }
-trim_hist <- function(h, nb, nk) {
-    lapply(h, function(x) {
-        if (is.null(dim(x))) x[(nb + 1):(nb + nk)]
-        else x[(nb + 1):(nb + nk), , drop = FALSE]
-    })
-}
+# Keys of the gate, written by the generator from the composite; each is
+# character(0) when it does not apply.
+EXCHANGEABLE_KEYS <- character(0)   # R2.L: rows sorted per draw, e.g. c("mu", "pi", "stick_V")
+UNGATED_KEYS      <- character(0)   # R2.L: left out, e.g. "z" and label-swap accept counters
+VI_PARAMS         <- character(0)   # R2-VI: VI children, left out with "<name>__vi_history"
+frozen_names      <- character(0)   # R2.f: the names run_chain_<ClassName>() freezes
 diag_one <- function(h1, h2) {
     rh_all <- c(); eb_all <- c(); et_all <- c()
     names_all <- c()
-    for (nm in names(h1)) {
-        arr <- pack2(h1[[nm]], h2[[nm]])
+    gated <- setdiff(names(h1), c(UNGATED_KEYS, VI_PARAMS, paste0(VI_PARAMS, "__vi_history")))
+    for (nm in gated) {
+        x1 <- h1[[nm]]; x2 <- h2[[nm]]
+        if (nm %in% EXCHANGEABLE_KEYS && !is.null(dim(x1)) && ncol(x1) >= 2L) {
+            x1 <- t(apply(x1, 1, sort)); x2 <- t(apply(x2, 1, sort))   # sorted per draw
+        }
+        arr <- pack2(x1, x2)
         rh  <- apply(arr, 3, posterior::rhat)
         eb  <- apply(arr, 3, posterior::ess_bulk)
         et  <- apply(arr, 3, posterior::ess_tail)
@@ -3032,8 +3239,7 @@ diag_one <- function(h1, h2) {
          min_et   = min(et_all, na.rm = TRUE))
 }
 
-h1 <- trim_hist(c1$hist, n_burn, n_keep)
-h2 <- trim_hist(c2$hist, n_burn, n_keep)
+h1 <- c1$hist; h2 <- c2$hist   # kept draws (run_chain drops the burn-in rows)
 d  <- diag_one(h1, h2)
 
 # ----- Stage 2 -- extend to 20k+20k if Stage 1 R-hat OR ESS gate fails ------
@@ -3046,12 +3252,11 @@ if (d$max_rhat >= 1.05 || ess_ratio_stage1 < 0.005) {
     n_burn <- 20000L; n_keep <- 20000L
     t_par_0 <- Sys.time()
     chains <- foreach(seed = c(101L, 202L)) %dopar%
-                  run_chain_<ClassName>(y_full, seed, n_burn, n_keep)
+                  run_chain_<ClassName>(y_obs, seed, n_burn, n_keep)
     total_wall_sec <- total_wall_sec +
         as.numeric(difftime(Sys.time(), t_par_0, units = "secs"))
     c1 <- chains[[1L]]; c2 <- chains[[2L]]
-    h1 <- trim_hist(c1$hist, n_burn, n_keep)
-    h2 <- trim_hist(c2$hist, n_burn, n_keep)
+    h1 <- c1$hist; h2 <- c2$hist
     d  <- diag_one(h1, h2)
 }
 
@@ -3079,15 +3284,35 @@ if (ess_ratio < 0.01) {
 If R-hat stays >= 1.05 even at the 20k+20k extended budget, the likely
 cause is a Semantic bug (parameterization, parallel/sequential,
 Jacobian, dead param) -- the validator reports R2 FAIL and the fix follows
-Sec.0.5 -- but if the model has exchangeable components, first rule
-out label switching (R2.L).
+Sec.0.5 -- but if the model has exchangeable components, first check that
+`EXCHANGEABLE_KEYS` / `UNGATED_KEYS` list them (R2.L).
 
 ### R2.L. Label switching
 
 If the model has exchangeable component labels (mixtures, HMM states, LDA
-topics, DP/BNP clusters, factor-sign flips), a high raw per-component R-hat
-can be benign label switching, not a convergence failure -- diagnose and
-resolve per `label_switching.md` before treating it as an R2 failure.
+topics, DP/BNP clusters), a high raw per-component R-hat can be benign
+label switching, not a convergence failure. The sampler has no ordering
+constraint, and the R2 gate (`diag_one` above; `r2_diag` in both runner
+templates) uses label-invariant statistics:
+
+- `EXCHANGEABLE_KEYS`: history keys whose columns are exchangeable
+  component slots (mixture / DP / PY atoms, weights and sticks, e.g. `mu`,
+  per-component `lambda` / `sigma` / `shape` / `rate`, `pi`, `stick_V`; HMM
+  per-state parameters; LDA `theta` and `phi`). Before R-hat and ESS, each
+  draw (row) of such a key is replaced by its sorted values (R
+  `t(apply(x, 1, sort))`, Python `np.sort(x, axis=1)`), the statistic that
+  `order_components = TRUE` computes in `ai4bayescode_rhat_summary` /
+  `ai4bayescode_diagnose` (R) and `rhat_summary` / `diagnose` (Python).
+- `UNGATED_KEYS`: history keys left out of the gate: per-observation
+  allocations (`z`, LDA token `z`), which no per-draw sort makes
+  label-invariant, and label-swap accept counters.
+
+The generator writes both vectors in the runner from the composite; both
+are empty for a model without exchangeable components. Relabeled posterior
+summaries follow `label_switching.md`. Factor-loading sign flips are
+removed by identification (`joint_nuts_failure.md` Form E: lower-triangular
+`W` with positive diagonal, unless the user model imposes another one, e.g.
+CFA `psi := 1`), not by the gate.
 
 ### R2.f. Frozen-parameter exclusion (kernel-control)
 
@@ -3098,19 +3323,27 @@ See interface.md Sec.1 kernel-control category and Check #26.
 **Why exclusion is necessary.** A frozen block's key in `get_history()`
 appears as a constant column (the composite appends the same value every
 skipped `step()` to preserve shape for `posterior::rhat`, `pack2`, and
-`trim_hist`). `posterior::rhat` returns `NaN` on a constant column; if
-included, the max-aggregation `max(rh_all, na.rm = TRUE)` silently drops
-it, but the summary still lists NaN entries that confuse downstream
-inspection.
+the kept-row slice of `run_chain_<ClassName>()`). `posterior::rhat`
+returns `NaN` on a constant column; if included, the max-aggregation
+`max(rh_all, na.rm = TRUE)` silently drops it, but the summary still lists
+NaN entries that confuse downstream inspection.
 
 **The rule.** BEFORE calling `diag_one(h1, h2)` (or any per-key R-hat /
-ESS aggregation), filter `h1` / `h2` to exclude names in
-`m$get_frozen()`:
+ESS aggregation), filter `h1` / `h2` to exclude the history keys of the
+names in `frozen_names`, the runner-scope copy of what `m$get_frozen()`
+returns inside `run_chain_<ClassName>()` (no model object exists at runner
+scope):
 
 ```r
-frozen  <- m$get_frozen()
-h1_free <- h1[setdiff(names(h1), frozen)]
-h2_free <- h2[setdiff(names(h2), frozen)]
+frozen  <- frozen_names   # names run_chain_<ClassName>() freezes (Sec.R2)
+# get_frozen() names -> get_history() keys: "<child>.<sub>" -> "<sub>"; a
+# whole-block-frozen joint_nuts_block / rjmcmc_block child -> its slot names /
+# gamma_key and beta_key (CHILD_KEYS, written from the .cpp)
+CHILD_KEYS  <- list()   # e.g. list(<joint_name> = c("<slot>", ...), <rj_name> = c("<gamma_key>", "<beta_key>"))
+frozen_keys <- unlist(lapply(frozen, function(f)
+    if (f %in% names(CHILD_KEYS)) CHILD_KEYS[[f]] else sub("^.*\\.", "", f)))
+h1_free <- h1[setdiff(names(h1), frozen_keys)]
+h2_free <- h2[setdiff(names(h2), frozen_keys)]
 d       <- diag_one(h1_free, h2_free)
 ```
 
@@ -3123,18 +3356,19 @@ concerns only the free ones.
 the user can verify their intent:
 
 ```r
-if (length(frozen) > 0L)
+excluded <- intersect(names(h1), frozen_keys)
+if (length(excluded) > 0L)
     cat(sprintf("[R2.f] Excluded %d frozen param(s) from R-hat/ESS: %s\n",
-                length(frozen), paste(frozen, collapse = ", ")))
+                length(excluded), paste(excluded, collapse = ", ")))
 ```
 
 **Interaction with R2.s.** R2.f fires PRIOR to R2.s. Frozen params are
 excluded FIRST (they have no draws in any meaningful sense); R2.s then
-applies its Dirac-spike-and-slab filter to whatever remains. The two
+applies its spike-and-slab filter to whatever remains. The two
 rules are orthogonal -- a wrapper can use both simultaneously
 (e.g., freeze sigma in a probit extension of a spike-and-slab regression).
 
-### R2.s. Conditional-relevance R-hat exclusion (Dirac spike-and-slab -- slab DISTRIBUTION parameters)
+### R2.s. Conditional-relevance R-hat exclusion (spike-and-slab -- slab DISTRIBUTION parameters)
 
 **Inclusion indicator convention.** Throughout this section,
 `I_j  in  {0, 1}` denotes the binary inclusion indicator for slab-modelled
@@ -3180,21 +3414,22 @@ update only via observations of `beta_j`:
   - Per-coordinate slab distribution parameters (per-`j` slab variance
     `tau^2_beta_j`, per-`j` slab scale, etc.) -- and ONLY these.
 
-This rule is specific to **Dirac** spike-and-slab. Continuous-spike
-alternatives (small-variance Gaussian spike) require a different
-treatment because `beta_j` under the spike is NOT deterministic.
+This rule applies to Dirac and continuous-spike (Class 2a) spike-and-slab
+alike; in Class 2a a per-coordinate slab parameter that also sets the spike
+variance (e.g. `v0 * tau^2_beta_j`) is gated raw.
 
 **When this rule fires.** The validator detects a
 `(slab_dist_param_j, I_j)` pair in the wrapper's `get_history()`
 output by either:
-  1. an explicit `_inclusion_for_<slab_dist_param>` metadata key
-     registered by the wrapper (preferred -- codegen agents emitting
-     `rjmcmc_block` children with custom indicator names should
-     register this key for each per-coordinate slab distribution
-     parameter), OR
+  1. an entry of the runner's `INCL_PAIRS` registry below (preferred --
+     the generator writes one entry, slab-distribution key -> indicator
+     key, for each per-coordinate slab distribution parameter), OR
   2. the conventional `rjmcmc_block` naming pair extended to slab
      distribution parameters (`gamma -> tau2_beta`,
-     `delta -> tau2_theta`) when no metadata key is present.
+     `delta -> tau2_theta`) when `INCL_PAIRS` has no entry for it.
+
+`get_history()` carries no metadata key: every entry is a per-draw matrix
+(R1).
 
 If neither matches, this rule does not fire; the chain participates
 in max R-hat aggregation under the standard Sec.R2 rules.
@@ -3208,110 +3443,141 @@ coordinate `j`:
    entirely (insufficient live draws to support a meaningful R-hat).
 4. Else: take the first `n_live` entries of
    `slab_dist_param_j chain1[mask_1[j, :]]` and
-   `slab_dist_param_j chain2[mask_2[j, :]]`; compute
-   `posterior::rhat` (R) or `arviz.rhat` (Python) on that filtered,
-   truncated pair.
+   `slab_dist_param_j chain2[mask_2[j, :]]`; compute R-hat and ESS --
+   `posterior::rhat` / `ess_bulk` / `ess_tail` (R), or `AI4BayesCode.rhat` /
+   `ess_bulk` / `ess_tail` on `np.column_stack([chain1, chain2])`, shape
+   `(n_live, 2)` (Python) -- on that filtered, truncated pair.
 
 The truncation in step 4 is order-preserving -- keep the first
 `n_live` live draws of each chain, not a random subsample. This
 preserves the within-chain autocorrelation structure that R-hat
 assumes.
 
-**Code to emit (R), replacing the inner loop of `diag_one`:**
+**Code to emit (R), replacing the inner loop of `diag_one` (`r2_diag` in
+codegen_r_runner.md):**
 
 ```r
 # Inclusion-pair registry -- KEYS are the per-coordinate slab
 # DISTRIBUTION parameters (slab variance, slab scale, etc.), NOT the
 # slab-modelled beta_j / theta_jk themselves. Values are the corresponding
-# inclusion indicator names registered by the wrapper. The codegen
-# agent fills this in based on the wrapper's slab parameterization.
+# inclusion indicator keys of get_history(). The generator writes this
+# list in the runner from the wrapper's slab parameterization.
 INCL_PAIRS <- list(tau2_beta = "gamma", tau2_theta = "delta")
 
 filtered_rhat <- function(Y1, Y2, I1, I2) {
     # Y1, Y2: (n_keep x p) matrices of slab-distribution-parameter draws.
     # I1, I2: (n_keep x p) {0, 1} matrices of inclusion indicators.
-    # Returns: per-coordinate R-hat vector, with NA for coords below
-    # the n_live = 100 floor.
+    # Returns per-coordinate R-hat (rh) and ESS (eb, et), NA for coords
+    # below the n_live = 100 floor. ESS is multiplied by n_keep / n_live, so
+    # that Sec.R2's ess_ratio = min(ESS) / n_keep equals ESS / n_live here.
     coerce <- function(x) if (is.null(dim(x))) matrix(x, ncol = 1L) else x
     Y1 <- coerce(Y1); Y2 <- coerce(Y2); I1 <- coerce(I1); I2 <- coerce(I2)
-    out <- rep(NA_real_, ncol(Y1))
+    rh <- eb <- et <- rep(NA_real_, ncol(Y1))
     for (j in seq_len(ncol(Y1))) {
         m1 <- as.logical(I1[, j] == 1)
         m2 <- as.logical(I2[, j] == 1)
         n_live <- min(sum(m1), sum(m2))
         if (n_live < 100L) next
-        y1_live <- Y1[m1, j][seq_len(n_live)]
-        y2_live <- Y2[m2, j][seq_len(n_live)]
-        arr <- array(NA_real_, dim = c(n_live, 2L, 1L))
-        arr[, 1, 1] <- y1_live; arr[, 2, 1] <- y2_live
-        out[j] <- posterior::rhat(arr[, , 1L])
+        pair <- cbind(Y1[m1, j][seq_len(n_live)],
+                      Y2[m2, j][seq_len(n_live)])   # n_live x 2 chains
+        rh[j] <- posterior::rhat(pair)
+        eb[j] <- posterior::ess_bulk(pair) * nrow(Y1) / n_live
+        et[j] <- posterior::ess_tail(pair) * nrow(Y1) / n_live
     }
-    out
+    list(rh = rh, eb = eb, et = et)
 }
 
-# Inside diag_one(h1, h2), replace the standard R-hat loop with:
-rh_all <- c(); names_all <- c()
-for (nm in names(h1)) {
+# Inside diag_one(h1, h2) (Sec.R2), the loop over the gated keys becomes:
+for (nm in gated) {
     if (nm %in% names(INCL_PAIRS)) {
         # Per-coordinate slab DISTRIBUTION parameter -- filter by its
         # inclusion indicator (use only I_j = 1 draws).
         ind <- INCL_PAIRS[[nm]]
-        rh <- filtered_rhat(h1[[nm]], h2[[nm]], h1[[ind]], h2[[ind]])
-        rh <- rh[is.finite(rh)]   # drop NAs (coords below n_live floor)
+        f  <- filtered_rhat(h1[[nm]], h2[[nm]], h1[[ind]], h2[[ind]])
+        ok <- !is.na(f$rh)   # drop NAs (coords below n_live floor)
+        rh <- f$rh[ok]; eb <- f$eb[ok]; et <- f$et[ok]
     } else {
         # Everything else (beta_j, indicators, effective values, shared
-        # slab hyperparameters): standard rank-normalized R-hat.
-        arr <- pack2(h1[[nm]], h2[[nm]])
+        # slab hyperparameters): standard rank-normalized R-hat and ESS.
+        x1 <- h1[[nm]]; x2 <- h2[[nm]]
+        if (nm %in% EXCHANGEABLE_KEYS && !is.null(dim(x1)) && ncol(x1) >= 2L) {
+            x1 <- t(apply(x1, 1, sort)); x2 <- t(apply(x2, 1, sort))   # R2.L
+        }
+        arr <- pack2(x1, x2)
         rh  <- apply(arr, 3, posterior::rhat)
+        eb  <- apply(arr, 3, posterior::ess_bulk)
+        et  <- apply(arr, 3, posterior::ess_tail)
     }
-    rh_all <- c(rh_all, rh)
+    rh_all <- c(rh_all, rh); eb_all <- c(eb_all, eb); et_all <- c(et_all, et)
     names_all <- c(names_all, rep(nm, length(rh)))
 }
-max_rhat <- max(rh_all, na.rm = TRUE)
+# diag_one's return list (max_rhat, min_eb, min_et) is unchanged.
 ```
 
-**Python equivalent** uses `numpy` boolean masks + `arviz.rhat`:
+**Python equivalent** uses `numpy` boolean masks + `AI4BayesCode.rhat` /
+`ess_bulk` / `ess_tail` on an `(n_draws, 2)` array per component:
 
 ```python
+import numpy as np
+from AI4BayesCode import rhat, ess_bulk, ess_tail
+
 # KEYS are per-coordinate slab DISTRIBUTION parameters (slab variance,
 # slab scale, etc.) -- NOT the slab-modelled beta_j / theta_jk themselves.
 INCL_PAIRS = {"tau2_beta": "gamma", "tau2_theta": "delta"}
 
+def _cols(a):                      # (n_draws,) or (n_draws, p) -> (n_draws, p)
+    a = np.asarray(a, dtype=float)
+    return a.reshape(a.shape[0], -1)
+
 def filtered_rhat(Y1, Y2, I1, I2, n_live_floor=100):
-    Y1, Y2, I1, I2 = (np.atleast_2d(a).reshape(-1, a.shape[-1] if a.ndim else 1)
-                      for a in (Y1, Y2, I1, I2))
-    out = np.full(Y1.shape[1], np.nan)
+    # Per-coordinate R-hat and ESS (ESS times n_keep / n_live, as in R);
+    # NaN for coords below the n_live floor.
+    Y1, Y2, I1, I2 = (_cols(a) for a in (Y1, Y2, I1, I2))
+    rh, eb, et = (np.full(Y1.shape[1], np.nan) for _ in range(3))
     for j in range(Y1.shape[1]):
         m1 = (I1[:, j] == 1); m2 = (I2[:, j] == 1)
         n_live = min(int(m1.sum()), int(m2.sum()))
         if n_live < n_live_floor: continue
-        y1_live = Y1[m1, j][:n_live]
-        y2_live = Y2[m2, j][:n_live]
-        arr = np.stack([y1_live, y2_live], axis=0)[None, ...]  # (1, 2, n_live)
-        out[j] = float(az.rhat(arr.squeeze(0)))
-    return out
+        pair = np.column_stack([Y1[m1, j][:n_live], Y2[m2, j][:n_live]])  # (n_live, 2)
+        scale = Y1.shape[0] / n_live
+        rh[j], eb[j], et[j] = rhat(pair), ess_bulk(pair) * scale, ess_tail(pair) * scale
+    return rh, eb, et
 
-# In diag_one:
-rh_all = []
+# In diag_one, over the gated keys (UNGATED_KEYS, VI_PARAMS and their
+# "__vi_history" keys left out, Sec.R2):
+skip = set(UNGATED_KEYS) | set(VI_PARAMS) | {v + "__vi_history" for v in VI_PARAMS}
+rh_all, eb_all, et_all = [], [], []
 for nm, arr in h1.items():
+    if nm in skip:
+        continue
     if nm in INCL_PAIRS:
         # Per-coordinate slab DISTRIBUTION parameter -- filter.
         ind = INCL_PAIRS[nm]
-        rh = filtered_rhat(arr, h2[nm], h1[ind], h2[ind])
-        rh = rh[np.isfinite(rh)]
+        rh, eb, et = filtered_rhat(arr, h2[nm], h1[ind], h2[ind])
+        ok = ~np.isnan(rh)
+        rh, eb, et = rh[ok], eb[ok], et[ok]
     else:
         # beta_j, indicators, effective values, shared slab hyperparams:
-        # standard rank-normalized R-hat.
-        rh = az.rhat(np.stack([arr, h2[nm]], axis=0))
-    rh_all.extend(np.atleast_1d(rh).tolist())
+        # standard rank-normalized R-hat and ESS, per component.
+        a1, a2 = _cols(arr), _cols(h2[nm])
+        if nm in EXCHANGEABLE_KEYS and a1.shape[1] >= 2:
+            a1, a2 = np.sort(a1, axis=1), np.sort(a2, axis=1)   # R2.L
+        pairs = [np.column_stack([a1[:, j], a2[:, j]]) for j in range(a1.shape[1])]
+        rh = np.array([rhat(x) for x in pairs])
+        eb = np.array([ess_bulk(x) for x in pairs])
+        et = np.array([ess_tail(x) for x in pairs])
+    rh_all += rh.tolist(); eb_all += eb.tolist(); et_all += et.tolist()
 max_rhat = float(np.nanmax(rh_all))
+min_eb, min_et = float(np.nanmin(eb_all)), float(np.nanmin(et_all))
 ```
 
 The Sec.R2 budget escalation policy (4k -> 20k) applies UNCHANGED with the
 filtered R-hat above as the gate value. The ESS gate (Sec.R2's
 `ess_ratio` floor) operates on the filtered slab-distribution-parameter
-draws for `(slab_dist_param_j, I_j)` pairs and on the raw chains for
-everything else -- the rationale is identical to the R-hat rule.
+draws for `(slab_dist_param_j, I_j)` pairs, with `n_live` in place of
+`n_keep` as the `ess_ratio` denominator for a filtered coordinate, and on
+the raw chains for everything else -- the rationale is identical to the
+R-hat rule.
 
 ### R2-VI. PSIS-k-hat for VI children (Layer-3 runtime diagnostic)
 
@@ -3327,13 +3593,15 @@ importance-weight distribution.
 
 For pure-VI samplers: this section replaces R2 entirely (skip the
 R-hat section above). For hybrid samplers: BOTH R2 (R-hat on MCMC
-children) AND R2-VI (k-hat on VI children) run; both must pass.
+children) AND R2-VI (k-hat on VI children) run; both must pass. R2's
+`diag_one` leaves `VI_PARAMS` and `paste0(VI_PARAMS, "__vi_history")` out
+of the gate, so its R-hat and ESS cover the MCMC keys only.
 
 **Budget**: S = 1000 q-samples per VI child. Computation is
 embedded in the C++ VI block's terminal step (when SKL termination
-fires) and the resulting `final_khat` is exposed via
-`model$get_history()[[<vi_child>]]$final_khat`. R-side just
-reads + gates.
+fires) and the resulting `final_khat` is exposed as the last column of
+the matrix `model$get_history()[["<vi_child>__vi_history"]]` (#21 (c)).
+R-side just reads + gates.
 
 **3-tier thresholds** (Yao 2018 + Dhaka 2021 confirmed):
 
@@ -3348,12 +3616,13 @@ reads + gates.
 
 ```r
 # ----- R2-VI: PSIS-k-hat for VI children ---------------------------------------
-# Codegen hardcodes the list of VI children (matches what was wired in the
-# composite); empty means pure-MCMC sampler and this section is omitted.
-VI_PARAMS <- character(0)   # e.g., c("alpha", "A", "b_0", "b") for hybrid BNN
+# VI_PARAMS (defined once in the R2 block): codegen hardcodes the list of VI
+# children (matches what was wired in the composite), e.g. c("alpha", "A",
+# "b_0", "b") for a hybrid BNN; empty means pure-MCMC sampler and this
+# section is omitted.
 
 if (length(VI_PARAMS) > 0L) {
-    h1_full <- c1$hist        # untrimmed history; we want final_khat
+    h1_full <- c1$hist        # kept rows; final_khat is the same in every row
     h2_full <- c2$hist
 
     khat_summary <- data.frame(param = character(),
@@ -3363,10 +3632,12 @@ if (length(VI_PARAMS) > 0L) {
                                stringsAsFactors = FALSE)
 
     for (nm in VI_PARAMS) {
-        # final_khat is exposed by the VI block's history struct at the
-        # SKL-termination step (a single scalar per chain).
-        k1 <- h1_full[[nm]]$final_khat
-        k2 <- h2_full[[nm]]$final_khat
+        # final_khat: last column of the "<nm>__vi_history" matrix, filled at
+        # the SKL-termination step (one scalar per chain, NaN before it).
+        vh1 <- h1_full[[paste0(nm, "__vi_history")]]
+        vh2 <- h2_full[[paste0(nm, "__vi_history")]]
+        k1 <- if (is.null(vh1)) NULL else vh1[nrow(vh1), ncol(vh1)]
+        k2 <- if (is.null(vh2)) NULL else vh2[nrow(vh2), ncol(vh2)]
         if (is.null(k1) || is.null(k2) || !is.finite(k1) || !is.finite(k2)) {
             stop(sprintf(
                 "[R2-VI] VI child '%s' did not expose final_khat. Check the block emits S=1000 q-samples + log p~q + Pareto-fit on SKL termination.",
@@ -3404,8 +3675,8 @@ if (length(VI_PARAMS) > 0L) {
               mar = c(3.5, 3.5, 2.5, 0.5), mgp = c(2, 0.7, 0))
     on.exit(par(op), add = TRUE)
     for (nm in VI_PARAMS) {
-        elbo1 <- c1$hist[[nm]]$elbo
-        elbo2 <- c2$hist[[nm]]$elbo
+        elbo1 <- c1$hist[[paste0(nm, "__vi_history")]][, 1]   # column 1 = elbo
+        elbo2 <- c2$hist[[paste0(nm, "__vi_history")]][, 1]
         ylim <- range(c(elbo1, elbo2), na.rm = TRUE, finite = TRUE)
         plot(elbo1, type = "l", col = "steelblue",
              xlab = "optimizer step", ylab = "ELBO",
@@ -3467,6 +3738,7 @@ stochastic-refresher-backed `predict_at` in the wrapper (see
 `skills/codegen_cpp.md` Sec.6a for templates).
 
 **Semantics when kernel-control freeze is active.** If `m$get_frozen()`
+(in the runner: `frozen_names`, R2.f)
 is non-empty (i.e., one or more child blocks are held at fixed values
 via `m$freeze(...)`), R3.a Bayesian p-values and R3.b PSIS-LOO become
 **conditional** statistics -- conditional on the frozen parameter values,
@@ -3478,10 +3750,10 @@ with sigma pinned at 1 fit the data?") -- but the runner MUST surface
 the change of semantics to the user:
 
 ```r
-if (length(m$get_frozen()) > 0L) {
+if (length(frozen_names) > 0L) {
     cat(sprintf(
         "[R3] NOTE: %d frozen param(s) (%s) -- R3.a BPV / R3.b LOO are\n",
-        length(m$get_frozen()), paste(m$get_frozen(), collapse = ", ")))
+        length(frozen_names), paste(frozen_names, collapse = ", ")))
     cat("      CONDITIONAL on the frozen values, not marginal. Interpret\n")
     cat("      as posterior predictive given the pinned parameters, not\n")
     cat("      unconditional model-vs-data fit.\n")
@@ -3496,6 +3768,7 @@ unchanged; the interpretation is.
 ```r
 pp <- model$predict_at(list())       # no-input posterior predictive
 y_rep <- pp$y_rep                    # n_draws x N matrix
+# <response>_rep: substitute the response name when it is not y
 ```
 
 works **uniformly** for every model -- no-input (DirichletSimplex,
@@ -3588,7 +3861,7 @@ bp_stat <- if (all(y_uniq %in% c(0, 1))) {
       q25 = function(x) quantile(x, 0.25, names = FALSE),
       q75 = function(x) quantile(x, 0.75, names = FALSE))
 }
-pv1 <- sapply(bp_stat, function(f)
+pv1 <- sapply(bp_stat, function(f)                    # y_rep: <response>_rep (R3.a)
     mean(apply(c1$pp$y_rep, 1, f) >= f(y_obs)))
 # Pass band narrows to (0.10, 0.90) if the sampler uses joint_nuts_block.
 pv_lo <- if (USES_JOINT_NUTS) 0.10 else 0.05
@@ -3616,22 +3889,27 @@ stopifnot(n_out < fail_at)
 # sampled (Vehtari, Simpson, Gelman, Yao, Gabry, JMLR 2024,
 # arXiv:1507.02646). Sampler-correctness gates are R-hat (R2) and
 # Bayesian p-values (R3.a); R3.b is recorded + warned, never stopifnot.
-LL1 <- pointwise_loglik(c1$hist, y_obs)
-LL2 <- pointwise_loglik(c2$hist, y_obs)
-LLarr <- array(NA_real_, dim = c(nrow(LL1), 2, ncol(LL1)))
-LLarr[, 1, ] <- LL1; LLarr[, 2, ] <- LL2
-rel_n_eff <- loo::relative_eff(exp(LLarr))
-lo <- loo::loo(LLarr, r_eff = rel_n_eff, cores = 1)
-pct_k_lo <- mean(lo$diagnostics$pareto_k <  0.5) * 100
-pct_k_hi <- mean(lo$diagnostics$pareto_k >= 0.7) * 100
-cat(sprintf(
-    "[R3.b] PSIS-LOO Pareto-k (diagnostic): %.1f%% k<0.5, %.1f%% k>=0.7\n",
-    pct_k_lo, pct_k_hi))
-if (pct_k_lo < 50 || pct_k_hi >= 10) {
-    warning(sprintf(
-        "[R3.b] PSIS-LOO Pareto-k DIAGNOSTIC ONLY (NOT a failure): %.1f%% k<0.5, %.1f%% k>=0.7. Pareto-k indicates LOO importance-weight reliability, NOT sampler correctness; GP and hierarchical-latent models routinely fail this diagnostic with correctly sampled posteriors. See Vehtari et al. (JMLR 2024).",
+# An error in this block (loo not installed, a loglik error) skips R3.b only.
+tryCatch({
+    suppressPackageStartupMessages(library(loo))
+    LL1 <- pointwise_loglik(c1$hist, y_obs)
+    LL2 <- pointwise_loglik(c2$hist, y_obs)
+    LLarr <- array(NA_real_, dim = c(nrow(LL1), 2, ncol(LL1)))
+    LLarr[, 1, ] <- LL1; LLarr[, 2, ] <- LL2
+    rel_n_eff <- loo::relative_eff(exp(LLarr))
+    lo <- loo::loo(LLarr, r_eff = rel_n_eff, cores = 1)
+    pct_k_lo <- mean(lo$diagnostics$pareto_k <  0.5) * 100
+    pct_k_hi <- mean(lo$diagnostics$pareto_k >= 0.7) * 100
+    cat(sprintf(
+        "[R3.b] PSIS-LOO Pareto-k (diagnostic): %.1f%% k<0.5, %.1f%% k>=0.7\n",
         pct_k_lo, pct_k_hi))
-}
+    if (pct_k_lo < 50 || pct_k_hi >= 10) {
+        warning(sprintf(
+            "[R3.b] PSIS-LOO Pareto-k DIAGNOSTIC ONLY (NOT a failure): %.1f%% k<0.5, %.1f%% k>=0.7. Pareto-k indicates LOO importance-weight reliability, NOT sampler correctness; GP and hierarchical-latent models routinely fail this diagnostic with correctly sampled posteriors. See Vehtari et al. (JMLR 2024).",
+            pct_k_lo, pct_k_hi))
+    }
+}, error = function(e) message("[R3.b] PSIS-LOO skipped (", conditionMessage(e),
+                               ") -- diagnostic only, does not gate."))
 ```
 
 **Failure routing:**

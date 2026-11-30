@@ -91,7 +91,7 @@ test_that("agentic ask_user loop: model asks a prior, host answers, code extract
     expect_match(res$cpp_path, "GenFoo\\.cpp$")
     expect_true(file.exists(res$cpp_path))
     expect_match(asked[1], "Prior for beta")     # the model's question reached the console
-    expect_equal(turn, 2L)                        # exactly two transport calls
+    expect_equal(turn, 3L)                        # ask, code, then the usage-example request
 })
 
 test_that("validate-repair loop repairs on attempt 2", {
@@ -101,7 +101,7 @@ test_that("validate-repair loop repairs on attempt 2", {
     responder <- function(messages) {
         list(stop_reason = "end_turn", content = list(list(type = "text", text = paste0(
             "```cpp\n// path: Foo.cpp\n#include <RcppArmadillo.h>\nclass Foo {};\n```\n",
-            "```r\n// path: Foo_runner.R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```"))))
+            "```r\n// path: run_Foo.R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```"))))
     }
     # .validate: FAIL (compile) on its first call, PASS on its second.
     vcount <- 0L
@@ -135,6 +135,46 @@ test_that("validates on attempt 1", {
     expect_true(res$validated)
 })
 
+test_that("run_*.R is the runner; the usage example is requested after the PASS", {
+    p <- ai4bayescode_prompt("Poisson GLM", backend = "R", classname = "PG")
+    expect_match(p$user, "run_PG.R", fixed = TRUE)
+    expect_match(p$user, "max rank-R-hat < 1.05", fixed = TRUE)
+    expect_false(grepl("1.01", p$user, fixed = TRUE))
+
+    td <- file.path(tempdir(), "ai4b_gen_example"); unlink(td, recursive = TRUE)
+    tn <- 0L; last_user <- character(0)
+    responder <- function(messages) {
+        tn <<- tn + 1L
+        last_user <<- c(last_user, messages[[length(messages)]]$content)
+        txt <- if (tn == 1L) paste0(
+            "```cpp\n// path: X.cpp\n#include <x>\nclass X{}; // attempt 1\n```\n",
+            "```r\n// path: example_X.R\ncat('before PASS')\n```\n",
+            "```r\n// path: run_X.R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```")
+        else paste0(
+            "```r\n// path: example_X.R\ncat('after PASS')\n```\n",
+            "```cpp\n// path: X.cpp\nclass X{}; // not written\n```")
+        list(stop_reason = "end_turn", content = list(list(type = "text", text = txt)))
+    }
+    at_validate <- NULL
+    validate <- function(cpp_path, runner_path, classname, verbose) {
+        at_validate <<- list(runner = basename(runner_path),
+                             example = file.exists(file.path(td, "example_X.R")))
+        list(ok = TRUE)
+    }
+    res <- ai4bayescode_generate("Model with parameter mu.", classname = "X",
+                                 output_path = td, backend = "R", interactive = FALSE,
+                                 verbose = FALSE, .responder = responder,
+                                 .ask = function(...) "", .validate = validate)
+    expect_true(res$validated)
+    expect_identical(at_validate$runner, "run_X.R")   # run_*, never example_*
+    expect_false(at_validate$example)                 # no example file before the PASS
+    expect_equal(tn, 2L)                              # code, then the usage-example request
+    expect_match(last_user[2], "Validation PASSED", fixed = TRUE)
+    expect_identical(readLines(file.path(td, "example_X.R")), "cat('after PASS')")
+    expect_true(any(grepl("attempt 1", readLines(file.path(td, "X.cpp")), fixed = TRUE)))
+    expect_true(file.path(td, "example_X.R") %in% res$files)
+})
+
 test_that("unimplemented provider errors clearly", {
     # gpt-5.5 (openai) now works, so use a still-unimplemented provider (google).
     expect_error(
@@ -151,7 +191,7 @@ test_that("openai (gpt-5.5) is dispatched, no longer errors", {
              text = "```cpp\n// path: LR.cpp\n#include <RcppArmadillo.h>\nclass LR{};\n```")))
     res <- ai4bayescode_generate("Linear regression.", classname = "LR", LLM = "gpt-5.5",
                              API_key = "sk-test", effort = "high", backend = "R",
-                             interactive = FALSE, verbose = FALSE,
+                             output_path = td, interactive = FALSE, verbose = FALSE,
                              .responder = responder,
                              .validate = function(...) list(ok = TRUE))
     expect_true(res$called_api)
@@ -286,7 +326,7 @@ test_that("interactive: max_attempts menu returns a STRING but is coerced (no sp
 
 test_that("ai4bayescode_generate result prints compactly (transcript / prompt not dumped)", {
     res <- structure(list(
-        files      = c("generated/LR.cpp", "generated/LR_runner.R"),
+        files      = c("generated/LR.cpp", "generated/run_LR.R"),
         prompt     = list(system = strrep("S", 30000)),
         transcript = strrep("Z", 40000),
         called_api = TRUE, validated = TRUE, attempts = 1L,
@@ -602,7 +642,7 @@ test_that("interactive elicitation threads a multi-parameter ask_user loop", {
     expect_true(res$validated)
     expect_length(asked, 2L)
     expect_match(asked[1], "beta"); expect_match(asked[2], "sigma")
-    expect_equal(tn, 3L)                             # ask, ask, then code
+    expect_equal(tn, 4L)                             # ask, ask, code, then the usage-example request
 })
 
 test_that("confirm_model: a full likelihood+priors LaTeX spec renders to console Unicode", {

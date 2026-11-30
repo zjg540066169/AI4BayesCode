@@ -70,7 +70,9 @@ The wrapper class chooses children at construction time; outer
 R/Python code is identical for MCMC, VI, and hybrid wrappers. Note:
 freezing a VI child is blacklisted (ai4b::stop) -- see Sec.18.4 for
 why (the q-sample stream invariant); freeze applies at the composite
-level via non-VI siblings.
+level via non-VI siblings. Behaviour of these methods with VI children
+(history shape, set_current keys): `skills/stateful_interface.md`
+Sec.4.1, Sec.7.
 
 ### 18.3 VI block contract -- extension of Sec.1 semantics
 
@@ -120,9 +122,10 @@ Key contract differences from MCMC blocks:
   composite AFTER each VI step() to write a q-sample (not the
   q-mean) into shared_data. See Sec.18.4 for the rationale.
 - **`get_history()`** in Tier A wrapper, for any VI child, returns
-  the ELBO + variational-parameter trajectory (per `step()` call,
-  when `keep_history=true`). NOT posterior draws. See Sec.18.7 for
-  the storage shape.
+  the ELBO + variational-parameter trajectory under
+  `<name>__vi_history` (per `step()` call, when `keep_history=true`;
+  NOT posterior draws) and the per-sweep q-draws under `<name>`. See
+  Sec.18.7 for the storage shape.
 
 ### 18.4 shared_data semantics -- VI writes q-sample, not q-mean
 
@@ -254,35 +257,33 @@ replacement. It combines:
    denominator uses a cumulative average (not EMA), giving
    asymptotically SGD-like behavior; Polyak-Ruppert iterate
    averaging for the final lambda-bar_gamma estimate.
-2. **R-hat-based convergence detection at fixed gamma**: within each
-   learning-rate epoch gamma_k, treat iterates as a single chain and
-   compute `R-hat_max(W) < 1.1` for an adaptive window
-   W  in  [W_min, 0.95*k]. On detection, declare epoch convergence.
+2. **Fixed-length gamma epochs (v1)**: each learning-rate epoch
+   gamma_k consists of `inner_iter_per_epoch` steps (default 200);
+   R-hat-based epoch-convergence detection is v2.
 3. **Geometric gamma decay**: gamma_{k+1} = rho * gamma_k between epochs
    (default rho = 0.5, initial gamma_0 = 0.1).
-4. **SKL inefficiency-index termination**: I = RSKL x RI < tau
-   stops the entire optimization. RSKL = symmetric KL between
-   successive averaged iterates lambda-bar_{gamma_k} and lambda-bar_{gamma_{k-1}} (closed
-   form for Gaussians), RI = relative inefficiency (variance of
-   lambda-bar_gamma estimate vs Monte Carlo bound), default tau = 0.1.
+4. **RSKL termination (v1)**: RSKL = SKL(lambda-bar_k, lambda-bar_{k-1})
+   / SKL(lambda-bar_k, lambda-bar_0) < tau (default tau = 0.1)
+   stops the entire optimization. SKL = symmetric KL between
+   averaged iterates (closed form for Gaussians); the RI
+   (relative inefficiency) factor is v2.
 
 Reference implementation: Python package `viabel` (Welandawe et
 al.). v1 implements the algorithm in header-only C++ in
 `include/AI4BayesCode/vi_optimizer.hpp` (Phase 3).
 
-**get_history() shape for VI blocks** (per child):
+**get_history() shape for VI blocks** (per child `<name>`; after the
+first recorded `step()`, two `history_map` entries with the row count
+of every other key; before it, only `<name>`, holding the q-mean (phi
+for a categorical block) as one row):
 
-```r
-list(
-  elbo   = numeric(n_steps),        # ELBO at each step
-  mu     = matrix(n_steps x K),     # variational mean trajectory
-  log_sd = matrix(n_steps x K),     # variational log-sd trajectory
-  gamma  = numeric(n_steps),        # learning-rate at each step
-  epoch  = integer(n_steps),        # which gamma-epoch the step belongs to
-  final_khat = numeric(1)           # terminal PSIS k-hat; validator Check
-                                    # #21 hard-errors when this is absent
-)
-```
+- `<name>__vi_history`: an n_steps x (3 + K + L + 1) matrix with
+  columns `[elbo, gamma, epoch, mu (K), log_sd (L), final_khat]`
+  (L = K mean-field, K(K+1)/2 full-rank; the categorical blocks hold
+  `eta, phi` in place of `mu, log_sd`). `final_khat`, the terminal
+  PSIS k-hat, is the last column, the same value in every row, NaN
+  before SKL termination.
+- `<name>`: the per-sweep q-draws written to shared_data.
 
 These let R-side plotting do loss curves, per-epoch convergence
 diagnostics, and the SKL termination trace.

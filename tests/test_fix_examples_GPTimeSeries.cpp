@@ -32,8 +32,9 @@
 //        (relative tolerance 1e-9, absolute 1e-9 * amp_d^2), and f_star and
 //        y_rep equal the dense replay of a joint draw (replay_row): f at the
 //        nodes in decreasing time order is m + L z, L the lower Cholesky
-//        factor of C in that order, z from an engine seeded as predict_rng_,
-//        then y_rep_i = f_star_i + sigma_d * e_i (absolute tolerance
+//        factor of C in that order, z from an engine seeded as predict_rng_
+//        (the normal distribution reset at the start of each row), then
+//        y_rep_i = f_star_i + sigma_d * e_i (absolute tolerance
 //        1e-8 * amp_d);
 //    C8  predict_at({}, last_draw_only = true) gives the same at the
 //        current state in one row;
@@ -42,12 +43,13 @@
 //        give the y_rep of the single-draw predict_at bit for bit, at the
 //        training t and at new times;
 //    C10 get_dag() declares the one data input "t", and predict_at with any
-//        other key throws an error that names the key;
+//        other key (both arities) ignores it with one warning that names it
+//        and returns the keys of predict_at({});
 //    C11 get_dag() predict edges are amp -> a_real, tau -> c_real,
 //        sigma -> obs_diag, t, a_real, c_real, obs_diag -> f_mean, f_sd,
-//        f_mean, f_sd -> f_star and f_star, sigma -> y_rep (the nodes that
-//        predict_at returns), and the context edges are the three prior
-//        edges;
+//        f_star (the keys each refresher computes from) and f_star,
+//        sigma -> y_rep (the nodes that predict_at returns), and the context
+//        edges are the three prior edges;
 //    C12 composite_block::predict_at with a replaced amp recomputes
 //        a_real = amp^2 and draws y_rep from it: y_rep equals, bit for bit,
 //        the single-draw predict_at of a twin model after set_current(amp);
@@ -69,12 +71,28 @@
 //        posterior and replay, and tied times give identical f_star;
 //    C17 at amp in [1e-150, 1e150], tau in [1e-9, 1e12] and sigma in
 //        [1e-12, 1e6] (200 single-draw calls, training and new times),
-//        every output is finite and f_sd >= 0.
+//        every output is finite and f_sd >= 0;
+//    C18 a model built from the pairs (t40, y40) in another order gives the
+//        same logp and, with the same seed, the same draws over 5 sweeps (bit
+//        for bit), get_current(true) returns t and y in the order passed,
+//        and predict_at({}) gives f_mean at those times;
+//    C19 set_current of t and y in another order leaves logp unchanged (bit
+//        for bit) and get_current(true) returns them as written; t alone in
+//        a non-monotone order (y kept) gives the logp of the re-paired data;
+//    C20 set_current of t alone with a new N (50): step() and predict_at
+//        throw an error naming t and y; then y with that N gives the dense
+//        logp at the new data, a history of 1 row, and 2 rows after
+//        step(2); y with a length other than that of t throws;
+//    C21 set_current with an unknown key ignores it with one warning that
+//        names it; logp is accepted with no warning and no change;
+//        set_current(get_current()) gives no warning, the same
+//        get_current() and the same history row counts.
 // ============================================================================
 #include <armadillo>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -83,6 +101,19 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#  include <io.h>
+#  define GPTS_DUP   _dup
+#  define GPTS_DUP2  _dup2
+#  define GPTS_CLOSE _close
+#  define GPTS_FILENO _fileno
+#else
+#  include <unistd.h>
+#  define GPTS_DUP   dup
+#  define GPTS_DUP2  dup2
+#  define GPTS_CLOSE close
+#  define GPTS_FILENO fileno
+#endif
 
 #include "AI4BayesCode/composite_block.hpp"
 
@@ -113,6 +144,79 @@ void check(bool ok, const std::string& what) {
 bool same_bits(const arma::mat& a, const arma::mat& b) {
     return a.n_elem == b.n_elem &&
            std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
+}
+
+// The lines that start with "warning:" among the lines that f writes to
+// stderr (file descriptor 2) while it runs; ai4b::warning writes one such
+// line per warning in a build without R and Python. f must not throw.
+// captured is false when no file for stderr could be opened (std::tmpfile,
+// else a file in %TEMP% on Windows); the warning count is then not checked.
+struct stderr_lines {
+    bool captured = false;
+    std::vector<std::string> lines;
+};
+template <class F>
+stderr_lines warnings_of(F&& f) {
+    stderr_lines out;
+    std::fflush(stderr);
+    std::string path;
+    std::FILE* tmp = std::tmpfile();
+#if defined(_WIN32)
+    if (!tmp) {
+        const char* dir = std::getenv("TEMP");
+        if (dir) {
+            static int k = 0;
+            path = std::string(dir) + "\\GPTS_stderr_" + std::to_string(++k) + ".txt";
+            tmp = std::fopen(path.c_str(), "w+b");
+        }
+    }
+#endif
+    const int saved = tmp ? GPTS_DUP(GPTS_FILENO(stderr)) : -1;
+    if (saved < 0) {
+        if (tmp) std::fclose(tmp);
+        if (!path.empty()) std::remove(path.c_str());
+        f();
+        return out;
+    }
+    GPTS_DUP2(GPTS_FILENO(tmp), GPTS_FILENO(stderr));
+    f();
+    std::fflush(stderr);
+    GPTS_DUP2(saved, GPTS_FILENO(stderr));
+    GPTS_CLOSE(saved);
+    out.captured = true;
+    std::rewind(tmp);
+    std::string text;
+    char buf[512];
+    std::size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), tmp)) > 0) text.append(buf, n);
+    std::fclose(tmp);
+    if (!path.empty()) std::remove(path.c_str());
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        const std::string line = text.substr(pos, eol - pos);
+        if (line.rfind("warning:", 0) == 0) out.lines.push_back(line);
+        pos = eol + 1;
+    }
+    return out;
+}
+
+// Exactly one warning, which names 'key' (true when stderr was not captured).
+bool one_warning_naming(const stderr_lines& w, const std::string& key) {
+    return !w.captured ||
+           (w.lines.size() == 1 && w.lines[0].find("'" + key + "'") != std::string::npos);
+}
+
+// No warning (true when stderr was not captured).
+bool no_warning(const stderr_lines& w) { return !w.captured || w.lines.empty(); }
+
+// The count, or "?" when stderr was not captured, and the first warning.
+std::string describe(const stderr_lines& w) {
+    if (!w.captured) return "? warning(s) (stderr not captured)";
+    std::string s = std::to_string(w.lines.size()) + " warning(s)";
+    if (!w.lines.empty()) s += ": " + w.lines[0];
+    return s;
 }
 
 arma::mat cov(const arma::vec& s, const arma::vec& t, double amp, double tau) {
@@ -189,7 +293,9 @@ bool replay_row(const arma::vec& tq, const arma::vec& t, const arma::vec& y,
 
 // Compares the rows of p (times tq) with the dense posterior and the dense
 // replay, rows d = 0, 1, ... with hyperparameters (A, T, S)(d, 0) and one
-// replay engine seeded as predict_rng_ of the model with rng_seed `seed`.
+// replay engine seeded as predict_rng_ of the model with rng_seed `seed`;
+// the normal distribution is reset at the start of each row, as the f_star
+// refresher resets it at the start of each stored draw.
 // Returns true when f_mean and f_sd^2 are within relative 1e-9 (absolute
 // 1e-9 * amp^2 for the variance) and f_star and y_rep within 1e-8 * amp.
 bool check_rows(const AI4BayesCode::history_map& p, const arma::vec& tq, const arma::vec& t,
@@ -217,6 +323,7 @@ bool check_rows(const AI4BayesCode::history_map& p, const arma::vec& tq, const a
         const double amp = A(d, 0), tau = T(d, 0), sig = S(d, 0);
         const dense_post_t q = dense_post(tq, t, y, amp, tau, sig);
         arma::vec fs, yr;
+        z01.reset();
         chol_ok = chol_ok && replay_row(tq, t, y, amp, tau, sig, r, z01, fs, yr);
         if (!chol_ok) break;
         for (std::size_t i = 0; i < n; ++i) {
@@ -400,22 +507,34 @@ int main() {
               "at the training and new t");
     }
 
-    // C10: the declared data input and the unknown-key error.
+    // C10: the declared data input; another key is ignored with one warning.
     {
         GPTimeSeries m10(t, y, 19, true);
         m10.step(3);
         const auto dag = m10.get_dag();
+        std::set<std::string> keys0;
+        for (const auto& kv : m10.predict_at(AI4BayesCode::state_map{})) keys0.insert(kv.first);
         bool named = true;
         for (const char* key : {"t_new_flag", "y"}) {
-            AI4BayesCode::state_map bad;
-            bad[key] = arma::vec{1.0};
-            std::string msg;
-            try { (void)m10.predict_at(bad); } catch (const std::exception& e) { msg = e.what(); }
-            std::printf("C10 predict_at({%s}): %s\n", key, msg.empty() ? "(no error)" : msg.c_str());
-            named = named && msg.find(std::string("'") + key + "'") != std::string::npos;
+            for (const bool last : {false, true}) {
+                AI4BayesCode::state_map bad;
+                bad[key] = arma::vec{1.0};
+                std::string msg;
+                AI4BayesCode::history_map res;
+                const auto w = warnings_of([&] {
+                    try { res = m10.predict_at(bad, last); } catch (const std::exception& e) { msg = e.what(); }
+                });
+                std::set<std::string> keys;
+                for (const auto& kv : res) keys.insert(kv.first);
+                std::printf("C10 predict_at({%s}, last_draw_only = %d): %s; %s\n", key,
+                            last ? 1 : 0, msg.empty() ? "no error" : msg.c_str(),
+                            describe(w).c_str());
+                named = named && msg.empty() && one_warning_naming(w, key) && keys == keys0;
+            }
         }
         check(dag.data_inputs == std::vector<std::string>{"t"} && named,
-              "C10 data_inputs is {t}; predict_at with another key throws naming the key");
+              "C10 data_inputs is {t}; predict_at with another key ignores it with one warning "
+              "that names it and returns the keys of predict_at({})");
     }
 
     // C11: the predict edges, whose targets are the keys predict_at returns.
@@ -425,10 +544,9 @@ int main() {
         using edge_set = std::set<std::pair<std::string, std::string>>;
         edge_set want_pe = {{"amp", "a_real"},     {"tau", "c_real"},
                             {"sigma", "obs_diag"},   {"sigma", "y_rep"},
-                            {"f_mean", "f_star"},    {"f_sd", "f_star"},
                             {"f_star", "y_rep"}};
         for (const char* parent : {"t", "a_real", "c_real", "obs_diag"})
-            for (const char* child : {"f_mean", "f_sd"}) want_pe.insert({parent, child});
+            for (const char* child : {"f_mean", "f_sd", "f_star"}) want_pe.insert({parent, child});
         const edge_set want_ce = {{"amp_prior_sd", "amp"}, {"tau_prior_shape", "tau"},
                                   {"tau_prior_scale", "tau"}};
         edge_set pe, ce;
@@ -439,7 +557,7 @@ int main() {
         std::printf("C11 get_dag: %zu predict edges, %zu context edges\n", pe.size(), ce.size());
         check(pe == want_pe && ce == want_ce,
               "C11 predict edges amp->a_real, tau->c_real, sigma->obs_diag, "
-              "{t, a_real, c_real, obs_diag}->{f_mean, f_sd}, {f_mean, f_sd}->f_star, "
+              "{t, a_real, c_real, obs_diag}->{f_mean, f_sd, f_star}, "
               "{f_star, sigma}->y_rep; context edges are the priors");
     }
 
@@ -702,6 +820,150 @@ int main() {
                     n_ok, n_all);
         check(n_ok == n_all, "C17 amp 1e-150..1e150, tau 1e-9..1e12, sigma 1e-12..1e6: finite "
                              "outputs and f_sd >= 0");
+    }
+
+    // C18, C19: the order of the pairs (t_i, y_i). perm: i -> (7 i + 3) mod 40.
+    std::vector<std::size_t> perm(N40);
+    for (std::size_t i = 0; i < N40; ++i) perm[i] = (7 * i + 3) % N40;
+    arma::vec tp(N40), yp(N40);
+    for (std::size_t i = 0; i < N40; ++i) {
+        tp[i] = t40[perm[i]];
+        yp[i] = y40[perm[i]];
+    }
+    auto hist_rows = [](const GPTimeSeries& mm) {
+        std::vector<std::pair<std::string, arma::uword>> r;
+        for (const auto& kv : mm.get_history()) r.emplace_back(kv.first, kv.second.n_rows);
+        std::sort(r.begin(), r.end());
+        return r;
+    };
+    {
+        GPTimeSeries a(t40, y40, 37, false), b(tp, yp, 37, false);
+        const bool same_lp0 = same_bits(a.get_current().at("logp"), b.get_current().at("logp"));
+        a.step(5);
+        b.step(5);
+        bool same_draws = true;
+        const auto ca = a.get_current(), cb = b.get_current();
+        for (const auto& kv : ca) same_draws = same_draws && same_bits(kv.second, cb.at(kv.first));
+        const auto gb = b.get_current(true);
+        const bool as_passed = same_bits(gb.at("t"), tp) && same_bits(gb.at("y"), yp);
+        const arma::mat fa = a.predict_at(AI4BayesCode::state_map{}, true).at("f_mean");
+        const arma::mat fb = b.predict_at(AI4BayesCode::state_map{}, true).at("f_mean");
+        bool same_f = fa.n_cols == N40 && fb.n_cols == N40;
+        for (std::size_t i = 0; same_f && i < N40; ++i) same_f = fb(0, i) == fa(0, perm[i]);
+        std::printf("C18 pairs in another order: logp %s, draws after 5 sweeps %s, data %s, f_mean %s\n",
+                    same_lp0 ? "identical" : "DIFFERS", same_draws ? "identical" : "DIFFER",
+                    as_passed ? "as passed" : "NOT as passed", same_f ? "at those times" : "DIFFERS");
+        check(same_lp0 && same_draws && as_passed && same_f,
+              "C18 the order of the pairs (t_i, y_i) changes neither logp nor the draws; "
+              "get_current(true) and predict_at({}) keep the order passed");
+    }
+    {
+        GPTimeSeries c19(t40, y40, 41, true);
+        c19.step(3);
+        const arma::vec lp0 = c19.get_current().at("logp");
+        const auto rows0 = hist_rows(c19);
+        AI4BayesCode::state_map s19;
+        s19["t"] = tp;
+        s19["y"] = yp;
+        c19.set_current(s19);
+        const auto g19 = c19.get_current(true);
+        const bool ok_a = same_bits(g19.at("logp"), lp0) && same_bits(g19.at("t"), tp) &&
+                          same_bits(g19.at("y"), yp) && hist_rows(c19) == rows0;
+        // t alone, in decreasing order, y kept: the pairs become
+        // (t_rev_i, yp_i); the reference is the dense logp of these pairs.
+        const arma::vec t_rev = arma::reverse(t40);
+        AI4BayesCode::state_map s19b;
+        s19b["t"] = t_rev;
+        c19.set_current(s19b);
+        const auto g19b = c19.get_current(true);
+        const double lp_ref = dense_logp(t_rev, yp, g19b.at("amp")[0], g19b.at("tau")[0],
+                                         g19b.at("sigma")[0]);
+        const bool ok_b = rel(g19b.at("logp")[0], lp_ref) <= 1e-8 &&
+                          same_bits(g19b.at("t"), t_rev) && same_bits(g19b.at("y"), yp);
+        c19.step(1);
+        const bool ok_c = std::isfinite(c19.get_current().at("logp")[0]) &&
+                          same_bits(c19.get_current(true).at("t"), t_rev);
+        std::printf("C19 set_current of the pairs in another order: logp %s; t alone: logp %.6f, "
+                    "dense %.6f; after step(1) t %s\n",
+                    ok_a ? "unchanged" : "CHANGED", g19b.at("logp")[0], lp_ref,
+                    ok_c ? "unchanged" : "CHANGED");
+        check(ok_a && ok_b && ok_c,
+              "C19 set_current of t and y in any order: logp of the pairs as written, "
+              "get_current(true) returns them as written, and they survive step()");
+    }
+
+    // C20: a new N, t first.
+    {
+        GPTimeSeries m20(t40, y40, 43, true);
+        m20.step(3);
+        const std::size_t N50 = 50;
+        arma::vec t50(N50), y50(N50);
+        std::mt19937_64 g50(83u);
+        std::normal_distribution<double> nd50(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
+        for (std::size_t i = 0; i < N50; ++i) {
+            t50[i] = 0.8 * static_cast<double>(i);
+            y50[i] = 1.2 * std::cos(0.15 * t50[i]) + 0.4 * nd50(g50);
+        }
+        AI4BayesCode::state_map st;
+        st["t"] = t50;
+        m20.set_current(st);
+        std::string e_step, e_pred;
+        try { m20.step(1); } catch (const std::exception& e) { e_step = e.what(); }
+        try { (void)m20.predict_at(AI4BayesCode::state_map{}); } catch (const std::exception& e) { e_pred = e.what(); }
+        const bool raised = e_step.find("t has length 50 and y has length 40") != std::string::npos &&
+                            e_pred.find("t has length 50 and y has length 40") != std::string::npos;
+        std::printf("C20 t alone with N = 50: step(): %s; predict_at: %s\n",
+                    e_step.empty() ? "(no error)" : e_step.c_str(),
+                    e_pred.empty() ? "(no error)" : e_pred.c_str());
+        AI4BayesCode::state_map sy;
+        sy["y"] = y50;
+        m20.set_current(sy);
+        const auto c20 = m20.get_current();
+        const double lp_ref = dense_logp(t50, y50, c20.at("amp")[0], c20.at("tau")[0], c20.at("sigma")[0]);
+        bool rows1 = true, rows2 = true;
+        for (const auto& kv : m20.get_history()) rows1 = rows1 && kv.second.n_rows == 1;
+        m20.step(2);
+        for (const auto& kv : m20.get_history()) rows2 = rows2 && kv.second.n_rows == 2;
+        AI4BayesCode::state_map sbad;
+        sbad["y"] = arma::vec(N50 - 1, arma::fill::zeros);
+        bool threw_len = false;
+        try { m20.set_current(sbad); } catch (const std::exception&) { threw_len = true; }
+        std::printf("C20 then y with N = 50: logp %.6f, dense %.6f; history rows 1 = %d, after "
+                    "step(2) 2 = %d; y of length 49 throws = %d\n",
+                    c20.at("logp")[0], lp_ref, rows1 ? 1 : 0, rows2 ? 1 : 0, threw_len ? 1 : 0);
+        check(raised && rel(c20.at("logp")[0], lp_ref) <= 1e-8 && rows1 && rows2 && threw_len,
+              "C20 a new N: step() and predict_at raise until y has the length of t; then logp "
+              "at the new data, and the history restarts");
+    }
+
+    // C21: ignored keys, the read-only logp and the round trip.
+    {
+        GPTimeSeries m21(t, y, 47, true);
+        m21.step(4);
+        const auto g0 = m21.get_current(true);
+        const auto rows0 = hist_rows(m21);
+        auto same_state = [&](const AI4BayesCode::state_map& a) {
+            bool ok = a.size() == g0.size();
+            for (const auto& kv : g0) ok = ok && a.count(kv.first) && same_bits(kv.second, a.at(kv.first));
+            return ok;
+        };
+        AI4BayesCode::state_map su;
+        su["no_such_key_xyz"] = arma::vec{1.0};
+        const auto w_u = warnings_of([&] { m21.set_current(su); });
+        const bool ok_u = one_warning_naming(w_u, "no_such_key_xyz") &&
+                          same_state(m21.get_current(true));
+        AI4BayesCode::state_map sl;
+        sl["logp"] = arma::vec{123.0};
+        const auto w_l = warnings_of([&] { m21.set_current(sl); });
+        const bool ok_l = no_warning(w_l) && same_state(m21.get_current(true));
+        const auto w_r = warnings_of([&] { m21.set_current(m21.get_current()); });
+        const bool ok_r = no_warning(w_r) && same_state(m21.get_current(true)) && hist_rows(m21) == rows0;
+        std::printf("C21 unknown key: %s; logp: %s; round trip: %s, state %s\n",
+                    describe(w_u).c_str(), describe(w_l).c_str(), describe(w_r).c_str(),
+                    ok_r ? "unchanged" : "CHANGED");
+        check(ok_u && ok_l && ok_r,
+              "C21 an unknown key is ignored with one warning naming it; logp is read-only; "
+              "set_current(get_current()) changes nothing");
     }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

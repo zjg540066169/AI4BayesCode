@@ -50,7 +50,7 @@ cfg.initial_lambda  = ...;            // a_lambda_0 / b_lambda_0
 > wrapper constructor from `y`: `mu_0_j = mean(y[,j])`,
 > `kappa_0 = 0.01`, `a_lambda_0 = 2.0`,
 > `b_lambda_0 = mean_j var(y[,j])`, `alpha ~ Gamma(1,1)`. Expose a
-> `(y, K_trunc, seed, keep_history)` constructor that does this as the
+> `(y, K_trunc = 20, rng_seed = 1, keep_history = false)` constructor that does this as the
 > DEFAULT; an explicit-hyperparameter constructor may exist for
 > advanced control but must not be the documented default. Gold
 > reference: `examples/DPGaussianMixture.cpp` (data-driven constructor).

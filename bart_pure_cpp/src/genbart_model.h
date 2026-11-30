@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -253,6 +254,27 @@ public:
     const int depth_max = 50;
     for (std::size_t t = 0; t < T; ++t) {
       if (is.eof()) throw std::invalid_argument("genbart_model::set_tree: stream ended early");
+      // The node list is checked before tree's operator>> builds the tree from
+      // it, as in bart_model::set_tree: operator>> accesses element 0 of an
+      // empty list, links node k through the pointer of node k / 2 (null unless
+      // k / 2 is listed before k), and a node with one child makes getnodes()
+      // and ~tree() dereference the missing child.
+      const std::istream::pos_type tree_pos = is.tellg();
+      std::size_t nn = 0;
+      if (!(is >> nn)) throw std::invalid_argument("genbart_model::set_tree: failed to parse a tree");
+      if (nn == 0) throw std::invalid_argument("genbart_model::set_tree: a tree has no nodes");
+      std::set<std::size_t> ids;
+      for (std::size_t i = 0; i < nn; ++i) {
+        node_info ni;
+        if (!(is >> ni.id >> ni.v >> ni.c >> ni.theta)) throw std::invalid_argument("genbart_model::set_tree: failed to parse a tree");
+        if (i == 0 && ni.id != 1) throw std::invalid_argument("genbart_model::set_tree: first node id is not 1");
+        if (i > 0 && (ni.id == 0 || ids.count(ni.id) != 0)) throw std::invalid_argument("genbart_model::set_tree: node id is 0 or repeated");
+        if (i > 0 && ids.count(ni.id / 2) == 0) throw std::invalid_argument("genbart_model::set_tree: parent of a node is not listed before it");
+        ids.insert(ni.id);
+      }
+      for (const std::size_t id : ids)
+        if (id > 1 && ids.count(id ^ 1) == 0) throw std::invalid_argument("genbart_model::set_tree: node has exactly one child");
+      is.seekg(tree_pos);
       if (!(is >> new_trees[t])) throw std::invalid_argument("genbart_model::set_tree: failed to parse a tree");
       std::string sep;
       if (!(is >> sep) || sep != "---") throw std::invalid_argument("genbart_model::set_tree: expected '---' separator");

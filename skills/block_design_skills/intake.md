@@ -97,7 +97,8 @@ block cannot live inside a table cell):
    Then fire a structured confirm gate -- via the env ask mechanism (top-of-file note /
    `start.md Sec.0`: `AskUserQuestion` in Claude Code, the markdown labeled-option fallback
    elsewhere), options `(a) Looks right (default) / (b) Fix the model / (c) Other` -- BEFORE
-   asking any prior.
+   asking any prior. The `$$` block is reply text above the confirm call (`start.md Sec.0`
+   "Shown = reply text").
    Do NOT show a spec littered with "prior -- fork Q2/Q3" placeholders and dive straight into
    the fork questions -- confirm the structural math first.
 2. **THEN elicit the priors + supports** (once the likelihood is confirmed):
@@ -116,7 +117,8 @@ block cannot live inside a table cell):
    <which item> / (c) Other`. This is the **math-spec sign-off**: gate 1 confirmed the model
    STRUCTURE, gate 2 confirms the full spec WITH priors. (The later Step 6 gate is the OVERALL
    intake sign-off -- name + Description + SelectWhen + I/O -- and does NOT re-litigate this already-confirmed
-   math.) This confirmed complete spec is what DESIGN builds + verifies against.
+   math.) This confirmed complete spec is what DESIGN builds + verifies against. The re-shown
+   `$$` block is reply text above the second confirm call (`start.md Sec.0` "Shown = reply text").
 
 If the user hands you a **paper**, do NOT proceed on "what the method
 probably does" -- and do NOT read the paper into the main context.
@@ -256,9 +258,9 @@ So it must satisfy ALL of:
  `blocks_local/*/manifest.dcf` `Block:` field. (Registry availability
  is a FUTURE check; local + core is the MVP check.)
 
-Mechanically (exact, resolvable from the repo root):
+Mechanically (exact; the header list resolves from the skill root, `SKILL.md`):
 - The **authoritative reserved-name list = the shipped block headers**:
- `ls include/AI4BayesCode/*_block*.hpp` (each `<name>_block.hpp` is a
+ `ls <skill-root>/include/AI4BayesCode/*_block*.hpp` (each `<name>_block.hpp` is a
  reserved core name). The routing table in `skills/block_catalogue/index.md`
  lists the same names with prose, but the headers ARE the list -- do not depend on the
  catalogue's path being known.
@@ -477,6 +479,7 @@ ask any DESIGN-phase question and do NOT load `design.md` until the user confirm
 methodology sourcing is locked here for paper-backed blocks.) The gate:
 `(a) Confirmed -- proceed to DESIGN (default) / (b) Change <which item> / (c) Other`.
 On (b)/(c): apply the change, re-show the summary, and re-confirm before advancing.
+At every firing the summary is reply text above the call (`start.md Sec.0` "Shown = reply text").
 
 The **carry-forward bundle** handed to `design.md` is:
 

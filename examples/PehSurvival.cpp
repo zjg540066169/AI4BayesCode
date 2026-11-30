@@ -40,7 +40,7 @@
 //   set.seed(2026)
 //   n <- 200; lambda_true <- c(0.5, 1.0, 1.5); edges <- c(0, 2, 5, 10)
 //   # inverse-CDF simulator
-//   u <- runif(n); Ht <- -log(1-u); K <- 3; bw <- diff(edges)
+//   u <- runif(n); Ht <- -log(1-u); K <- 3; bw <- diff(edges)   # u ~ U(0, 1); E[u] = 0.5
 //   cumH <- cumsum(c(0, lambda_true * bw)); T <- numeric(n)
 //   for (i in 1:n) { k <- max(which(cumH <= Ht[i]))
 //       T[i] <- if (k > K) edges[K+1] + (Ht[i]-cumH[K+1])/lambda_true[K]
@@ -49,7 +49,8 @@
 //   t_test <- c(1, 4, 7)  # query times of S(t)
 //   # Fit with 4 parallel chains + convergence diagnosis.
 //   run <- ai4bayescode_run_chains(
-//       model_ctor = function(seed) new(PehSurvival, t_obs, delta, edges, 0.01, 0.01, seed, TRUE),
+//       model_ctor = function(seed) new(PehSurvival, t_obs, delta, edges = edges, a0 = 0.01,
+//                                       b0 = 0.01, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 3000, n_keep = 5000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   diag <- ai4bayescode_diagnose(run$histories[[1]])   # chain 1
@@ -62,7 +63,7 @@
 //   Mod = ai.example("PehSurvival")
 //   n, edges, lam_true = 200, np.array([0.0, 2.0, 5.0, 10.0]), np.array([0.5, 1.0, 1.5])
 //   rng = np.random.default_rng(2026)
-//   u = rng.uniform(size=n); Ht = -np.log1p(-u)
+//   u = rng.uniform(size=n); Ht = -np.log1p(-u)   # u ~ U(0, 1); E[u] = 0.5
 //   K = 3; cumH = np.concatenate([[0.0], np.cumsum(lam_true * np.diff(edges))])
 //   T = np.empty(n)
 //   for i in range(n):
@@ -72,7 +73,8 @@
 //   censor = 8.0; delta = (T <= censor).astype(float); t_obs = np.minimum(T, censor)
 //   t_test = np.array([1.0, 4.0, 7.0])  # query times of S(t)
 //   run = ai.run_chains(
-//       factory = lambda seed: Mod.PehSurvival(t_obs, delta, edges, 0.01, 0.01, seed, True),
+//       factory = lambda seed: Mod.PehSurvival(t_obs, delta, edges=edges, a0=0.01, b0=0.01,
+//                                              rng_seed=seed, keep_history=True),
 //       seeds = (101, 202, 303, 404), n_burn=3000, n_keep=5000)
 //   print(ai.rhat_summary(run))                    # CROSS-chain R-hat / ESS
 //   summary, plot_fn = ai.diagnose(run[0]["hist"]); print(summary)
@@ -114,6 +116,29 @@ using AI4BayesCode::composite_block;
 using AI4BayesCode::piecewise_exponential_gibbs_block;
 using AI4BayesCode::piecewise_exponential_gibbs_block_config;
 
+namespace {
+
+// S(t_i) = exp(-H_0(t_i)) at each time t_i, with H_0(t) = sum_k lambda_k
+// max(0, min(t, e_k) - e_{k-1}) over the bins (e_{k-1}, e_k] of `edges`.
+inline arma::vec peh_survival(const arma::vec& t, const arma::vec& lambda,
+                              const arma::vec& edges) {
+    const std::size_t K = edges.n_elem - 1;
+    arma::vec S(t.n_elem);
+    for (std::size_t i = 0; i < t.n_elem; ++i) {
+        double H = 0.0;
+        for (std::size_t k = 0; k < K; ++k) {
+            const double lo = edges[k];
+            const double hi = std::min(t[i], edges[k + 1]);
+            const double dur = hi - lo;
+            if (dur > 0.0) H += lambda[k] * dur;
+        }
+        S[i] = std::exp(-H);
+    }
+    return S;
+}
+
+}  // namespace
+
 class PehSurvival : public AI4BayesCode::kernel_control_mixin<PehSurvival> {
     friend class AI4BayesCode::kernel_control_mixin<PehSurvival>;
 public:
@@ -133,6 +158,8 @@ public:
         const std::size_t K = edges.n_elem - 1;
         if (t.n_elem == 0 || t.n_elem != delta.n_elem)
             ai4b::stop("PehSurvival: t and delta must have equal nonzero length");
+        check_t_(t, edges[K], "PehSurvival");
+        check_delta_(delta, t.n_elem, "PehSurvival");
 
         // ---- shared_data: fixed data + hyperparameters + initial lambda -----
         impl_->data().set("t",     t);
@@ -148,11 +175,18 @@ public:
 
         // Predict DAG: S(t) = exp(-H_0(t)), H_0 from lambda and the interval
         // edges. "t" is the data input of predict_at: the query times, the
-        // training times when it is not supplied.
+        // training times when it is not supplied. The refresher computes S
+        // from exactly these three parents. No block invalidates S (the sweep
+        // does not use it); predict_at installs t and lambda in every call,
+        // so the predict walk recomputes S.
         impl_->data().declare_data_input("t");
         impl_->data().declare_predict_edges("t",      {"S"});
         impl_->data().declare_predict_edges("lambda", {"S"});
         impl_->data().declare_predict_edges("edges",  {"S"});
+        impl_->data().register_refresher("S",
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                return peh_survival(d.get("t"), d.get("lambda"), d.get("edges"));
+            });
 
         // ---- PEH-Gibbs block: samples lambda[K] each sweep -----------------
         piecewise_exponential_gibbs_block_config peh_cfg;
@@ -166,7 +200,9 @@ public:
         impl_->add_child(
             std::make_unique<piecewise_exponential_gibbs_block>(std::move(peh_cfg)));
 
-        impl_->set_keep_history(keep_history_);
+        N_ = t.n_elem;
+        impl_->data().refresh_key("S");   // S at the training times and the initial lambda
+        if (keep_history_) impl_->set_keep_history(true);
     }
 
     // ---- Six-method R-facing contract -----------------------------------
@@ -174,6 +210,7 @@ public:
     void step() { step(1); }
     void step(int n_steps) {
         if (n_steps < 0) ai4b::stop("PehSurvival::step: n_steps must be non-negative");
+        check_same_N_("PehSurvival::step");   // before any sweep
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -182,19 +219,70 @@ public:
         out["lambda"] = impl_->data().get("lambda");
         out["t"]      = impl_->data().get("t");
         out["delta"]  = impl_->data().get("delta");
-        out["edges"]  = impl_->data().get("edges");
+        return out;
+    }
+
+    /// include_data = true adds the DATA keys under their constructor names:
+    /// t and delta (length N each), which get_current() also reports.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["t"]     = impl_->data().get("t");
+            out["delta"] = impl_->data().get("delta");
+        }
         return out;
     }
 
     void set_current(const AI4BayesCode::state_map& params) {
-        // lambda is the state of the piecewise-exponential block: the block
-        // checks it (length K, positive and finite) and holds it, and the
-        // shared copy is written from the block.
-        auto it = params.find("lambda");
-        if (it != params.end()) {
-            impl_->child(0).set_current(it->second);
+        // 1. Keys outside this list are ignored, with one warning (edges, a
+        //    STRUCTURE argument, among them).
+        ai4b::warn_ignored_set_current_keys("PehSurvival::set_current", params,
+            {"lambda",            // parameter
+             "t", "delta"});      // DATA, constructor names
+        const auto end  = params.end();
+        const auto it_l = params.find("lambda"), it_t = params.find("t"),
+                   it_d = params.find("delta");
+
+        // 2. Validate every key; nothing is written before this block ends,
+        //    so a call that raises changes nothing.
+        const arma::vec& edges = impl_->data().get("edges");
+        const std::size_t K = edges.n_elem - 1;
+        std::size_t N_new = N_;               // the length of t in this call, else the current N
+        if (it_t != end) {
+            check_t_(it_t->second, edges[K], "PehSurvival::set_current");
+            N_new = it_t->second.n_elem;
+        }
+        if (it_d != end) check_delta_(it_d->second, N_new, "PehSurvival::set_current");
+        if (it_l != end) {
+            const arma::vec& lam = it_l->second;
+            if (lam.n_elem != K)
+                ai4b::stop("PehSurvival::set_current: lambda has length %d, expected "
+                           "K = %d (length(edges) - 1)", (int)lam.n_elem, (int)K);
+            for (arma::uword k = 0; k < K; ++k)
+                if (!(lam[k] > 0.0) || !std::isfinite(lam[k]))
+                    ai4b::stop("PehSurvival::set_current: lambda[%d] = %g; every "
+                               "entry must be positive and finite", (int)k, lam[k]);
+        }
+
+        // 3. Write every copy step() uses. lambda is the state of the
+        //    piecewise-exponential block; the shared copy is written from the
+        //    block. t and delta are shared keys of the block's context, which
+        //    is built from the shared data in every sweep.
+        if (it_l != end) {
+            impl_->child(0).set_current(it_l->second);
             impl_->sync_child(0);
         }
+        // Dynamic N led by t: t may be written alone with a new N, and delta
+        // afterwards with that N; step() raises while their lengths differ.
+        if (it_t != end) {
+            impl_->data().set("t", it_t->second);
+            if (N_new != N_) {
+                if (keep_history_) clear_history();   // the mixin's
+                N_ = N_new;
+            }
+        }
+        if (it_d != end) impl_->data().set("delta", it_d->second);
+        // S is not used by step(); predict_at recomputes it in every call.
     }
 
     AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
@@ -209,7 +297,7 @@ public:
     ///   last_draw_only TRUE, or keep_history FALSE: one row from the current
     ///     lambda, 1 x n_q.
     /// Without "t" (e.g. predict_at(list())) the query times are the training
-    /// times t.
+    /// times t. A key other than t is ignored, with one warning.
     /// predict_at(new_data) = predict_at(new_data, last_draw_only = false).
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data) const {
         return predict_at(new_data, /*last_draw_only=*/false);
@@ -220,47 +308,78 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
                                          bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-        // A key that is not a declared data input is ignored, with a warning
-        // that names it and the declared data inputs (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("PehSurvival::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs());
+        // A key that is not a declared data input (t) is ignored, with one
+        // warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("PehSurvival::predict_at", new_data, inputs);
+
+        // Data input t: the supplied query times, else the training times.
+        block_context data_in;
+        data_in["t"] = impl_->data().get("t");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+
         AI4BayesCode::history_map out;
-        auto it_tq = new_data.find("t");
-        const arma::vec& t_q = (it_tq != new_data.end()) ? it_tq->second
-                                                         : impl_->data().get("t");
-        const arma::vec& edges_local = impl_->data().get("edges");
-        const std::size_t K = edges_local.n_elem - 1;
-
-        // Row r of `lambda_rows` is one draw of (lambda_1, ..., lambda_K).
-        arma::mat lambda_rows;
-        if (use_history) {
-            lambda_rows = impl_->get_history().at("lambda");    // n_draws x K
-        } else {
-            lambda_rows = impl_->data().get("lambda").t();      // 1 x K
+        if (!use_history) {                            // one row, current lambda
+            block_context replaced = data_in;
+            replaced["lambda"] = impl_->data().get("lambda");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
+            return out;
         }
-
-        arma::mat S(lambda_rows.n_rows, t_q.n_elem);
-        for (std::size_t r = 0; r < lambda_rows.n_rows; ++r) {
-            for (std::size_t i = 0; i < t_q.n_elem; ++i) {
-                double H = 0.0;
-                for (std::size_t k = 0; k < K; ++k) {
-                    const double lo = edges_local[k];
-                    const double hi = std::min(t_q[i], edges_local[k + 1]);
-                    const double dur = hi - lo;
-                    if (dur > 0.0) H += lambda_rows(r, k) * dur;
-                }
-                S(r, i) = std::exp(-H);
+        // One row per stored draw: draw d of lambda (row d of get_history())
+        // is installed in `replaced`, and impl_->predict_at computes row d of S.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& lambda_hist = hist.at("lambda");      // n_draws x K
+        const arma::uword n_draws = lambda_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced = data_in;
+            replaced["lambda"] = lambda_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-        out["S"] = std::move(S);
         return out;
     }
 
 private:
+    // Checks of the DATA keys (constructor and set_current). t: n > 0
+    // finite times with 0 < t <= edges[K] (the piecewise-exponential block
+    // bins every time in (0, edges[K]]). delta: n values, each 0 or 1.
+    static void check_t_(const arma::vec& t, double e_K, const char* where) {
+        if (t.n_elem == 0) ai4b::stop("%s: t has no elements", where);
+        for (arma::uword i = 0; i < t.n_elem; ++i)
+            if (!std::isfinite(t[i]) || !(t[i] > 0.0) || t[i] > e_K)
+                ai4b::stop("%s: t[%d] (0-based) = %g; every t must be finite with "
+                           "0 < t <= edges[K] = %g", where, (int)i, t[i], e_K);
+    }
+    static void check_delta_(const arma::vec& delta, std::size_t n, const char* where) {
+        if (delta.n_elem != n)
+            ai4b::stop("%s: delta has length %d, expected N = %d, the length of t",
+                       where, (int)delta.n_elem, (int)n);
+        for (arma::uword i = 0; i < delta.n_elem; ++i)
+            if (!(delta[i] == 0.0 || delta[i] == 1.0))
+                ai4b::stop("%s: delta[%d] (0-based) = %g; every delta must be 0 or 1",
+                           where, (int)i, delta[i]);
+    }
+    // t written alone with a new N leaves delta at the old length until delta
+    // is written with that N; the block raises an error when they differ.
+    void check_same_N_(const char* where) const {
+        const std::size_t N_t = impl_->data().get("t").n_elem;
+        const std::size_t N_d = impl_->data().get("delta").n_elem;
+        if (N_t != N_d)
+            ai4b::stop("%s: t has length %d and delta has length %d; write the other "
+                       "key with the same N first", where, (int)N_t, (int)N_d);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
+    std::size_t                      N_ = 0;
 };
 
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -270,17 +389,28 @@ RCPP_MODULE(PehSurvival_module) {
             "Legacy constructor; keep_history defaults to FALSE.")
         .constructor<arma::vec, arma::vec, arma::vec, double, double, int, bool>(
             "Construct with: t (>0 event/censoring times), delta (0/1 event indicators), "
-            "edges (K+1 bin boundaries), a0 & b0 (Gamma prior), seed, keep_history.")
+            "edges (K+1 bin boundaries), a0 & b0 (Gamma prior), rng_seed, keep_history.")
         .method("step", (void (PehSurvival::*)())    &PehSurvival::step, "Run one sweep.")
         .method("step", (void (PehSurvival::*)(int)) &PehSurvival::step, "Run n sweeps.")
-        .method("get_current", &PehSurvival::get_current)
-        .method("set_current", &PehSurvival::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(PehSurvival)
+        .method("set_current", &PehSurvival::set_current,
+                "set_current(params): any subset, in any order, of the parameter key "
+                "lambda (length K = length(edges) - 1, each positive and finite) and "
+                "the DATA keys t (length N; event or censoring times, each finite with "
+                "0 < t <= edges[K]) and delta (length N; 1 = event, 0 = censored). "
+                "Dynamic N led by t: t may be written alone with a new N (with "
+                "keep_history, the history is cleared), then delta with that N; "
+                "step() raises while their lengths differ. No read-only keys; edges "
+                "is a STRUCTURE argument, fixed at construction. Any other key, edges "
+                "included, is ignored with one warning; a call that raises changes "
+                "nothing, and no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (PehSurvival::*)(const AI4BayesCode::state_map&) const)
                     &PehSurvival::predict_at,
                 "predict_at(list(t = <query times>)): S(t) with one row per stored "
                 "lambda draw (keep_history = TRUE), or one row from the current lambda "
-                "(keep_history = FALSE). Without t, S at the training times.")
+                "(keep_history = FALSE). Without t, S at the training times. Any other "
+                "key is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (PehSurvival::*)(const AI4BayesCode::state_map&, bool) const)
                     &PehSurvival::predict_at,
@@ -306,8 +436,18 @@ PYBIND11_MODULE(PehSurvival, m) {
              "of K piecewise-constant baseline hazards.")
         .def("step", (void (PehSurvival::*)())    &PehSurvival::step, "Run one sweep.")
         .def("step", (void (PehSurvival::*)(int)) &PehSurvival::step, pybind11::arg("n_steps"))
-        .def("get_current", &PehSurvival::get_current)
-        .def("set_current", &PehSurvival::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(PehSurvival)
+        .def("set_current", &PehSurvival::set_current, pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter key "
+             "lambda (length K = len(edges) - 1, each positive and finite) and the "
+             "DATA keys t (length N; event or censoring times, each finite with "
+             "0 < t <= edges[K]) and delta (length N; 1 = event, 0 = censored). "
+             "Dynamic N led by t: t may be written alone with a new N (with "
+             "keep_history, the history is cleared), then delta with that N; step() "
+             "raises while their lengths differ. No read-only keys; edges is a "
+             "STRUCTURE argument, fixed at construction. Any other key, edges "
+             "included, is ignored with one warning; a call that raises changes "
+             "nothing, and no history row is added.")
         .def("predict_at",
              (AI4BayesCode::history_map (PehSurvival::*)(const AI4BayesCode::state_map&, bool) const)
                  &PehSurvival::predict_at,
@@ -315,7 +455,8 @@ PYBIND11_MODULE(PehSurvival, m) {
              pybind11::arg("last_draw_only") = false,
              "predict_at({'t': query_times}, last_draw_only=False): S(t) with one row "
              "per stored lambda draw (keep_history=True and last_draw_only=False), else "
-             "one row from the current lambda. Without 't', S at the training times.")
+             "one row from the current lambda. Without 't', S at the training times. "
+             "Any other key is ignored with one warning.")
         .def("get_dag",     &PehSurvival::get_dag)
         .def("get_history", &PehSurvival::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(PehSurvival);
@@ -341,7 +482,7 @@ int main() {
 
     // ---- Simulate PEH data via inverse CDF ------------------------------
     std::mt19937_64 sim_rng(2026);
-    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    std::uniform_real_distribution<double> unif(0.0, 1.0);   // U(0, 1); E[X] = 0.5
     arma::vec t(n), delta(n);
     arma::vec cumH(K + 1); cumH[0] = 0.0;
     for (std::size_t k = 0; k < K; ++k) cumH[k+1] = cumH[k] + lambda_true[k] * (edges[k+1]-edges[k]);

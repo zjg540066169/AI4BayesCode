@@ -1796,8 +1796,8 @@ def test_compiled_model_end_to_end(gls):
         m0.unfreeze()
         assert m0.get_frozen() == []
         assert m0.predict_at({}, last_draw_only=True)["y_rep"].shape == (1, y.size)
-        with pytest.raises(RuntimeError, match="^chain 0: .*no covariate inputs"):
-            m0.predict_at({"x": np.ones(3)})       # a C++ exception in the worker
+        r = m0.predict_at({"x": np.ones(3)})       # "x" ignored, one warning on stderr
+        assert set(r) == {"y_rep"} and r["y_rep"].shape == (nk, y.size)
         chains.models[0].step(5)
         assert chains.models[0].get_history()["mu"].shape == (nk + 5, 1)
         assert chains.models[1].get_history()["mu"].shape == (nk, 1)

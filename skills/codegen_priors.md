@@ -3,7 +3,8 @@ name: AI4BayesCode-codegen-priors
 description: |
   Prior elicitation + block selection for AI4BayesCode code generation.
   Extracted from codegen.md (sections 2a, 2b, 2b.1, 2c-e, 3a). Covers:
-  variance / scale prior discipline (Gelman 2006 + Jeffreys default),
+  variance / scale prior discipline (Gelman 2006: Jeffreys default for an
+  observation-noise scale, half-Normal for a group-level scale),
   block selection priority (specialized / structural blocks by
   applicability FIRST -> joint_nuts_block DEFAULT for the rest ->
   single nuts_block LOW and only for multi-dim -> gibbs avoided), the
@@ -90,7 +91,7 @@ this section cites -- is the paper that shows p(tau) prop.to 1/tau
 (equivalently, uniform on log tau) gives an IMPROPER POSTERIOR in the
 hierarchical model: unlike the noise scale, the likelihood does not vanish
 as tau -> 0, so the mass at log tau -> -inf diverges. Under the non-centered
-parameterization this skill mandates it is strictly worse, because alpha_raw
+parameterization, the default of this skill, it is strictly worse, because alpha_raw
 absorbs the shrinkage and nothing at all penalises tau -> 0.
 
 Nothing in the validator can see this. Measured on J = 8 groups, n_j = 10,
@@ -127,7 +128,9 @@ NOT the prior; it does NOT cancel with the Jacobian. Only ONE
 
 See `examples/SpikeSlabRJMCMC.cpp` and
 `examples/GaussianLocationScale.cpp` for reference implementations
-of sigma with Jeffreys prior on `nuts_block` + `constraints::positive::wrap`.
+of sigma with Jeffreys prior (a `univariate_slice_sampling_block` with
+`constraints::positive::wrap`, and a POSITIVE `joint_nuts_block` slice,
+respectively).
 
 **PROHIBITED as default "noninformative":**
 
@@ -136,20 +139,21 @@ of sigma with Jeffreys prior on `nuts_block` + `constraints::positive::wrap`.
   sensitive to the choice of small epsilon; not actually noninformative).
 - Any proper prior claiming to be "noninformative" without scale-
   invariance. `half-Cauchy` and `half-Normal` are WEAKLY informative,
-  not noninformative -- use only as escape for sparse-info cases.
+  not noninformative -- use them only for a group-level scale
+  (half-Normal, above) or as escape for sparse-info cases.
 
 **ESCAPE when Jeffreys gives improper posterior (k=0 fallback):**
 
 A scale parameter can receive ZERO effective data transiently --
 e.g., slab variance in spike-and-slab when all gamma = 0
-(sum_active beta^2 = 0); group-level variance when a group has 0
+(sum_active beta^2 = 0); a per-group noise variance when a group has 0
 members. Under Jeffreys, the conditional posterior in those states
 is the improper prior itself and the chain is unstable.
 
 **Recommended pattern** (used in `examples/SpikeSlabRJMCMC.cpp`):
 
 1. **Keep Jeffreys as the main prior** -- whenever k >= 1 (nonzero
-   effective data), the conditional is proper and NUTS is happy.
+   effective data), the conditional is proper.
 2. **Detect k=0 inside the natural-scale log-density** and return
    a **half-Normal(0, 1) fallback density**:
    ```cpp
@@ -186,10 +190,10 @@ is slower for NUTS.
 fallback. The Ishwaran & Rao 2005 JASA sigma^2tau^2 parametrization (tau
 dimensionless) makes Jeffreys the natural choice on tau.
 
-**Subtle warmup concern (known limitation).** If k=0 is entered
-during NUTS's initial dual-averaging warmup, the step size adapts
-against the half-Normal(0, 1) fallback geometry (tight, low
-curvature), then may be suboptimal when k flips to >= 1 and the
+**Subtle warmup concern (known limitation).** If tau is sampled by
+NUTS and k=0 is entered during its initial dual-averaging warmup,
+the step size adapts against the half-Normal(0, 1) fallback geometry
+(tight, low curvature), then may be suboptimal when k flips to >= 1 and the
 geometry changes to Jeffreys + slab likelihood. In practice the
 marginal-OLS `gamma_init` guarantees k >= 1 from iteration 1, so
 the first warmup iteration is already in the "real" regime and
@@ -252,14 +256,17 @@ rank -- do NOT read "item 1" as "try this first":
 
    **Funnel pattern (S1; positive scale, variance, OR precision + raw
    effects) -> non-centered reparameterization** (the default for
-   weak/prior-dominated data). Commonly missed: the VARIANCE form
+   every scale-governed random effect). Commonly missed: the VARIANCE form
    (`var ~ InvGamma; raw_j ~ Normal(*, sqrt(var))`) and precision form
    (`prec ~ Gamma; Normal(*, 1/sqrt(prec))`) -- the Gaussian-hier / ARD /
    Neal-1996 BNN standard (weight-variance BNN / ridge / ARD), missed because "scale" never
    appears and `var` is conjugate (tempting a wrong Gibbs update; it
    FREEZES: a centered scale-governed hierarchical model -> ESS = NA, R-hat >> 1). The full
-   recipe, the sqrt mapping, and the data-informativeness caveat (NCR is
-   NOT unconditional -- centered wins for strongly-informative groups)
+   recipe, the sqrt mapping, and the data-informativeness caveat (a level
+   kept centered or partially non-centered for strongly-informative groups
+   requires a `// Sampling note: <reason>` line, the reason stating that
+   data property, within the 20 lines above the code that declares the
+   level -- Check #24(a))
    live in **`skills/joint_nuts_failure.md` (Mode 1)** -- follow it; do
    not restate it here. Validator Check #24 enforces.
 
@@ -359,9 +366,10 @@ rank -- do NOT read "item 1" as "try this first":
    Reference examples: `DPGaussianMixture.cpp`, `PYGaussianMixture.cpp`,
    `DPGaussianMixture_DerivedAlpha.cpp`. The composition recipe is in
    `block_catalogue/index.md` "BNP example summary"; `gamma_gibbs_block`
-   (closed-form alpha update), `niw_cluster_gibbs_block` (full-covariance
-   NIW) and `split_merge_block` (Jain-Neal 2004 partition acceleration) all
-   SHIP; each has a header and a catalogue card.
+   (closed-form scalar Gamma update; not for DP alpha under truncated SBP,
+   `block_catalogue/bnp_example_summary.md`), `niw_cluster_gibbs_block`
+   (full-covariance NIW) and `split_merge_block` (Jain-Neal 2004 partition
+   acceleration) all SHIP; each has a header and a catalogue card.
 6. **`pg_logistic_block`** -- Bayesian logistic regression via
    Polya-Gamma data augmentation, 10-100x faster than NUTS-on-logistic
    for p < 1000.
@@ -397,7 +405,7 @@ rank -- do NOT read "item 1" as "try this first":
    | Observation likelihood | f admits closed-form integral? | Architecture |
    |---|---|---|
    | Gaussian | YES (`p(y\|theta) = N(y \| 0, K + sigma^2 I)`) | **Marginal**: sample only hyperparameters |
-   | Bernoulli, Poisson, Student-t, Negative-Binomial, ... | NO | **Whitened ESS**: sample `z ~ N(0, I)`, recover `f = L(amp, ell) * z` |
+   | Bernoulli, Poisson, Student-t, Negative-Binomial, ... | NO | **Whitened joint NUTS**: sample `z ~ N(0, I)`, recover `f = L(amp, ell) * z` |
 
    Every reference GP library (Stan, libgp, GaussianProcesses, GPy,
    GPflow) follows the same rule: marginalize f when you can; sample
@@ -539,12 +547,16 @@ prior block for z (`hmm_block`, `binary_gibbs_block`,
 `categorical_gibbs_block` per the prior structure) + cluster-conjugate
 `cluster_atom_block` for per-class `(mu_k, sigma_k)` by DEFAULT, swapping in
 `normal_gamma_cluster_gibbs_block` only when that prior IS exactly Normal-Gamma
-(treat z as the cluster partition). DO NOT use NUTS on `(mu_k,
+(treat z as the cluster partition; `hmm_block` / `binary_gibbs_block` /
+`ising_cluster_block` labels are 0-based, so for those publish z + 1 under
+a refresher key and point `z_key`, the counts refresher and the atom
+log-density to it). DO NOT use NUTS on `(mu_k,
 sigma_k)` with an identifying ordering constraint (e.g. `delta > 0`
 to force mu_0 < mu_1) -- NUTS dual-averaging interacts badly with
 slow-mixing z and silently biases the posterior on `(mu_k, sigma_k)`.
-Label identification is handled post-hoc by sorting the posterior
-means (the standard finite-K mixture convention). See
+Label identification is handled post-hoc by sorting each draw's
+components by mu_k and applying the same order to every per-class
+parameter (`label_switching.md` Sec.3). See
 `codegen_cpp.md` Sec.4a "Hidden discrete latent + Normal emission" row.
 
 11. **`*_gibbs_block`** -- LAST RESORT. Use ONLY under a documented
@@ -611,6 +623,9 @@ hand-written Gibbs -- hand-rolled conjugacy stays the most error-prone
 path and remains governed by the Check #17 ban; Exception 4 is NOT a
 backdoor for it. Custom code is gated by the full validator (compile +
 2-chain R-hat / coverage / ESS + gradient Check #12 where applicable).
+A custom block that keeps a history overrides `record_held_history()` to
+append its held value; `composite_block::step()` calls it instead of
+`step()` while the block is frozen.
 The block choice is fixed at generation time and is NEVER swapped at
 runtime -- a runtime try-fail-swap would waste a full MCMC run.
 
@@ -725,19 +740,15 @@ inline slice-sampling code; they use the library block.
 
 ## 2c. Check #15 -- Gibbs-block parity test (Option A library-level)
 
-NOTE on current coverage: `tests_autodiff/block_tests/` holds SIX tests
-(beta_gibbs, frailty_gamma_gibbs, piecewise_exponential_gibbs,
-elliptical_slice_sampling, univariate_slice_sampling,
-interval_censored_survival_augmentation). Other Gibbs blocks are covered
-by tests under `tests/` or by their example's recovery check -- cite the
-test that actually exists, never assume a per-block file in this
-directory.
+NOTE on current coverage: `tests_autodiff/block_tests/` holds one
+`test_<block>.cpp` per covered block, not one per block (list the
+directory). Other Gibbs blocks are covered by tests under `tests/` or by
+their example's recovery check -- cite the test that actually exists,
+never assume a per-block file in this directory.
 
 The INTENT is that every `*_gibbs_block` shipped in the library has ONE
-block-level parity test in `tests_autodiff/block_tests/`. As of now SIX exist
-(beta, elliptical_slice, frailty_gamma, interval_censored,
-piecewise_exponential, univariate_slice); for anything else the test is
-written when Check #15 fires: in sampler generation the validator
+block-level parity test in `tests_autodiff/block_tests/`; for a block without one
+the test is written when Check #15 fires: in sampler generation the validator
 writes and runs it in its own scratch directory (`validator.md` Sec.0.3) and
 records the result in the #15 row. Such a test verifies the SAMPLING MECHANISM: given fixed hyperparameters
 (e.g., {alpha=5, beta=10} for a Beta distribution), 10,000 draws
@@ -808,6 +819,8 @@ posterior draw, `Rcpp::rbeta`, `Rcpp::rgamma`, `Rcpp::rdirichlet`,
   impact on posterior)
 - Inside `predict_at(state_map)` wrapper methods (NOT part of the
   Markov chain; same reasoning as stochastic refreshers)
+- Inside the standalone `int main()` demo (simulated data; not part of the
+  sampler)
 - Inside library internal code (`include/AI4BayesCode/*_gibbs_block.hpp`
   and friends)
 - Inside a Sec.2b Exception 4 custom block/sampler carrying the
@@ -821,14 +834,14 @@ Validator static check: grep for distribution samplers in
 hits -> Layer 2 FAIL.
 
 **Documented legacy exception**: `examples/ARDLasso.cpp` is a
-self-contained Gibbs sampler that pre-dates the block system
-(Park & Casella 2008 Bayesian LASSO with Jeffreys-conjugate
-conditionals). It uses inline `std::gamma_distribution` and
-`std::normal_distribution` extensively, all wrapping textbook
-closed-form conditionals. It remains in `examples/` as a reference
-for the pre-block ARD pattern. The Check #17 static grep MAY
-whitelist this file explicitly; the cpp header carries the legacy
-note. DO NOT generate new samplers following this pattern -- for
+`composite_block` of four hand-written closed-form conditional leaf
+blocks (`ard_conditional_block`; Park & Casella 2008 Bayesian LASSO
+with Jeffreys-conjugate conditionals). Their draw functions use inline
+`std::gamma_distribution` and `std::normal_distribution`, all wrapping
+textbook closed-form conditionals. It remains in `examples/` as a
+reference for the hand-written ARD pattern. The Check #17 static grep MAY
+whitelist this file explicitly. DO NOT generate new samplers
+following this pattern -- for
 new continuous parameters, use `joint_nuts_block` (default) or
 `nuts_block`. The only carve-out is Sec.2b Exception 4 (a genuine
 structural gap where NUTS is inapplicable), and even there prefer a
@@ -996,8 +1009,8 @@ Follow the exact same **decision flow** as for any other parameter:
 - Still ask the user -- don't silently force it
 - But DO tell the user why it's the recommendation (identifiability)
 
-The block sampling this is still a standard `nuts_block`; only the
-prior inside the log-density changes. See `examples/BartNoise.cpp` for
+The block sampling this is still a standard `univariate_slice_sampling_block`;
+only the prior inside the log-density changes. See `examples/BartNoise.cpp` for
 the reference template, and `skills/block_catalogue/index.md` for the bart_block
 usage recipe.
 
@@ -1019,7 +1032,9 @@ meta-analyses. Follow this workflow (inspired by
    - A **weakly informative** prior with wider tails as a conservative
      fallback.
 4. **Present to user**: show both proposals with the source references,
-   your reasoning, and a recommendation. Let the user pick.
+   your reasoning, and a recommendation. Let the user pick. The proposals and
+   their sources are reply text above the pick question (`start.md` Sec.0
+   "Shown = reply text").
 5. **Default to the wider prior.** Literature-derived priors are easy to
    make too narrow (Riegler et al. 2025 found moderately informative
    priors were often worse than weakly informative ones), so when the
@@ -1082,7 +1097,9 @@ Discrete latent z found?
              latent-class, ZIP / ZINB, mixture regression, LCA.
     -> USE `categorical_gibbs_block` (or `binary_gibbs_block` if K=2).
       pi can go in `dirichlet_gibbs_block` (conjugate) or nuts_block
-      on simplex. Component params (mu, sigma, beta) go in nuts_block.
+      on simplex. Component params (mu, sigma, beta) go in
+      `cluster_atom_block` (`normal_gamma_cluster_gibbs_block` /
+      `niw_cluster_gibbs_block` only on an exact conjugate match, Sec.2b).
       z is sampled directly; it appears in get_current() / get_history().
       Do NOT marginalize z.
 
@@ -1134,24 +1151,27 @@ Discrete latent z found?
         beta_j | gamma_j=1, sigma, tau ~ N(0, sigma^2 * tau^2)
       (tau is dimensionless, signal-to-noise-ratio scale; sigma and
        tau are posterior-decorrelated under this parametrization ->
-       clean NUTS geometry on both.)
+       clean geometry on both.)
       Structure (see Sec.2a, Sec.2b):
         - pi:    beta_gibbs_block (Exception 3 -- scalar textbook
                  conjugate; has library parity test Check #15)
-        - sigma: nuts_block with Jeffreys p(sigma) prop.to 1/sigma
-        - tau:   nuts_block with Jeffreys p(tau) prop.to 1/tau, with
+        - sigma: univariate_slice_sampling_block with Jeffreys
+                 p(sigma) prop.to 1/sigma
+        - tau:   univariate_slice_sampling_block with Jeffreys
+                 p(tau) prop.to 1/tau, with
                  k=0 fallback to half-Normal(0,1) pin (see Sec.2a's
                  "ESCAPE" rule -- tau is dimensionless so 1 is the
                  natural reference scale)
         - (gamma, beta): rjmcmc_block with hand-written Gibbs in
                  continuous_update hook (Exception 2 -- kernel
                  contract; has per-usage parity test Check #15)
-      gamma_init: marginal-OLS screening -- set gamma[argmax_j |X_j'y|]
-      = 1. Guarantees k >= 1 from iteration 1, avoiding the improper-
-      posterior transient under Jeffreys on tau.
-      Constructor takes only (X, y, a_pi, b_pi, seed, keep_history) --
-      no hyperparameters on sigma/tau thanks to scale-invariant
-      Jeffreys priors.
+      gamma_init: marginal-OLS screening -- set gamma_j = 1 for the
+      min(3, p) predictors with the largest |X_j'y|, and beta on that
+      subset by joint OLS. Guarantees k >= 1 from iteration 1, avoiding
+      the improper-posterior transient under Jeffreys on tau.
+      Constructor takes only (X, y, a_pi_prior = 1.0, b_pi_prior = 1.0,
+      rng_seed = 1, keep_history = false) -- no hyperparameters on
+      sigma/tau thanks to scale-invariant Jeffreys priors.
       Do NOT attempt:
         - `binary_gibbs_block` + fixing beta=0 when gamma=0: state space
           $\{(0,0)\} \cup \{1\}\times\mathbb{R}$ is not a fixed-dim
@@ -1166,6 +1186,9 @@ Discrete latent z found?
       models -- see spike_slab_continuous_update in
       SpikeSlabRJMCMC.cpp. Without this, beta_j is stuck at its
       birth-time value and sigma^2 is inflated.
+      A per-coordinate slab distribution parameter requires the filtered
+      R-hat of `validator.md` R2.s in the runner, with its (key -> indicator)
+      pair listed in `INCL_PAIRS`.
       See system_design.md Sec.10.2 for the Jacobian story (identity-
       coordinate means no user Jacobian even here).
       If the user prefers continuous relaxation or horseshoe, those
@@ -1175,10 +1198,12 @@ Discrete latent z found?
       classified Class 2b (Dirac spike), the generated sampler MUST use
       `rjmcmc_block` for (gamma, beta). Check #25 flags the two ways this
       goes wrong -- `binary_gibbs_block`/fix-beta=0 (reducible: the gamma
-      indicator ratchets to all-in and FREEZES -- runtime-detectable) and
+      indicator ratchets to all-in and FREEZES; both R2 chains then contain
+      the same constant gamma columns, whose R-hat is NA and is dropped from
+      max R-hat, so R2 does not detect it) and
       marginalize-gamma-into-a-NUTS-lambda (NOT detectable at runtime: it
-      silently samples the slab only, R-hat/LOO stay clean). The second is
-      the reason a STATIC check is required, not just runtime diagnostics.
+      silently samples the slab only, R-hat/LOO stay clean). Neither is
+      detected at runtime, which is the reason a STATIC check is required.
 
     CLASS 3: Markov-structured discrete (HMM z_{1:T}, change-point,
              regime-switching, anything where z_t depends on z_{t-1}).
@@ -1191,8 +1216,11 @@ Discrete latent z found?
         - pi     : `dirichlet_gibbs_block`
         - emission means / variances: `cluster_atom_block` by DEFAULT (or
           `normal_gamma_cluster_gibbs_block` when the per-component prior is
-          exactly Normal-Gamma) per Sec.2b (treat z as the cluster
-          partition). Do NOT put `(mu_k, sigma_k)` in a
+          exactly Normal-Gamma) per Sec.2b (treat z + 1 as the cluster
+          partition: `hmm_block` labels are 0-based, the cluster blocks and
+          `bnp::counts_from_z` take 1-based labels, so publish z + 1 under a
+          refresher key and point `z_key`, the counts refresher and the atom
+          log-density to it). Do NOT put `(mu_k, sigma_k)` in a
           `nuts_block`: NUTS dual-averaging interacts badly with the
           slow-mixing z and silently biases those posteriors.
         - z      : `hmm_block` (this entry)
@@ -1292,15 +1320,17 @@ Discrete latent z found?
 
       **`structure_prior` is only HALF of P(G).** It controls the
       per-family fan-in term. The OTHER half is the sampler: with
-      `cfg.method = order` (Friedman-Koller order MCMC) the induced structure
-      prior additionally weights each DAG by its number of linear extensions,
-      so answering (a) "uniform P(G)" and leaving the sampler on `order`
-      still does NOT deliver a uniform P(G). The block DEFAULT is
-      `method_t::partition` (Kuipers-Moffa 2017), which carries no such
-      factor -- so (a) is honoured out of the box and you need do nothing.
+      `cfg.method = order_mcmc_block_config::method_t::order` (Friedman-Koller
+      order MCMC) the induced structure prior additionally weights each DAG
+      by its number of linear extensions, so answering (a) "uniform P(G)" and
+      leaving the sampler on `order` still does NOT deliver a uniform P(G).
+      The block DEFAULT is `order_mcmc_block_config::method_t::partition`
+      (Kuipers-Moffa 2017), which carries no such factor -- so (a) is
+      honoured out of the box and you need do nothing.
 
-      Only switch to `cfg.method = order` when the user explicitly wants it,
-      and say what it costs when you offer it:
+      Only switch to `cfg.method = order_mcmc_block_config::method_t::order`
+      when the user explicitly wants it, and say what it costs when you
+      offer it:
         - it is 7-18x faster per sweep (measured at n = 5, 8, 12);
         - the SKELETON is recovered faithfully either way (7/7 vs bnlearn
           on ASIA);
@@ -1327,15 +1357,16 @@ Discrete latent z found?
 
       SHIPPED since this text was first written -- use them:
         - Kuipers-Moffa 2017 partition MCMC via `cfg.method =
-          method_t::partition` (removes the FK Sec.4.1 structure-prior
-          bias inside Markov equivalence classes)
+          order_mcmc_block_config::method_t::partition` (removes the FK
+          Sec.4.1 structure-prior bias inside Markov equivalence classes)
         - BGe Gaussian score for continuous data via
           `cfg.continuous_data` (+ `cfg.bge_am` / `cfg.bge_aw`)
+        - Edge-specific structural prior via `cfg.edge_log_prior` (n x n
+          per-edge log-prior; entry (i, j) weights the edge j -> i)
 
       *Still not implemented*:
         - Mixed discrete + continuous BN (conditional Gaussian networks,
           Lauritzen 1992)
-        - Edge-specific structural prior
         - Tempered / parallel-tempered chains
 
     CLASS 5b: Ising / MRF / undirected graphical model structure

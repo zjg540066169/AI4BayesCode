@@ -51,11 +51,12 @@
 //      y_rep_t ~ N(Intercept + phi_{node_idx[t]}, sigma²),  t = 1..T,
 //  the observation equation at the training node_idx; every value is drawn
 //  with predict_rng_ by the stochastic refresher of "y_rep" (predict edges
-//  Intercept, phi, sigma -> y_rep). keep_history = TRUE: one row per stored
-//  draw d, from Intercept_d and sigma_d of the joint block and phi_d of the
-//  GMRF block (row d of get_history()$Intercept, $sigma, $phi). keep_history
-//  = FALSE, or last_draw_only = TRUE: one row, from the current state. The
-//  model has no covariate inputs, so predict_at() takes an empty map/list.
+//  Intercept, phi, sigma, node_idx -> y_rep). keep_history = TRUE: one row
+//  per stored draw d, from Intercept_d and sigma_d of the joint block and
+//  phi_d of the GMRF block (row d of get_history()$Intercept, $sigma, $phi).
+//  keep_history = FALSE, or last_draw_only = TRUE: one row, from the current
+//  state. The model has no data inputs: predict_at() takes an empty map/list,
+//  and a key of new_data is ignored, with one warning.
 // ============================================================================
 
 // @example:R
@@ -68,7 +69,9 @@
 //   set.seed(20260621); y<-4.0+phi[node]+rnorm(N*5L,0,0.5)             # Intercept=4, sigma=0.5
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(ICARSpatialGMRF, y, node, N, ei, ej, seed, TRUE),
+//       function(seed) new(ICARSpatialGMRF, y = y, node_idx_1based = node, N_nodes = N,
+//                          edges_i_1based = ei, edges_j_1based = ej,
+//                          rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
@@ -79,7 +82,8 @@
 //   mean(apply(yrep, 1, var) >= var(y))            # posterior predictive p-value of var(y)
 //   ai4bayescode_close_models(run)                 # stop the worker processes
 //   # ---- Advanced: stateful single-chain control ----
-//   m<-new(ICARSpatialGMRF, y, node, N, ei, ej, 7L, TRUE)             # y,node_idx,N,edge_i,edge_j,seed,keep_hist
+//   m<-new(ICARSpatialGMRF, y = y, node_idx_1based = node, N_nodes = N,
+//          edges_i_1based = ei, edges_j_1based = ej, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())
 //   dim(m$predict_at(list())$y_rep)                # 2500 x 125: one row per stored draw
 // @example:python
@@ -96,7 +100,10 @@
 //   Mod = AI4BayesCode.example("ICARSpatialGMRF")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.ICARSpatialGMRF(y, node.astype(float), N, ei.astype(float), ej.astype(float), seed, True),
+//       lambda seed: Mod.ICARSpatialGMRF(y, node.astype(float), N_nodes=N,
+//                                        edges_i_1based=ei.astype(float),
+//                                        edges_j_1based=ej.astype(float),
+//                                        rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
@@ -106,8 +113,9 @@
 //                                                  # (8000, 125), one row per kept draw
 //   print((yrep.var(axis=1, ddof=1) >= y.var(ddof=1)).mean())   # predictive p-value of var(y)
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.ICARSpatialGMRF(y, node.astype(float), N,                  # indices NUMERIC (no arma::ivec caster)
-//                           ei.astype(float), ej.astype(float), 7, True)
+//   m = Mod.ICARSpatialGMRF(y, node.astype(float), N_nodes=N,          # indices NUMERIC (no arma::ivec caster)
+//                           edges_i_1based=ei.astype(float), edges_j_1based=ej.astype(float),
+//                           rng_seed=7, keep_history=True)
 //   m.step(2500); print(m.get_current())                               # Intercept~4, sigma~0.5
 //   print(m.predict_at({})["y_rep"].shape)     # (2500, 125): one row per stored draw
 // @example:end
@@ -374,13 +382,9 @@ public:
             edge_j[e] = static_cast<double>(j0);
         }
 
-        // Build R and per-node observation counts once.
+        // Build R once (the graph is STRUCTURE). The per-node observation
+        // counts are computed from node_idx inside Q_fn (below).
         R_           = build_graph_laplacian(N, edge_i, edge_j);
-        node_counts_ = arma::vec(N, arma::fill::zeros);
-        for (std::size_t t = 0; t < T; ++t) {
-            const std::size_t k = static_cast<std::size_t>(node_idx[t]);
-            node_counts_[k] += 1.0;
-        }
         N_ = N;
         T_ = T;
 
@@ -433,6 +437,7 @@ public:
         impl_->data().declare_predict_edges("Intercept", {"y_rep"});
         impl_->data().declare_predict_edges("phi",       {"y_rep"});
         impl_->data().declare_predict_edges("sigma",     {"y_rep"});
+        impl_->data().declare_predict_edges("node_idx",  {"y_rep"});
         impl_->data().register_stochastic_refresher(
             "y_rep",
             [](const AI4BayesCode::shared_data_t& d, std::mt19937_64& rng) {
@@ -440,7 +445,7 @@ public:
                 const arma::vec& phi       = d.get("phi");
                 const double     Intercept = d.get("Intercept")[0];
                 const double     sigma     = d.get("sigma")[0];
-                std::normal_distribution<double> nd(0.0, 1.0);
+                std::normal_distribution<double> nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(node_idx.n_elem);
                 for (std::size_t t = 0; t < node_idx.n_elem; ++t) {
                     const std::size_t k = static_cast<std::size_t>(node_idx[t]);
@@ -450,23 +455,33 @@ public:
             });
 
         // ---- gmrf_precision_block for phi ----------------------------------
-        // R and node_counts captured by copy to avoid lifetime issues.
+        // R (STRUCTURE: fixed by the graph) is captured by copy to avoid
+        // lifetime issues. The observation count of each node is computed
+        // from node_idx in the block's context at every call, so a node_idx
+        // written by set_current enters Q.
         const arma::sp_mat R_copy      = R_;
-        const arma::vec    counts_copy = node_counts_;
         const std::size_t  N_cap       = N_;
 
+        // Sampling note: phi is sampled centred (phi | tau ~ ICAR(tau)): the
+        // GMRF block draws phi exactly from its Gaussian full conditional,
+        // and each node carries several observations (5 per node in the
+        // @example blocks), so the data determine each phi_k directly.
         gmrf_precision_block_config gmrf_cfg;
         gmrf_cfg.name = "phi";
         gmrf_cfg.n    = N_;
         gmrf_cfg.Q_fn =
-            [R_copy, counts_copy, N_cap](const block_context& ctx2)
+            [R_copy, N_cap](const block_context& ctx2)
             -> arma::sp_mat {
                 const double tau2    = ctx2.at("tau")[0];
                 const double sigma2v = ctx2.at("sigma")[0];
                 const double s2      = sigma2v * sigma2v;
+                const arma::vec& node_idx_v = ctx2.at("node_idx");   // 0-based
+                arma::vec counts(N_cap, arma::fill::zeros);
+                for (std::size_t t = 0; t < node_idx_v.n_elem; ++t)
+                    counts[static_cast<std::size_t>(node_idx_v[t])] += 1.0;
                 arma::sp_mat Q = tau2 * R_copy;
                 for (std::size_t i = 0; i < N_cap; ++i) {
-                    Q(i, i) += counts_copy[i] / s2;
+                    Q(i, i) += counts[i] / s2;
                 }
                 return Q;
             };
@@ -520,6 +535,15 @@ public:
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
         if (n_steps < 0) ai4b::stop("n_steps must be >= 0");
+        // node_idx_1based may be written alone with a new number of
+        // observations T; y has to follow with the same T before a sweep.
+        const std::size_t T_node = impl_->data().get("node_idx").n_elem;
+        const std::size_t T_y    = impl_->data().get("y").n_elem;
+        if (T_node != T_y)
+            ai4b::stop("ICARSpatialGMRF::step: node_idx_1based has %d entries "
+                       "and y has length %d; write the other key with the same "
+                       "number of observations first", static_cast<int>(T_node),
+                       static_cast<int>(T_y));
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -532,56 +556,104 @@ public:
         return out;
     }
 
+    // get_current(TRUE) adds the DATA keys under their constructor names:
+    // y (length T) and node_idx_1based (length T, 1-based, as passed to the
+    // constructor or set_current).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["y"]               = impl_->data().get("y");
+            out["node_idx_1based"] = impl_->data().get("node_idx") + 1.0;
+        }
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
+        // A key outside this list (a typo, the STRUCTURE arguments N_nodes,
+        // edges_i_1based, edges_j_1based) changes nothing and gives one
+        // warning.
+        ai4b::warn_ignored_set_current_keys("ICARSpatialGMRF::set_current", params,
+            {"Intercept", "tau", "sigma", "phi",   // parameters
+             "y", "node_idx_1based"});             // DATA, constructor names
         // The joint block is child(1); the gmrf block is child(0).
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(1));
-        arma::vec cat_new = jblk.current();  // [Intercept, tau, sigma]
-        bool touched = false;
+        const auto end   = params.end();
+        const auto it_I  = params.find("Intercept"), it_tau = params.find("tau"),
+                   it_s  = params.find("sigma"),     it_phi = params.find("phi"),
+                   it_y  = params.find("y"),         it_nd  = params.find("node_idx_1based");
 
-        if (params.count("Intercept")) {
-            const arma::vec& v = params.at("Intercept");
-            if (v.n_elem != 1) ai4b::stop("Intercept must be a length-1 vector");
-            cat_new[0] = v[0];
-            touched = true;
+        // Every key is checked before anything is written, so a call that
+        // raises leaves the state unchanged.
+        if (it_I != end && it_I->second.n_elem != 1)
+            ai4b::stop("ICARSpatialGMRF::set_current: Intercept has length %d, "
+                       "expected 1", static_cast<int>(it_I->second.n_elem));
+        if (it_tau != end && !(it_tau->second.n_elem == 1 && it_tau->second[0] > 0.0))
+            ai4b::stop("ICARSpatialGMRF::set_current: tau must be one positive "
+                       "value (got %d value(s))", static_cast<int>(it_tau->second.n_elem));
+        if (it_s != end && !(it_s->second.n_elem == 1 && it_s->second[0] > 0.0))
+            ai4b::stop("ICARSpatialGMRF::set_current: sigma must be one positive "
+                       "value (got %d value(s))", static_cast<int>(it_s->second.n_elem));
+        if (it_phi != end && it_phi->second.n_elem != N_)
+            ai4b::stop("ICARSpatialGMRF::set_current: phi has length %d, expected "
+                       "N_nodes = %d", static_cast<int>(it_phi->second.n_elem),
+                       static_cast<int>(N_));
+        // node_idx_1based leads the number of observations T: written alone
+        // it may change T (y then follows with that T); y written alone has
+        // the current T.
+        std::size_t T_new = T_;
+        arma::vec node_new;
+        if (it_nd != end) {
+            const arma::vec& v = it_nd->second;
+            if (v.n_elem == 0)
+                ai4b::stop("ICARSpatialGMRF::set_current: node_idx_1based is empty");
+            node_new.set_size(v.n_elem);
+            for (std::size_t t = 0; t < v.n_elem; ++t) {
+                const double k = std::round(v[t]) - 1.0;   // the constructor's rounding
+                if (!(k >= 0.0 && k < static_cast<double>(N_)))
+                    ai4b::stop("ICARSpatialGMRF::set_current: node_idx_1based[%d] "
+                               "= %g is not in 1..N_nodes = %d", static_cast<int>(t + 1),
+                               v[t], static_cast<int>(N_));
+                node_new[t] = k;
+            }
+            T_new = v.n_elem;
         }
-        if (params.count("tau")) {
-            const arma::vec& v = params.at("tau");
-            if (v.n_elem != 1 || !(v[0] > 0.0))
-                ai4b::stop("tau must be a length-1 strictly-positive vector");
-            cat_new[1] = v[0];
-            touched = true;
-        }
-        if (params.count("sigma")) {
-            const arma::vec& v = params.at("sigma");
-            if (v.n_elem != 1 || !(v[0] > 0.0))
-                ai4b::stop("sigma must be a length-1 strictly-positive vector");
-            cat_new[2] = v[0];
-            touched = true;
-        }
-        // phi and y are checked before anything is written, so a call that
-        // throws leaves the state unchanged.
-        if (params.count("phi") && params.at("phi").n_elem != N_)
-            ai4b::stop("phi must have length N_nodes");
-        if (params.count("y") && params.at("y").n_elem != T_)
-            ai4b::stop("y length must equal T");
-        if (touched) {
+        if (it_y != end && it_y->second.n_elem != T_new)
+            ai4b::stop("ICARSpatialGMRF::set_current: y has length %d, expected "
+                       "T = %d (the length of node_idx_1based)",
+                       static_cast<int>(it_y->second.n_elem), static_cast<int>(T_new));
+
+        // Write every copy step() uses.
+        if (it_I != end || it_tau != end || it_s != end) {
+            arma::vec cat_new(3);                           // [Intercept, tau, sigma]
+            cat_new[0] = (it_I   != end ? it_I->second   : impl_->data().get("Intercept"))[0];
+            cat_new[1] = (it_tau != end ? it_tau->second : impl_->data().get("tau"))[0];
+            cat_new[2] = (it_s   != end ? it_s->second   : impl_->data().get("sigma"))[0];
             jblk.set_current(cat_new);
-            impl_->data().set("Intercept", arma::vec{cat_new[0]});
-            impl_->data().set("tau",       arma::vec{cat_new[1]});
-            impl_->data().set("sigma",     arma::vec{cat_new[2]});
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : jblk.current_named_outputs()) impl_->data().set(kv.first, kv.second);
         }
-        if (params.count("phi")) {
-            const arma::vec& v = params.at("phi");
+        if (it_phi != end) {
+            const arma::vec& v = it_phi->second;
             impl_->data().set("phi", v);
             auto* blk = dynamic_cast<gmrf_precision_block*>(&impl_->child(0));
             if (blk) blk->set_current(v);
         }
-        if (params.count("y")) {
-            impl_->data().set("y", params.at("y"));
+        // node_idx (0-based) is a context key of both blocks and an input of
+        // the y_rep refresher; the per-node counts in Q are computed from it.
+        if (it_nd != end) {
+            impl_->data().set("node_idx", node_new);
+            if (T_new != T_) {
+                impl_->data().set("T",     arma::vec{static_cast<double>(T_new)});
+                impl_->data().set("y_rep", arma::vec(T_new, arma::fill::zeros));
+                if (keep_history_) clear_history();   // the mixin's
+                T_ = T_new;
+            }
         }
+        if (it_y != end) impl_->data().set("y", it_y->second);
     }
 
-    /// Posterior predictive y_rep at the training node_idx. One-argument
+    /// Posterior predictive y_rep at the current node_idx. One-argument
     /// form: predict_at(new_data, false).
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data) const {
         return predict_at(new_data, /*last_draw_only=*/false);
@@ -591,20 +663,24 @@ public:
     /// stored draw d, y_rep[d, t] ~ N(Intercept_d + phi_d[node_idx[t]],
     /// sigma_d²) with Intercept_d, sigma_d, phi_d the values of draw d (row d
     /// of get_history()$Intercept, $sigma, $phi). Otherwise one row, drawn
-    /// from the current state. Every value is drawn with predict_rng_.
+    /// from the current state. Every value is drawn with predict_rng_. The
+    /// model has no data inputs: a key of new_data is ignored, with one
+    /// warning.
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
                                          bool last_draw_only) const {
-        if (!new_data.empty()) {
-            ai4b::stop("ICARSpatialGMRF::predict_at: the model has no covariate "
-                       "inputs; pass an empty map/list (y_rep at the training "
-                       "node_idx).");
-        }
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("ICARSpatialGMRF::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            const block_context result =
-                impl_->predict_at(block_context{}, predict_rng_);
+            // The keys the history path installs per draw, at the current
+            // state.
+            block_context replaced;
+            replaced["Intercept"] = impl_->data().get("Intercept");
+            replaced["sigma"]     = impl_->data().get("sigma");
+            replaced["phi"]       = impl_->data().get("phi");
+            const block_context result = impl_->predict_at(replaced, predict_rng_);
             for (const auto& kv : result)
                 out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
@@ -671,9 +747,8 @@ private:
     bool                             keep_history_ = false;
 
     arma::sp_mat                     R_;
-    arma::vec                        node_counts_;
-    std::size_t                      N_ = 0;
-    std::size_t                      T_ = 0;
+    std::size_t                      N_ = 0;   // N_nodes (STRUCTURE)
+    std::size_t                      T_ = 0;   // observations: length of node_idx
 };
 
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -692,22 +767,34 @@ RCPP_MODULE(ICARSpatialGMRF_module) {
             "sum-to-zero) + ONE joint_nuts_block for (Intercept, tau, sigma).")
         .method("step", (void (ICARSpatialGMRF::*)())    &ICARSpatialGMRF::step, "Run one sweep.")
         .method("step", (void (ICARSpatialGMRF::*)(int)) &ICARSpatialGMRF::step, "Run n sweeps.")
-        .method("get_current",  &ICARSpatialGMRF::get_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(ICARSpatialGMRF)
         .method("set_current",  &ICARSpatialGMRF::set_current,
-                "Overwrite any subset of {Intercept, tau, sigma, phi, y} "
-                "via a named list. Unknown keys silently ignored.")
+                "set_current(list(...)): any subset of the parameter keys "
+                "Intercept (length 1), tau (length 1, > 0), sigma (length 1, "
+                "> 0) and phi (length N_nodes), and of the DATA keys y "
+                "(length T) and node_idx_1based (length T, 1-based node of "
+                "each observation, entries in 1..N_nodes). node_idx_1based "
+                "leads the number of observations T: written alone it may "
+                "change T (step() then raises until y is written with that "
+                "T; a change of T empties the history); y written alone has "
+                "the current T. sigma_prior_sd stays sd() of the y passed to "
+                "the constructor. No read-only keys. N_nodes, edges_i_1based "
+                "and edges_j_1based are fixed at construction. Any other key "
+                "is ignored, with one warning; a value of the wrong length or "
+                "range raises and changes nothing; no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (ICARSpatialGMRF::*)(const AI4BayesCode::state_map&) const)
                     &ICARSpatialGMRF::predict_at,
                 "predict_at(list()) returns list(y_rep = matrix): the posterior "
                 "predictive y_rep_t ~ N(Intercept + phi[node_idx[t]], sigma^2) "
-                "at the T training observations. keep_history = TRUE: one row "
+                "at the T observations of the current node_idx. keep_history "
+                "= TRUE: one row "
                 "per stored draw, drawn from the Intercept, sigma and phi of "
                 "that draw (the same row of get_history()$Intercept, $sigma, "
                 "$phi); one row, from the current state, before the first "
                 "sweep or right after clear_history(). keep_history = FALSE: "
-                "one row, from the current state. No covariate inputs: the "
-                "list must be empty.")
+                "one row, from the current state. No data inputs: a key of "
+                "new_data is ignored, with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (ICARSpatialGMRF::*)(const AI4BayesCode::state_map&, bool) const)
                     &ICARSpatialGMRF::predict_at,
@@ -737,8 +824,14 @@ PYBIND11_MODULE(ICARSpatialGMRF, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (ICARSpatialGMRF::*)())    &ICARSpatialGMRF::step, "Run one sweep.")
         .def("step", (void (ICARSpatialGMRF::*)(int)) &ICARSpatialGMRF::step,        pybind11::arg("n_steps"))
-        .def("get_current",  &ICARSpatialGMRF::get_current)
-        .def("set_current",  &ICARSpatialGMRF::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(ICARSpatialGMRF)
+        .def("set_current",  &ICARSpatialGMRF::set_current, pybind11::arg("params"),
+             "set_current(params): any subset of Intercept, tau (> 0), sigma "
+             "(> 0), phi (length N_nodes) and of the DATA keys y and "
+             "node_idx_1based (length T, 1-based). node_idx_1based leads T: "
+             "written alone it may change T, and y follows with that T. "
+             "N_nodes and the edges are fixed at construction. Any other key "
+             "is ignored, with one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (ICARSpatialGMRF::*)(const AI4BayesCode::state_map&, bool) const)
                  &ICARSpatialGMRF::predict_at,
@@ -746,18 +839,15 @@ PYBIND11_MODULE(ICARSpatialGMRF, m) {
              pybind11::arg("last_draw_only") = false,
              "predict_at({}, last_draw_only=False) returns {'y_rep': array}: "
              "the posterior predictive y_rep_t ~ N(Intercept + "
-             "phi[node_idx[t]], sigma^2) at the T training observations. "
+             "phi[node_idx[t]], sigma^2) at the T observations. "
              "keep_history=True: one row per stored draw, drawn from the "
              "Intercept, sigma and phi of that draw (the same row of "
              "get_history()). keep_history=False, or last_draw_only=True: one "
-             "row, from the current state. No covariate inputs: new_data must "
-             "be empty.")
+             "row, from the current state. No data inputs: a key of new_data "
+             "is ignored, with one warning.")
         .def("get_dag",      &ICARSpatialGMRF::get_dag)
         .def("get_history",  &ICARSpatialGMRF::get_history)
-        .def("readapt_NUTS", (void (ICARSpatialGMRF::*)(int, bool, int, double)) &ICARSpatialGMRF::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(ICARSpatialGMRF)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(ICARSpatialGMRF);
 }
 #endif
@@ -768,7 +858,8 @@ PYBIND11_MODULE(ICARSpatialGMRF, m) {
 //
 //  Builds a 5x5 lattice graph (N=25 nodes, 4-neighbour adjacency), draws a
 //  true spatial field phi_true from the ICAR prior (smoothed lattice surface,
-//  centered to sum-to-zero), then simulates one observation per node:
+//  centered to sum-to-zero), then simulates 5 observations per node, as in
+//  the @example blocks:
 //      y_t = Intercept_true + phi_true[node] + sigma_true * noise.
 //  Fits the joint-NUTS + gmrf model and checks recovery of Intercept and sigma,
 //  AND that the posterior-mean spatial field correlates with phi_true (the GMRF
@@ -838,14 +929,14 @@ int main() {
     }
     phi_true -= arma::mean(phi_true);  // enforce sum-to-zero like the model
 
-    // ---- Simulate one observation per node ------------------------------
-    const std::size_t T = N;  // one obs per node
+    // ---- Simulate 5 observations per node -------------------------------
+    const std::size_t T = 5 * N;  // 5 obs per node, as in the @example blocks
     arma::vec  node_idx_1based(T);   // numeric 1-based node index (see ctor)
     arma::vec  y(T);
     std::mt19937_64 sim_rng(20260621ULL);
-    std::normal_distribution<double> noise(0.0, sigma_true);
+    std::normal_distribution<double> noise(0.0, sigma_true);  // N(mean 0, SD sigma_true = 0.5), SD not variance; E[X] = 0
     for (std::size_t t = 0; t < T; ++t) {
-        const std::size_t k = t;  // node k
+        const std::size_t k = t / 5;  // node k
         node_idx_1based[t] = static_cast<double>(k) + 1.0;  // 1-based
         y[t] = Intercept_true + phi_true[k] + noise(sim_rng);
     }

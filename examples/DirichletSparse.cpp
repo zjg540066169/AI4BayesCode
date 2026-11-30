@@ -43,14 +43,14 @@
 //   y      <- as.numeric(rmultinom(1, N, s_true))     # observed category counts
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(DirichletSparse, y, seed, TRUE),
+//       function(seed) new(DirichletSparse, y, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(DirichletSparse, y, 7L, TRUE)            # y_counts, rng_seed, keep_history
+//   m <- new(DirichletSparse, y, rng_seed = 7L, keep_history = TRUE)  # y = y_counts
 //   m$step(2500); str(m$get_current())                # s (P-simplex) + theta (>0)
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -61,14 +61,14 @@
 //   Mod = AI4BayesCode.example("DirichletSparse")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.DirichletSparse(y, seed, True),
+//       lambda seed: Mod.DirichletSparse(y, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.DirichletSparse(y, 7, True)  # (y_counts, rng_seed, keep_history)
+//   m = Mod.DirichletSparse(y, rng_seed=7, keep_history=True)  # y = y_counts
 //   m.step(2500); print(m.get_current())                     # s (P-simplex) + theta (>0)
 // @example:end
 
@@ -98,6 +98,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -183,7 +184,7 @@ public:
         if (arma::any(y_counts < 0.0)) ai4b::stop("y_counts entries must be non-negative");
 
         const double theta_init = 1.0;
-        impl_->data().set("y", y_counts);
+        impl_->data().set("y", y_counts);   // DATA y_counts (shared key "y")
 
         arma::vec s_init = y_counts + 1.0;
         s_init /= arma::sum(s_init);
@@ -200,14 +201,17 @@ public:
         impl_->data().declare_context_edges("theta", {"s"});
 
         impl_->data().set("y_rep", arma::vec(y_counts.n_elem, arma::fill::zeros));
-        N_total_ = static_cast<int>(arma::sum(y_counts));
-        const int N_total = N_total_;
+        // The number of trials N = sum(y_counts) of the current counts,
+        // computed on every call (never captured): after set_current writes
+        // y_counts, y_rep has the new N on both predict_at paths.
         impl_->data().register_stochastic_refresher(
             "y_rep",
-            [N_total](const AI4BayesCode::shared_data_t& d,
-                      std::mt19937_64& rng) {
+            [](const AI4BayesCode::shared_data_t& d,
+               std::mt19937_64& rng) {
                 const arma::vec& s = d.get("s");
+                const int N_total = static_cast<int>(arma::accu(d.get("y")));
                 const std::size_t K = s.n_elem;
+                // Categorical(s_k / sum(s)) on 0..K-1; E[1{X = k}] = s_k / sum(s)
                 std::discrete_distribution<int> cat(s.begin(), s.end());
                 arma::vec counts(K, arma::fill::zeros);
                 for (int n = 0; n < N_total; ++n)
@@ -236,6 +240,11 @@ public:
             cfg.use_diagonal_metric = true;  // s super-concentrated, theta heavy-tail: very different scales
             impl_->add_child(std::make_unique<joint_nuts_block>(std::move(cfg)));
         }
+        // Shared s and theta = the block's natural-scale values (the initial
+        // values mapped to the unconstrained scale and back), so a slot frozen
+        // before the first step() has after step() the value get_current()
+        // reported before it, bit for bit.
+        impl_->sync_child(0);
 
         if (keep_history_) impl_->set_keep_history(true);
     }
@@ -252,35 +261,76 @@ public:
         return out;
     }
 
+    /// get_current(true): get_current() plus the DATA key y_counts (the counts
+    /// last passed to the constructor or to set_current).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) out["y_counts"] = impl_->data().get("y");   // DATA, constructor name
+        return out;
+    }
+
+    /// Keys: s, theta (parameters) and y_counts (DATA). A key outside
+    /// {s, theta, y_counts} is ignored with one warning. Every key is
+    /// validated before anything is written.
     void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("DirichletSparse::set_current", params,
+                                            {"s", "theta",   // parameters
+                                             "y_counts"});   // DATA, constructor name
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
         const std::size_t P = jblk.sub_param_dim("s");
-        arma::vec cat_new = jblk.current();    // [s (P), theta]
-        bool touched = false;
+        const auto end      = params.end();
+        const auto it_s     = params.find("s");
+        const auto it_theta = params.find("theta");
+        const auto it_y     = params.find("y_counts");
 
-        auto it_s = params.find("s");
-        if (it_s != params.end()) {
+        // Validate every key; nothing is written before this block ends.
+        arma::vec cat_new = jblk.current();    // [s (P), theta]
+        if (it_s != end) {
             arma::vec s_new = it_s->second;
-            if (s_new.n_elem != P) ai4b::stop("s has wrong length");
-            if (arma::any(s_new <= 0.0)) ai4b::stop("s entries must be strictly positive");
+            if (s_new.n_elem != P)
+                ai4b::stop("DirichletSparse::set_current: s has length %d, expected P = %d",
+                           static_cast<int>(s_new.n_elem), static_cast<int>(P));
+            for (arma::uword i = 0; i < P; ++i)
+                if (!(s_new[i] > 0.0 && std::isfinite(s_new[i])))
+                    ai4b::stop("DirichletSparse::set_current: s[%d] = %g, expected a finite value > 0",
+                               static_cast<int>(i) + 1, s_new[i]);
             const double ssum = arma::sum(s_new);
-            if (std::abs(ssum - 1.0) > 1e-8) s_new /= ssum;
-            for (std::size_t i = 0; i < P; ++i) cat_new[i] = s_new[i];
-            touched = true;
+            if (std::abs(ssum - 1.0) > 1e-8) s_new /= ssum;   // rescaled onto the simplex
+            cat_new.subvec(0, P - 1) = s_new;
         }
-        auto it_theta = params.find("theta");
-        if (it_theta != params.end()) {
-            if (it_theta->second.n_elem < 1) ai4b::stop("theta must have length 1");
+        if (it_theta != end) {
+            if (it_theta->second.n_elem != 1)
+                ai4b::stop("DirichletSparse::set_current: theta has length %d, expected 1",
+                           static_cast<int>(it_theta->second.n_elem));
             const double th_new = it_theta->second[0];
-            if (th_new <= 0.0) ai4b::stop("theta must be strictly positive");
+            if (!(th_new > 0.0 && std::isfinite(th_new)))
+                ai4b::stop("DirichletSparse::set_current: theta = %g, expected a finite value > 0",
+                           th_new);
             cat_new[P] = th_new;
-            touched = true;
         }
-        if (touched) {
-            jblk.set_current(cat_new);
-            impl_->data().set("s",     cat_new.subvec(0, P - 1));
-            impl_->data().set("theta", arma::vec{cat_new[P]});
+        if (it_y != end) {
+            const arma::vec& yc = it_y->second;
+            if (yc.n_elem != P)
+                ai4b::stop("DirichletSparse::set_current: y_counts has length %d; the number of "
+                           "categories P = %d is fixed by s, construct a new model to change it",
+                           static_cast<int>(yc.n_elem), static_cast<int>(P));
+            for (arma::uword i = 0; i < P; ++i)
+                if (!(yc[i] >= 0.0 && std::isfinite(yc[i])))
+                    ai4b::stop("DirichletSparse::set_current: y_counts[%d] = %g, expected a finite count >= 0",
+                               static_cast<int>(i) + 1, yc[i]);
         }
+
+        // Write every copy step() uses.
+        if (it_s != end || it_theta != end) {
+            // An unchanged value is not reloaded, so set_current(get_current())
+            // leaves the block's unconstrained state bit-identical. sync_child
+            // writes the block's natural-scale s and theta to the shared keys.
+            if (!same_bits_(cat_new, jblk.current())) jblk.set_current(cat_new);
+            impl_->sync_child(0);
+        }
+        // y_counts: the shared key "y" is the context of s_theta and the
+        // source of N = sum(y_counts) in the y_rep refresher.
+        if (it_y != end) impl_->data().set("y", it_y->second);
     }
 
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
@@ -296,44 +346,39 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        if (!new_data.empty())
-            ai4b::stop("DirichletSparse has no covariate inputs. "
-                       "predict_at() takes an empty map/list.");
+        // No data inputs are declared: every key of new_data is ignored, with
+        // one warning.
+        ai4b::warn_ignored_predict_keys("DirichletSparse::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
         if (!use_history) {
+            // One row from the current state; s is installed as the history
+            // path installs it per draw.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            replaced["s"] = impl_->data().get("s");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: s is a joint sub-output (keyed by sub-param name "s"),
-        // so the composite predict_at rejects it as replaced context; compute
-        // y_rep manually per draw (cf. DirichletHierarchical_joint / IRT1PL_joint).
-        // y_rep ~ Multinomial(N_total, s_draw), reported as category counts.
-        AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& s_hist = hist.at("s");      // n_draws x P
-        const std::size_t n_draws = s_hist.n_rows;
-        const std::size_t K       = s_hist.n_cols;
-
-        arma::mat yrep(n_draws, K);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            std::vector<double> probs(K);
-            for (std::size_t j = 0; j < K; ++j) probs[j] = s_hist(d, j);
-            std::discrete_distribution<int> cat(probs.begin(), probs.end());
-            arma::vec counts(K, arma::fill::zeros);
-            for (int n = 0; n < N_total_; ++n)
-                counts[static_cast<std::size_t>(cat(predict_rng_))] += 1.0;
-            for (std::size_t j = 0; j < K; ++j) yrep(d, j) = counts[j];
+        // History path: s is a joint sub-output keyed by sub-param name "s", a
+        // declared predict-DAG source; draw d's s goes in a fresh replaced
+        // context and the y_rep refresher draws y_rep ~ Multinomial(N, s_d),
+        // N = sum(y_counts), reported as category counts.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& s_hist   = hist.at("s");      // n_draws x P
+        const arma::uword n_draws = s_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["s"] = s_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
-        out.emplace("y_rep", std::move(yrep));
         return out;
     }
 
@@ -359,12 +404,18 @@ public:
     }
 
 private:
+    // Same length and the same bits in every element.
+    static bool same_bits_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem &&
+               (a.n_elem == 0 ||
+                std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_;
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
-    int                              N_total_      = 0;
 };
 
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -376,12 +427,13 @@ RCPP_MODULE(DirichletSparse_module) {
         .method("step", (void (DirichletSparse::*)())    &DirichletSparse::step, "Run one sweep.")
         .method("step", (void (DirichletSparse::*)(int)) &DirichletSparse::step,
                 "Run n sweeps (each: one JOINT NUTS update of (s, theta)).")
-        .method("get_current", &DirichletSparse::get_current)
-        .method("set_current", &DirichletSparse::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(DirichletSparse)
+        .method("set_current", &DirichletSparse::set_current,
+                "set_current(params), params a named list of any subset of: s (parameter; length P, entries > 0, rescaled to sum 1); theta (parameter; one value > 0); y_counts (DATA; length-P category counts, entries >= 0; P is fixed by s, so another length raises; the total sum(y_counts) may change and is the number of trials of y_rep). A key outside {s, theta, y_counts} is ignored with one warning. No read-only keys; no STRUCTURE arguments. set_current does not re-tune NUTS; call readapt_NUTS(n, FALSE, -1L) after a y_counts write to re-tune the step size for the new data.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DirichletSparse::*)(const AI4BayesCode::state_map&) const)
                     &DirichletSparse::predict_at,
-                "Predict at new_data. Unchanged.")
+                "predict_at(new_data): y_rep ~ Multinomial(sum(y_counts), s), one row per stored draw (keep_history = TRUE) or one row from the current s. No data inputs: every key of new_data is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DirichletSparse::*)(const AI4BayesCode::state_map&, bool) const)
                     &DirichletSparse::predict_at,
@@ -405,7 +457,7 @@ PYBIND11_MODULE(DirichletSparse, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (DirichletSparse::*)())    &DirichletSparse::step, "Run one sweep.")
         .def("step", (void (DirichletSparse::*)(int)) &DirichletSparse::step,    pybind11::arg("n_steps"))
-        .def("get_current",  &DirichletSparse::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(DirichletSparse)
         .def("set_current",  &DirichletSparse::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (DirichletSparse::*)(const AI4BayesCode::state_map&, bool) const)
@@ -414,10 +466,7 @@ PYBIND11_MODULE(DirichletSparse, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",      &DirichletSparse::get_dag)
         .def("get_history",  &DirichletSparse::get_history)
-        .def("readapt_NUTS", (void (DirichletSparse::*)(int, bool, int, double)) &DirichletSparse::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(DirichletSparse)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(DirichletSparse);
 }
 #endif
@@ -440,6 +489,7 @@ int main() {
 
     // Simulate y ~ Multinomial(N, s_true).
     std::mt19937_64 sim_rng(2026);
+    // Categorical(s_true_k / sum(s_true)) on 0..P-1; E[1{X = k}] = s_true_k
     std::discrete_distribution<int> cat(s_true.begin(), s_true.end());
     arma::vec y(P, arma::fill::zeros);
     for (int n = 0; n < N; ++n) y[static_cast<std::size_t>(cat(sim_rng))] += 1.0;

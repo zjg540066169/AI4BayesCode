@@ -215,6 +215,7 @@ version:
 
 ### Reference examples
 
-- `examples/IRT1PL_joint.cpp` -- (theta, b) joint with separate sigma_b.
-- `examples/HierarchicalLM_joint.cpp` -- (alpha, beta, u) joint with
-  separate sigma, tau.
+- `examples/IRT1PL_joint.cpp` -- (theta, z_b, sigma_b) joint, sigma_b a
+  POSITIVE slice; b = sigma_b * z_b.
+- `examples/HierarchicalLM_joint.cpp` -- (alpha, beta, z_u, tau, sigma)
+  joint, tau and sigma POSITIVE slices; u = tau * z_u.

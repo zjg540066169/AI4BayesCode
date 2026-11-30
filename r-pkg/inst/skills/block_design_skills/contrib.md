@@ -42,11 +42,11 @@ hygiene, distribution control, maintenance boundary -- the CRAN-flavored vision.
 
 ---
 
-## 2. Location -- inside the tree, beside core, NOT shipped
+## 2. Location -- the user's project, apart from core, NOT shipped
 
-Building a block IS system development (unlike a user's `./generated/` model output), so a
-local block lives INSIDE the AI4BayesCode tree -- but in its OWN subdirectory, walled off from
-the vetted core `include/`:
+Building a block IS system development (unlike a user's `./generated/` model output), but a
+local block is stored in the user's project (`./blocks_local/`) -- in its OWN subdirectory,
+walled off from the vetted core `include/`:
 
 ```
 ./blocks_local/<Block>/  # PROJECT-RELATIVE (your project -- or the AI4BayesCode tree

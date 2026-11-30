@@ -26,7 +26,8 @@ failure modes. Each is detectable and fixable; this skill is the reference.
 ## When to consult
 
 - **Codegen agent**: BEFORE emitting any `joint_nuts_block`, check the prompt
-  against Mode 1 (funnel) -- NCR is **mandatory** when the pattern matches.
+  against Mode 1 (funnel) -- NCR is the **default** when the pattern matches
+  (a centered level requires the `// Sampling note:` line of the Mode-1 caveat).
 - **Validator**: target reference when Check #24 (joint-NUTS pre-flight) fails.
 - **Debug**: lookup when a joint model shows pathology at runtime.
 
@@ -62,7 +63,8 @@ co-occur in heteroscedastic latent-function (F/H) and state-space (C) models.
    `R^{-1}`); for a prior-induced state ridge (no `X`), a dense metric is the
    in-sampler analogue (see Form C).
 4. **Data-strength**: NCR under weak data; the centered form can win under strong
-   data (the per-group likelihood dominates the prior).
+   data (the per-group likelihood dominates the prior) and then requires the
+   `// Sampling note:` line of the Mode-1 caveat.
 
 Only AFTER this ladder, and only with `validator.md`'s R2 evidence (over-
 dispersed chains in SEPARATED modes with a gap, from a KNOWN symmetry), is
@@ -145,7 +147,11 @@ NCP re-introduces an inverted funnel. Tell-tale: an already-NCP model that STILL
 funnels (tree-depth saturation, low tau-ESS) needs that scale CENTERED, not "more
 NCR". The general dominant form is partial non-centering `theta_j := mu + a*tau*eta_j`,
 `a  in  [0,1]` (Papaspiliopoulos-Roberts-Skold 2007) -- `a` a deterministic constant,
-no Jacobian.
+no Jacobian. A centered or partially non-centered level in generated code passes
+Check #24(a) only when a line `// Sampling note: <reason>` stands within the 20
+lines above the code that declares that level (its slot in the joint log-density
+layout or its block); the reason states the data property (e.g. many
+observations per group). Without that line Check #24(a) fails the level.
 
 Rules:
 - The `joint_nuts_block` contains `(mu [REAL], scale-or-variance [POSITIVE or INTERVAL], eta_1..p [REAL])`.
@@ -154,14 +160,15 @@ Rules:
   is built with `tau*eta_j` or `sqrt(sigma^2)*eta_j` accordingly; the slice's own
   constraint (`positive::wrap` OR `interval::wrap`) supplies `log|J|` automatically.
 - `theta_j` is **computed inside the natural-scale log-density** (to evaluate the
-  likelihood) and, if a downstream block needs it, in a **deterministic
-  refresher** reading mu/tau/eta -- it is NEVER a sampled sub-parameter.
+  likelihood) and, if it is a node of the confirmed DAG or a downstream block's
+  log-density depends on it, in a **deterministic refresher** from mu/tau/eta --
+  it is NEVER a sampled sub-parameter.
 - The natural-scale log-density writes the priors on mu, tau, eta plus the
   likelihood `y ~ f(mu + tau*eta)`. It writes **NO Jacobian term for tau** -- the
   POSITIVE slice adds `log|J|` automatically (`constraints::positive::wrap`;
   system_design.md Sec.10.1). Check #5 still forbids a hand-written `+ log(tau)`.
-- NCR does NOT change tau's own prior -- keep the Jeffreys / half-normal choice
-  per system_design.md Sec.11.6.
+- NCR does NOT change tau's own prior -- keep the half-Normal default
+  per codegen_priors.md Sec.2a.
 
 ### API (unified joint_nuts_block; constraint kind per slice)
 ```cpp
@@ -252,7 +259,8 @@ innovation-scale-governed state -- Check #18 dense escalation without NCR does
 NOT clear Check #24(a).
 
 **Check #24(a) FAIL rule**: a centered `state_t ~ Normal(prev_state_expr,
-sigma^2)` under `joint_nuts_block` is a HARD FAIL regardless of the metric --
+sigma^2)` under `joint_nuts_block` without the `// Sampling note:` line of the
+Mode-1 caveat is a HARD FAIL regardless of the metric --
 the codegen agent MUST rewrite as NCR before shipping, same as Form A / B.
 
 ---
@@ -276,6 +284,7 @@ see `codegen_priors.md` Sec.3a Class 2b) are OUT of scope -- they never reach
 applied at EVERY level -- common auto-gen bug is fixing only the deepest.
 **Anti-rule:** do NOT NCR any level whose per-group data is strongly informative
 (see base Mode-1 caveat above); centered wins there, partial NCR is the general form.
+Such a level requires the caveat's `// Sampling note:` line.
 
 ### Form-A extensions (same NCR as A, different detection signature)
 
@@ -374,8 +383,8 @@ OBSERVED covariates) -- no rotation invariance.
 
 **NCR.** `omega_{d,k} ~ N(0,1)`; `W_{d,k} = tau_k * omega_{d,k}`.
 Rotation invariance `(W, z) <-> (W A, A^{-1} z)` is a SEPARATE Mode-2-family
-issue -- fix by lower-triangular `W` with positive diagonal (or for CFA,
-anchor `psi := 1`), only if the user model doesn't already impose it.
+issue -- the default identification is lower-triangular `W` with positive
+diagonal, unless the user model imposes another one (e.g. CFA anchor `psi := 1`).
 
 Refs: Bishop 1999 NIPS 11:382-388 (Bayesian PCA); Ghosh-Dunson 2009
 JCGS 18(2):306-320; Piironen-Vehtari 2017 EJS 11(2):5018-5051 Sec.3 (ARD).
@@ -396,7 +405,9 @@ MULTIPLICATIVELY at likelihood evaluation via `sqrt(S_j(sigma_f, ell))`, not
 as variance of `beta`.
 
 **Config**: `sub_params = {(sigma_f, 1, POSITIVE), (ell, 1, POSITIVE), (beta, M, REAL)}`;
-`use_dense_metric = true` (amplitude/lengthscale banana ridge).
+`use_dense_metric = true` with the Check #18 `// Sampling note:` line and
+pilot / warmup / adapt sizes (amplitude/lengthscale banana ridge);
+`target_accept_rate = 0.95` (`examples/HSGPRegression.cpp`).
 
 Ref: Riutort-Mayol et al. 2023 Stat.Comput. 33(1) Sec.3.3;
 Solin-Sarkka 2020 Stat.Comput. 30(2).
@@ -495,19 +506,25 @@ Usually NOT a sampler bug. The **preferred / default** handling is at the
 **R-hat / post-draw** level, not inside the sampler:
 1. **Diagnose** on **label-invariant** quantities -- R-hat of the sorted /
    order-statistic component parameters (or of post-hoc relabeled draws), NOT
-   raw per-label R-hat. If the label-invariant R-hat converges, the sampler is
-   fine and the raw per-label blow-up is the benign symmetry artifact.
+   raw per-label R-hat. In the R2 gate, each draw of every `EXCHANGEABLE_KEYS`
+   key (exchangeable component slots) is replaced by its sorted values before
+   R-hat and ESS, and the `UNGATED_KEYS` keys (per-observation allocations,
+   label-swap accept counters) are left out (`label_switching.md` Sec.2). If the
+   label-invariant R-hat converges, the sampler is fine and the raw per-label
+   blow-up is the benign symmetry artifact.
 2. **Resolve** POST-HOC -- relabel the posterior draws (simple-sort /
    Stephens 2000 / Hungarian) in the diagnostics / analysis layer, per
    `label_switching.md`. Let the sampler explore all K! symmetric modes freely.
 
-An in-sampler `ordered` / identifying constraint (`mu_1 < mu_2 < ...`), monotone
-reparameterization, or positivity-on-the-first-loading is a **NOT-RECOMMENDED
-fallback -- discouraged, not forbidden.** It CAN break the symmetry, but tends
+An in-sampler `ordered` / identifying constraint (`mu_1 < mu_2 < ...`) or a
+monotone reparameterization is a **NOT-RECOMMENDED fallback -- discouraged,
+not forbidden.** It CAN break the symmetry, but tends
 to interact badly with slow-mixing discrete-allocation companions, is
 error-prone, can hurt mixing, and may bias the natural-scale posterior
 (`codegen_cpp.md` Sec.4a). Reach for it only when a model genuinely cannot be
-resolved post-hoc (some models legitimately need it).
+resolved post-hoc (some models legitimately need it). For a factor / loading
+model, the lower-triangular `W` with positive diagonal of Form E is the default
+identification (unless the user model imposes another one), not a fallback.
 
 ### Empirical evidence (this repo)
 An HMM with exchangeable transition rows: phi[1] and phi[2] give R-hat >> 1
@@ -575,11 +592,12 @@ when a `joint_nuts_block` is present:
    OR variance form (B) `var ~ InvGamma; theta ~ Normal(0, sqrt(var))`), the cpp
    must contain the non-centered form (`eta_j` declared; `theta_j := mu +
    tau*eta_j` OR `theta_j := mu + sqrt(sigma2)*eta_j` deterministic), not the
-   centered form and not Gibbs on the conjugate variance.
+   centered form and not Gibbs on the conjugate variance; a centered or partially
+   non-centered level passes with the `// Sampling note:` line of the Mode-1 caveat.
 2. **Constraint kinds match** -- each slice's `joint_constraint` matches the
    prompt's support (scale -> POSITIVE, mean/effect -> REAL).
 3. **Lambda completeness** -- every declared sub-parameter is read inside the
    joint log-density (a missing read = silent prior-only sampling).
 
-A Mode-1 match with a centered cpp is a **FAIL_24(a)**: the fix is this skill's
-NCR recipe.
+A Mode-1 match with a centered cpp and no such `// Sampling note:` line is a
+**FAIL_24(a)**: the fix is this skill's NCR recipe.

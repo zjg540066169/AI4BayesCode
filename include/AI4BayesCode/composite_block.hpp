@@ -422,8 +422,8 @@ public:
         for (auto& child : children_) {
             if (!child->supports_readapt()) continue;
             // Kernel-control freeze also skips readapt (interface.md Sec.1 +
-            // Check #23 amendment): a frozen NUTS child has no need to
-            // re-tune its metric because it is not sampling.
+            // Check #23 amendment): readapt is skipped for a frozen NUTS child,
+            // whose step() does not sample.
             if (child->is_frozen()) continue;
             // Project current shared_data into the child's context, so
             // the n adaptation iterations evaluate log p AT the current

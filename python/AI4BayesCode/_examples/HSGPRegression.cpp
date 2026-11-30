@@ -22,20 +22,18 @@
 //
 //  Architectural choices DEMONSTRATED here (must transfer)
 //  -------------------------------------------------------
-//   1. Reparameterize EVERY positive scalar (amp, ell, sigma) to the log
-//      scale and treat them as REAL parameters. This unlocks
-//      `joint_nuts_block` and its dense-metric pilot phase, with the
-//      log|Jacobian| added by hand in step 3 so it stays explicit.
-//      (A POSITIVE slice would apply the same log transform internally
-//      and is equally compatible with the dense metric -- the pilot runs on
-//      the unconstrained vector either way.)
-//   2. Put ALL real parameters into ONE `joint_nuts_block` and set
+//   1. EVERY positive scalar (amp, ell, sigma) is a POSITIVE slice of the
+//      `joint_nuts_block`: the block samples log(amp), log(ell), log(sigma)
+//      and the dense-metric pilot runs on that unconstrained vector.
+//   2. Put ALL parameters into ONE `joint_nuts_block` and set
 //      `cfg.use_dense_metric = true`. The Welford pilot covariance learns
 //      the (amp, ell) banana, the (amp, zs) funnel, and the (Intercept,
-//      f-row-sum) ridge in a single 700-iteration warmup phase.
-//   3. Manually add log|Jacobian| for each log-transformed scalar inside
-//      the log-density (the block does NOT add log|J| for real-valued
-//      sub-params; the user is responsible).
+//      f-row-sum) ridge in the pilot phase of the first step() call;
+//      with `cfg.target_accept_rate = 0.95` the dual averaging adapts a
+//      smaller step size for that ridge.
+//   3. The log-density is written on the natural scale and contains no
+//      log|Jacobian| term: the block adds log|J| = log(amp) + log(ell) +
+//      log(sigma) for the POSITIVE slices.
 //
 //  Model
 //  -----
@@ -56,10 +54,19 @@
 //
 //  Block decomposition
 //  -------------------
-//   ONE block, all parameters REAL on the unconstrained scale, dense
-//   metric. Sub-param order:
-//      (Intercept, log_amp, log_ell, log_sigma, z[M])
+//   ONE block, dense metric. Sub-param order (natural scale):
+//      (Intercept_c REAL, amp POSITIVE, ell POSITIVE, sigma POSITIVE, z[M] REAL),
+//   Intercept_c = Intercept + mean_n f(x_n) (Jacobian 1; Intercept is derived)
 //   total dim = 4 + M.
+//
+//  Data and prediction
+//  -------------------
+//   DATA: y and x (constructor names; set_current and get_current(TRUE)
+//   use the same keys). The basis phi (N x M, column-major) is a refreshed
+//   node of x in the predict DAG, computed with the L and lambda fixed at
+//   construction; predict_at takes x (new inputs) and returns phi,
+//   sqrt_spd, Intercept, f, mu and y_rep. set_current and predict_at raise for an x
+//   outside the basis domain (-L, L).
 //
 //  Synthetic test fixture (1-D, generic)
 //  -------------------------------------
@@ -73,39 +80,37 @@
 //   library(AI4BayesCode)
 //   ai4bayescode_example("HSGPRegression")
 //   set.seed(601); N <- 80L; M <- 25L                 # sample size, basis count
-//   x <- runif(N, -3, 3)                              # 1-D inputs on [-3, 3]
-//   y <- 1.5 * sin(2 * x) + 0.3 * x + rnorm(N, 0, 0.4) # smooth truth + N(0,0.4)
-//   x_test <- runif(5, -3, 3); L <- 1.5 * max(abs(x))                       # 5 new inputs; L of the model
-//   phi_test <- sqrt(1 / L) * sin(outer(x_test + L, (1:M) * pi / (2 * L)))  # basis at x_test (5 x M)
+//   x <- runif(N, -3, 3)                              # 1-D inputs, U(-3, 3), E[x] = 0
+//   y <- 1.5 * sin(2 * x) + 0.3 * x + rnorm(N, 0, 0.4) # smooth truth + N(mean 0, SD 0.4) noise, E = 0
+//   x_test <- runif(5, -3, 3)                         # 5 new inputs, U(-3, 3), E[x] = 0
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(HSGPRegression, y, x, M, seed, TRUE),
+//       function(seed) new(HSGPRegression, y, x, M = M, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
-//   pred <- predict(run, list(phi = phi_test), pool = FALSE)   # predict for all chains
-//   pred_chain1 <- pred[[1]]                                   # prediction in the first chain
+//   pred <- predict(run, list(x = x_test), pool = FALSE)   # predict for all chains
+//   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(HSGPRegression, y, x, M, 7L, TRUE)       # y, x, M, seed, keep_history
+//   m <- new(HSGPRegression, y, x, M = M, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   rng = np.random.default_rng(601); N = 80; M = 25       # sample size, basis count
-//   x = rng.uniform(-3, 3, N)                              # 1-D inputs on [-3, 3]
-//   y = 1.5*np.sin(2*x) + 0.3*x + rng.normal(0, 0.4, N)    # smooth truth + N(0,0.4)
-//   x_test = rng.uniform(-3, 3, 5); L = 1.5 * np.abs(x).max()  # 5 new inputs; L of the model
-//   phi_test = np.sqrt(1 / L) * np.sin(np.outer(x_test + L, np.arange(1, M + 1) * np.pi / (2 * L)))  # basis (5 x M)
+//   x = rng.uniform(-3, 3, N)                              # 1-D inputs, U(-3, 3), E[x] = 0
+//   y = 1.5*np.sin(2*x) + 0.3*x + rng.normal(0, 0.4, N)    # smooth truth + N(mean 0, SD 0.4) noise, E = 0
+//   x_test = rng.uniform(-3, 3, 5)                         # 5 new inputs, U(-3, 3), E[x] = 0
 //   Mod = AI4BayesCode.example("HSGPRegression")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.HSGPRegression(y, x, M, seed, True),
+//       lambda seed: Mod.HSGPRegression(y, x, M=M, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
-//   pred = AI4BayesCode.predict(chains, {"phi": phi_test}, pool=False)   # predict for all chains
-//   pred_chain1 = pred[0]                                                # prediction in the first chain
+//   pred = AI4BayesCode.predict(chains, {"x": x_test}, pool=False)   # predict for all chains
+//   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.HSGPRegression(y, x, M, 7, True); m.step(2500); print(m.get_current())
+//   m = Mod.HSGPRegression(y, x, M=M, rng_seed=7, keep_history=True); m.step(2500); print(m.get_current())
 // @example:end
 
 // [[Rcpp::depends(RcppArmadillo)]]
@@ -131,8 +136,10 @@
 #include "AI4BayesCode/rcpp_wrap.hpp"
 #include "AI4BayesCode/kernel_control_mixin.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -154,9 +161,10 @@ using AI4BayesCode::composite_block;
 using AI4BayesCode::joint_nuts_block;
 using AI4BayesCode::joint_nuts_block_config;
 using AI4BayesCode::joint_nuts_sub_param;
+using AI4BayesCode::joint_constraint;
 
 // ============================================================================
-// HSGP basis precomputation (cached at construction time)
+// HSGP basis (computed from x with the L and lambda of construction)
 // ============================================================================
 
 namespace {
@@ -164,15 +172,54 @@ namespace {
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrt2Pi = 2.5066282746310002;
 
-// Joint log-density on the UNCONSTRAINED REAL scale.
+// Basis matrix phi (N x M, col-major flattened) at the inputs x:
+// phi[n + m*N] = sqrt(1/L) sin(sqrt(lambda_m) (x_n + L)). The constructor and
+// the "phi" refresher of the predict DAG both call it.
+arma::vec hsgp_basis(const arma::vec& x, double L, const arma::vec& lambda) {
+    const std::size_t N = x.n_elem, M = lambda.n_elem;
+    arma::vec phi_flat(N * M);
+    const double sqrt_inv_L = std::sqrt(1.0 / L);
+    for (std::size_t m = 0; m < M; ++m) {
+        const double w = std::sqrt(lambda[m]);
+        for (std::size_t n = 0; n < N; ++n) {
+            phi_flat[n + m * N] = sqrt_inv_L * std::sin(w * (x[n] + L));
+        }
+    }
+    return phi_flat;
+}
+
+// Column means of phi (N x M, col-major): phi_bar' (sqrt_spd % z) is the mean
+// of f over the rows of phi.
+arma::vec hsgp_phi_bar(const arma::vec& phi_flat, std::size_t M) {
+    const std::size_t N = phi_flat.n_elem / M;
+    arma::vec out(M, arma::fill::zeros);
+    for (std::size_t m = 0; m < M; ++m) {
+        double s = 0.0;
+        for (std::size_t n = 0; n < N; ++n) s += phi_flat[n + m * N];
+        out[m] = s / static_cast<double>(N);
+    }
+    return out;
+}
+
+// sqrt of the spectral density per basis function, as the "sqrt_spd" refresher.
+arma::vec hsgp_sqrt_spd(double amp, double ell, const arma::vec& lambda) {
+    arma::vec ss(lambda.n_elem);
+    for (std::size_t m = 0; m < lambda.n_elem; ++m)
+        ss[m] = std::sqrt(amp * amp * std::sqrt(2.0 * M_PI) * ell
+                          * std::exp(-0.5 * ell * ell * lambda[m]));
+    return ss;
+}
+
+// Joint log-density on the NATURAL scale.
 //
-// theta_cat layout: (Intercept, log_amp, log_ell, log_sigma, z[M])
-// All sub_params are joint_constraint-free (REAL). Manual log|J|:
-//   log_amp:    Half-Normal prior on amp; transform p(log_amp) = p(amp) * amp
-//               -> +log(amp) Jacobian.
-//   log_ell:    InvGamma prior on ell; +log(ell) Jacobian.
-//   log_sigma:  Jeffreys p(sigma) oc 1/sigma -> p(log_sigma) const,
-//               improper uniform on log scale, NO Jacobian (cancels).
+// theta_cat layout: (Intercept_c, amp, ell, sigma, z[M]); amp, ell and sigma
+// are POSITIVE slices. The block samples (Intercept_c, log amp, log ell,
+// log sigma, z), adds log|J| = log(amp) + log(ell) + log(sigma) and applies
+// the chain rule to the gradient; this function adds no Jacobian term and
+// returns d lp / d(natural value).
+//   amp:   Half-Normal(0, amp_prior_sd) prior, -amp^2 / (2 amp_prior_sd^2).
+//   ell:   InvGamma(a, b) prior, -(a + 1) log(ell) - b / ell.
+//   sigma: Jeffreys prior p(sigma) oc 1/sigma, the prior term -log(sigma).
 double joint_log_density(const arma::vec& theta_cat,
                          const block_context& ctx,
                          arma::vec* grad) {
@@ -186,17 +233,22 @@ double joint_log_density(const arma::vec& theta_cat,
     const std::size_t N = y.n_elem;
     const std::size_t M = lambda.n_elem;
 
-    if (theta_cat.n_elem != 4 + M) {
-        return -std::numeric_limits<double>::infinity();
+    if (theta_cat.n_elem != 4 + M || phi_flat.n_elem != N * M) {
+        ai4b::stop("HSGPRegression: log-density input has %d values (expected "
+                   "4 + M = %d) and phi %d values (expected N * M = %d)",
+                   (int)theta_cat.n_elem, (int)(4 + M), (int)phi_flat.n_elem,
+                   (int)(N * M));
     }
 
-    const double Intercept = theta_cat[0];
-    const double log_amp   = theta_cat[1];
-    const double log_ell   = theta_cat[2];
-    const double log_sigma = theta_cat[3];
-    const double amp       = std::exp(log_amp);
-    const double ell       = std::exp(log_ell);
-    const double sigma     = std::exp(log_sigma);
+    const double Intercept_c = theta_cat[0];   // Intercept + mean_n f(x_n)
+    const double amp       = theta_cat[1];
+    const double ell       = theta_cat[2];
+    const double sigma     = theta_cat[3];
+    if (!(amp > 0.0 && ell > 0.0 && sigma > 0.0 &&
+          std::isfinite(amp) && std::isfinite(ell) && std::isfinite(sigma))) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    const double log_sigma = std::log(sigma);
     const arma::vec z      = theta_cat.subvec(4, 4 + M - 1);  // (M)
 
     // Spectral density per basis: spd_m = amp^2 * sqrt(2*pi) * ell *
@@ -219,6 +271,13 @@ double joint_log_density(const arma::vec& theta_cat,
         }
     }
 
+    // Intercept = Intercept_c - f_bar, f_bar = mean_n f(x_n) = coeffs' phi_bar
+    // at the training x (Jacobian 1). Sampling Intercept_c removes the ridge
+    // between Intercept and the near-constant first basis function.
+    const arma::vec phi_bar  = hsgp_phi_bar(phi_flat, M);
+    const double    f_bar    = arma::dot(coeffs, phi_bar);
+    const double    Intercept = Intercept_c - f_bar;
+
     // -- Gaussian log-likelihood ---------------------------------------------
     arma::vec resid = y - Intercept - f;
     const double sigma2 = sigma * sigma;
@@ -231,15 +290,15 @@ double joint_log_density(const arma::vec& theta_cat,
     constexpr double intercept_var = 100.0;
     lp -= 0.5 * Intercept * Intercept / intercept_var;
 
-    // amp ~ Half-Normal(0, amp_prior_sd) + log|J| from log_amp
+    // amp ~ Half-Normal(0, amp_prior_sd)
     const double amp_var = amp_prior_sd * amp_prior_sd;
-    lp += -0.5 * amp * amp / amp_var + log_amp;
+    lp += -0.5 * amp * amp / amp_var;
 
-    // ell ~ InvGamma(a, b): p(ell) ∝ ell^(-a-1) * exp(-b/ell). With log|J|:
-    // log p(log_ell) = -a*log_ell - b/ell + const.
-    lp += -ell_invG_a * log_ell - ell_invG_b / ell;
+    // ell ~ InvGamma(a, b): p(ell) ∝ ell^(-a-1) * exp(-b/ell).
+    lp += -(ell_invG_a + 1.0) * std::log(ell) - ell_invG_b / ell;
 
-    // sigma ~ Jeffreys: p(log_sigma) const (improper); skip.
+    // sigma ~ Jeffreys: p(sigma) oc 1/sigma (improper), log p = -log(sigma).
+    lp -= log_sigma;
 
     // z_m ~ Normal(0, 1)
     lp -= 0.5 * arma::dot(z, z);
@@ -254,58 +313,39 @@ double joint_log_density(const arma::vec& theta_cat,
         const double sum_resid_over_sigma2 = arma::sum(resid) / sigma2;
         (*grad)[0] = sum_resid_over_sigma2 - Intercept / intercept_var;
 
-        // d f / d log_amp = f (because sqrt_spd_m oc amp -> d log sqrt_spd_m
-        // / d log_amp = 1). resid = y - Intercept - f; d resid / d log_amp
-        // = -d f / d log_amp = -f. Likelihood contribution to gradient:
-        //   d log_lik / d log_amp = -sum(resid * (-f)) / sigma^2
-        //                         = sum(resid * f) / sigma^2.
-        // Wait: d/d log_amp of -0.5 sum(resid^2)/sigma^2
-        //     = -sum(resid * d resid / d log_amp)/sigma^2
-        //     = -sum(resid * (-f))/sigma^2
-        //     = sum(resid * f)/sigma^2  -- but with one neg from chain rule
-        // CHECK: d (resid^2)/d log_amp = 2*resid*d resid/d log_amp
-        //                              = 2*resid*(-f).
-        // So d (-0.5 sum)/d log_amp = -0.5 * sum(2*resid*(-f))/sigma^2
-        //                           = sum(resid * f)/sigma^2.
-        // Hmm that's positive. Let me redo: y_pred = Intercept + f.
-        // resid = y - y_pred. d resid / d log_amp = -d y_pred / d log_amp
-        // = -d f / d log_amp = -f. log_lik = -0.5 sum(resid^2)/sigma^2.
-        // d log_lik / d log_amp = (-1/sigma^2) * sum(resid * d resid /
-        // d log_amp) = (-1/sigma^2) * sum(resid * (-f))
-        // = sum(resid * f) / sigma^2.  POSITIVE.
-        const double d_lp_d_log_amp_lik = arma::dot(resid, f) / sigma2;
-        (*grad)[1] = d_lp_d_log_amp_lik
-                     - amp * amp / amp_var   // d/d log_amp of -0.5 amp^2/var
-                     + 1.0;                  // log|J|
+        // sqrt_spd_m is proportional to amp, so d f / d amp = f / amp.
+        // resid = y - Intercept - f, so d log_lik / d amp
+        // = sum(resid * d f / d amp) / sigma^2 = sum(resid * f) / (amp sigma^2).
+        // Each of amp, ell, z also enters through Intercept = Intercept_c -
+        // f_bar: add -(dlp/dIntercept) * d f_bar / d(.) (f_bar oc amp).
+        (*grad)[1] = arma::dot(resid, f) / (sigma2 * amp)
+                     - amp / amp_var         // d/d amp of -0.5 amp^2/var
+                     - (*grad)[0] * f_bar / amp;
 
-        // d sqrt_spd_m / d log_ell = sqrt_spd_m * (0.5 - 0.5 ell^2 lambda_m)
-        arma::vec d_sqrt_spd_d_logell(M);
+        // d sqrt_spd_m / d ell = sqrt_spd_m * (0.5 - 0.5 ell^2 lambda_m) / ell
+        arma::vec d_sqrt_spd_d_ell(M);
         for (std::size_t m = 0; m < M; ++m) {
-            d_sqrt_spd_d_logell[m] = sqrt_spd[m]
-                * (0.5 - 0.5 * ell * ell * lambda[m]);
+            d_sqrt_spd_d_ell[m] = sqrt_spd[m]
+                * (0.5 - 0.5 * ell * ell * lambda[m]) / ell;
         }
-        arma::vec d_f_d_logell(N, arma::fill::zeros);
+        arma::vec d_f_d_ell(N, arma::fill::zeros);
         for (std::size_t m = 0; m < M; ++m) {
-            const double c = z[m] * d_sqrt_spd_d_logell[m];
+            const double c = z[m] * d_sqrt_spd_d_ell[m];
             for (std::size_t n = 0; n < N; ++n) {
-                d_f_d_logell[n] += c * phi_flat[n + m * N];
+                d_f_d_ell[n] += c * phi_flat[n + m * N];
             }
         }
-        // Same chain-rule pattern as log_amp: d log_lik / d log_ell
-        // = sum(resid * d_f_d_logell) / sigma2.
-        (*grad)[2] = arma::dot(resid, d_f_d_logell) / sigma2
-                     // InvGamma + log|J| pieces (log_ell prior):
-                     // log p(ell) = -(a+1)*log(ell) - b/ell + const
-                     // log p(log_ell) = log p(ell) + log_ell
-                     //                = -(a+1)*log_ell - b/ell + log_ell
-                     //                = -a*log_ell - b/ell + const
-                     // d/d log_ell  = -a + b/ell
-                     - ell_invG_a + ell_invG_b / ell;
+        // d log_lik / d ell = sum(resid * d_f_d_ell) / sigma2; InvGamma
+        // prior: d/d ell of -(a+1) log(ell) - b/ell = -(a+1)/ell + b/ell^2.
+        (*grad)[2] = arma::dot(resid, d_f_d_ell) / sigma2
+                     - (ell_invG_a + 1.0) / ell + ell_invG_b / (ell * ell)
+                     - (*grad)[0] * arma::dot(z % d_sqrt_spd_d_ell, phi_bar);
 
-        // d/d log_sigma:
-        // d log_lik / d log_sigma = -N + sum(resid^2) / sigma^2
-        (*grad)[3] = -static_cast<double>(N)
-                     + arma::dot(resid, resid) / sigma2;
+        // d/d sigma: likelihood -N/sigma + sum(resid^2)/sigma^3, Jeffreys
+        // prior -1/sigma.
+        (*grad)[3] = -static_cast<double>(N) / sigma
+                     + arma::dot(resid, resid) / (sigma2 * sigma)
+                     - 1.0 / sigma;
 
         // d/d z_m: lik part = sqrt_spd_m * sum_n resid_n * phi_{n,m} / sigma^2
         for (std::size_t m = 0; m < M; ++m) {
@@ -313,7 +353,8 @@ double joint_log_density(const arma::vec& theta_cat,
             for (std::size_t n = 0; n < N; ++n) {
                 phi_resid += resid[n] * phi_flat[n + m * N];
             }
-            (*grad)[4 + m] = sqrt_spd[m] * phi_resid / sigma2 - z[m];
+            (*grad)[4 + m] = sqrt_spd[m] * phi_resid / sigma2 - z[m]
+                             - (*grad)[0] * sqrt_spd[m] * phi_bar[m];
         }
     }
 
@@ -350,9 +391,10 @@ public:
     {
         const std::size_t N = y.n_elem;
         if (x.n_elem != N) {
-            throw std::invalid_argument("x and y must have the same length");
+            ai4b::stop("HSGPRegression: x has length %d and y has length %d; "
+                       "they must have the same length", (int)x.n_elem, (int)N);
         }
-        if (M < 1) throw std::invalid_argument("M must be >= 1");
+        if (M < 1) ai4b::stop("HSGPRegression: M must be >= 1 (got %d)", M);
 
         const std::size_t M_sz = static_cast<std::size_t>(M);
 
@@ -367,16 +409,6 @@ public:
             lambda[m] = w * w;
         }
 
-        // Basis matrix phi(N, M), col-major flattened.
-        arma::vec phi_flat(N * M_sz);
-        const double sqrt_inv_L = std::sqrt(1.0 / L);
-        for (std::size_t m = 0; m < M_sz; ++m) {
-            const double w = std::sqrt(lambda[m]);
-            for (std::size_t n = 0; n < N; ++n) {
-                phi_flat[n + m * N] = sqrt_inv_L * std::sin(w * (x[n] + L));
-            }
-        }
-
         // Prior hyperparameters set from data scale.
         const double y_sd      = arma::stddev(y);
         const double amp_prior_sd = (y_sd > 0.0) ? y_sd : 1.0;
@@ -384,10 +416,13 @@ public:
         const double ell_invG_a = 5.0;
         const double ell_invG_b = (x_range > 0.0) ? 0.25 * x_range : 1.0;
 
-        // shared_data
+        // shared_data. L and lambda are fixed at construction; the basis
+        // phi (N x M, col-major) is the "phi" refresher's value at x, L and
+        // lambda (hsgp_basis).
         impl_->data().set("y",            y);
         impl_->data().set("x",            x);
-        impl_->data().set("phi",     phi_flat);
+        impl_->data().set("phi",          hsgp_basis(x, L, lambda));
+        impl_->data().set("phi_bar",      hsgp_phi_bar(impl_->data().get("phi"), lambda.n_elem));
         impl_->data().set("lambda",       lambda);
         impl_->data().set("L",            arma::vec{L});
         impl_->data().set("M",            arma::vec{static_cast<double>(M_sz)});
@@ -396,45 +431,63 @@ public:
         impl_->data().set("ell_invG_a",   arma::vec{ell_invG_a});
         impl_->data().set("ell_invG_b",   arma::vec{ell_invG_b});
 
-        // Initial values (data-driven where possible, prior-mean otherwise):
+        // Initial values (data-driven where possible, prior-mean otherwise),
+        // on the natural scale:
         const double Intercept_init = arma::mean(y);
-        const double log_amp_init   = std::log(0.5 * amp_prior_sd);
-        const double log_ell_init   = std::log(ell_invG_b / (ell_invG_a - 1.0));
-        const double log_sigma_init = std::log(0.5 * amp_prior_sd);
+        const double amp_init       = 0.5 * amp_prior_sd;
+        const double ell_init       = ell_invG_b / (ell_invG_a - 1.0);
+        const double sigma_init     = 0.5 * amp_prior_sd;
         arma::vec z_init(M_sz, arma::fill::zeros);
 
         // Cache initial scalars in shared_data so get_history records them
         // with the right names. The joint block writes back the full
         // theta_cat under each sub-param name.
         impl_->data().set("Intercept", arma::vec{Intercept_init});
-        impl_->data().set("log_amp",   arma::vec{log_amp_init});
-        impl_->data().set("log_ell",   arma::vec{log_ell_init});
-        impl_->data().set("log_sigma", arma::vec{log_sigma_init});
+        impl_->data().set("Intercept_c", arma::vec{Intercept_init});   // f = 0 at z = 0
+        impl_->data().set("amp",       arma::vec{amp_init});
+        impl_->data().set("ell",       arma::vec{ell_init});
+        impl_->data().set("sigma",     arma::vec{sigma_init});
         impl_->data().set("z",         z_init);
 
         // ====================================================================
-        // ONE joint block: (Intercept, log_amp, log_ell, log_sigma, z[M]).
-        // Dense metric: Welford-pilot adapts the (amp, ell, z, Intercept)
-        // covariance during the FIRST step() call.
+        // ONE joint block: (Intercept, amp, ell, sigma, z[M]); amp, ell and
+        // sigma are POSITIVE slices. Dense metric: Welford-pilot adapts the
+        // (amp, ell, z, Intercept) covariance during the FIRST step() call.
         // ====================================================================
         joint_nuts_block_config cfg;
         cfg.name = "hsgp_joint";
-        cfg.sub_params.push_back({"Intercept", 1});
-        cfg.sub_params.push_back({"log_amp",   1});
-        cfg.sub_params.push_back({"log_ell",   1});
-        cfg.sub_params.push_back({"log_sigma", 1});
-        cfg.sub_params.push_back({"z",         M_sz});
+        // Sampling note: the block samples Intercept_c = Intercept + mean_n f(x_n)
+        // (Jacobian 1, the same posterior); Intercept and the near-constant first
+        // basis function form a ridge that Intercept_c removes.
+        cfg.sub_params.push_back({"Intercept_c", 1,  joint_constraint::REAL});
+        cfg.sub_params.push_back({"amp",       1,    joint_constraint::POSITIVE});
+        cfg.sub_params.push_back({"ell",       1,    joint_constraint::POSITIVE});
+        cfg.sub_params.push_back({"sigma",     1,    joint_constraint::POSITIVE});
+        cfg.sub_params.push_back({"z",         M_sz, joint_constraint::REAL});
 
         cfg.initial_cat = arma::vec(4 + M_sz);
         cfg.initial_cat[0] = Intercept_init;
-        cfg.initial_cat[1] = log_amp_init;
-        cfg.initial_cat[2] = log_ell_init;
-        cfg.initial_cat[3] = log_sigma_init;
+        cfg.initial_cat[1] = amp_init;
+        cfg.initial_cat[2] = ell_init;
+        cfg.initial_cat[3] = sigma_init;
         for (std::size_t m = 0; m < M_sz; ++m) cfg.initial_cat[4 + m] = 0.0;
 
         cfg.log_density_grad      = &joint_log_density;
-        cfg.use_dense_metric      = true;
-        cfg.n_warmup_first_call   = 1500;
+        const std::size_t d = 4 + M_sz;   // sum of the sub_param dims
+        // Sampling note: reduced-rank basis smoother -- amp and ell are
+        // correlated through the spectral density and amp with z through
+        // f = sqrt_spd(amp, ell) * z, so the sampler uses a full covariance
+        // metric from the first call.
+        cfg.use_dense_metric         = true;
+        cfg.dense_metric_pilot_iters = std::max<std::size_t>(2000, 100 * d);
+        cfg.dense_metric_adapt_iters = 2000;
+        cfg.n_warmup_first_call      = cfg.dense_metric_pilot_iters + 1000;
+        // Sampling note: the step-size adaptation targets acceptance 0.95
+        // instead of the default 0.55 (smaller steps, longer trajectories).
+        // On the @example data (16 seed sets, 4 chains, 1000 + 2000), max rank
+        // R-hat was >= 1.05 in 4 sets at 0.55 and 1 set at 0.95 when the block
+        // sampled Intercept, and in 0 sets at 0.95 with Intercept_c.
+        cfg.target_accept_rate       = 0.95;
 
         impl_->add_child(std::make_unique<joint_nuts_block>(std::move(cfg)));
 
@@ -447,27 +500,34 @@ public:
         // ---- Full predict-DAG: real posterior predictive ---------------
         // (Replaces the old stub predict_at that echoed the training y.)
         // Parameterization read verbatim from joint_log_density:
+        //   phi[n + m*N] = sqrt(1/L) sin(sqrt(lambda_m) (x_n + L)) (len N*M)
         //   sqrt_spd_m = sqrt( amp^2 * sqrt(2pi) * ell *
         //                      exp(-0.5 * ell^2 * lambda_m) )   (len M)
         //   f_n  = sum_m (sqrt_spd_m * z_m) * phi[n + m*N]       (len N)
         //   mu   = Intercept + f                                (len N)
-        //   y_rep ~ N(mu, exp(log_sigma)^2)                     (stoch)
+        //   y_rep ~ N(mu, sigma^2)                              (stoch)
         // sqrt_spd/f/mu kept current during sampling via
-        // declare_invalidates (order sqrt_spd -> f -> mu) so single-draw
-        // predict_at(list()) (empty changed-set) draws y_rep around the mu
-        // of the current state. History-mode predict_at replaces Intercept,
-        // log_amp, log_ell, log_sigma, z and phi per stored draw, and Pass 1
-        // recomputes sqrt_spd, f and mu from them.
+        // declare_invalidates (order sqrt_spd -> f -> mu); set_current
+        // recomputes phi after an x write and sqrt_spd, f and mu after every
+        // write that changes their inputs. predict_at installs x and the
+        // values of Intercept, amp, ell, sigma and z (the current state, or
+        // each stored draw), and Pass 1 recomputes phi, sqrt_spd, f and mu
+        // from them.
         impl_->data().set("sqrt_spd", arma::vec(M_sz, arma::fill::zeros));
         impl_->data().set("f",        arma::vec(N,    arma::fill::zeros));
         impl_->data().set("mu",       arma::vec(N,    arma::fill::zeros));
         impl_->data().set("y_rep",    arma::vec(N,    arma::fill::zeros));
 
         impl_->data().register_refresher(
+            "phi",
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                return hsgp_basis(d.get("x"), d.get("L")[0], d.get("lambda"));
+            });
+        impl_->data().register_refresher(
             "sqrt_spd",
             [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
-                const double amp = std::exp(d.get("log_amp")[0]);
-                const double ell = std::exp(d.get("log_ell")[0]);
+                const double amp = d.get("amp")[0];
+                const double ell = d.get("ell")[0];
                 const arma::vec& lam = d.get("lambda");
                 const double kSqrt2Pi = std::sqrt(2.0 * M_PI);
                 arma::vec ss(lam.n_elem);
@@ -477,6 +537,12 @@ public:
                     ss[m] = std::sqrt(sd_m);
                 }
                 return ss;
+            });
+        impl_->data().register_refresher(
+            "Intercept",
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                return arma::vec{d.get("Intercept_c")[0] -
+                                 arma::dot(d.get("sqrt_spd") % d.get("z"), d.get("phi_bar"))};
             });
         impl_->data().register_refresher(
             "f",
@@ -500,128 +566,221 @@ public:
                 return d.get("Intercept")[0] + d.get("f");
             });
         impl_->data().declare_invalidates("hsgp_joint",
-                                          {"sqrt_spd", "f", "mu"});
+                                          {"sqrt_spd", "Intercept", "f", "mu"});
+        // set_current recomputes sqrt_spd, Intercept, f and mu after every write
+        // that changes their inputs, also while hsgp_joint is frozen.
+        impl_->data().declare_refreshed_after_set_current({"sqrt_spd", "Intercept", "f", "mu"});
 
         impl_->data().register_stochastic_refresher(
             "y_rep",
             [](const AI4BayesCode::shared_data_t& d,
                std::mt19937_64& rng) {
                 const arma::vec& mu = d.get("mu");
-                const double sigma  = std::exp(d.get("log_sigma")[0]);
-                std::normal_distribution<double> nd(0.0, 1.0);
+                const double sigma  = d.get("sigma")[0];
+                std::normal_distribution<double> nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec yr(mu.n_elem);
                 for (std::size_t n = 0; n < mu.n_elem; ++n)
                     yr[n] = mu[n] + sigma * nd(rng);
                 return yr;
             });
 
-        // Predict DAG (full generative chain). "phi" is the
-        // PRECOMPUTED spectral basis at (new) x supplied R-side (Q3=A).
-        impl_->data().declare_data_input("phi");
-        impl_->data().declare_predict_edges("log_amp",  {"sqrt_spd"});
-        impl_->data().declare_predict_edges("log_ell",  {"sqrt_spd"});
-        impl_->data().declare_predict_edges("lambda",   {"sqrt_spd"});
-        impl_->data().declare_predict_edges("sqrt_spd", {"f"});
-        impl_->data().declare_predict_edges("z",        {"f"});
-        impl_->data().declare_predict_edges("phi", {"f"});
+        // Predict DAG (full generative chain). The data input is x; phi is
+        // its basis, recomputed by the "phi" refresher from x, L and lambda.
+        impl_->data().declare_data_input("x");
+        impl_->data().declare_predict_edges("x",        {"phi"});
+        impl_->data().declare_predict_edges("L",        {"phi"});
+        impl_->data().declare_predict_edges("lambda",   {"phi", "sqrt_spd"});
+        impl_->data().declare_predict_edges("amp",      {"sqrt_spd"});
+        impl_->data().declare_predict_edges("ell",      {"sqrt_spd"});
+        impl_->data().declare_predict_edges("sqrt_spd", {"f", "Intercept"});
+        impl_->data().declare_predict_edges("z",        {"f", "Intercept"});
+        impl_->data().declare_predict_edges("Intercept_c", {"Intercept"});
+        impl_->data().declare_predict_edges("phi_bar",  {"Intercept"});
+        impl_->data().declare_predict_edges("phi",      {"f"});
         impl_->data().declare_predict_edges("f",        {"mu"});
         impl_->data().declare_predict_edges("Intercept",{"mu"});
         impl_->data().declare_predict_edges("mu",       {"y_rep"});
-        impl_->data().declare_predict_edges("log_sigma",{"y_rep"});
+        impl_->data().declare_predict_edges("sigma",    {"y_rep"});
 
         // Generative-DAG context: amp ~ Half-Normal(0, amp_prior_sd);
-        // ell^2 ~ InverseGamma(ell_invG_a, ell_invG_b). amp=exp(log_amp),
-        // ell=exp(log_ell) -> prior parents on the log params. Intercept
-        // ~ N(0,10) and Jeffreys sigma are hardcoded (no slot).
-        impl_->data().declare_context_edges("amp_prior_sd", {"log_amp"});
-        impl_->data().declare_context_edges("ell_invG_a",   {"log_ell"});
-        impl_->data().declare_context_edges("ell_invG_b",   {"log_ell"});
+        // ell ~ InverseGamma(ell_invG_a, ell_invG_b). Intercept ~ N(0,10)
+        // and Jeffreys sigma are hardcoded (no slot).
+        impl_->data().declare_context_edges("amp_prior_sd", {"amp"});
+        impl_->data().declare_context_edges("ell_invG_a",   {"ell"});
+        impl_->data().declare_context_edges("ell_invG_b",   {"ell"});
 
-        // sqrt_spd, f and mu of the initial state, so predict_at before the
-        // first sweep draws y_rep around mu.
+        // phi, sqrt_spd, f and mu of the initial state, so predict_at before
+        // the first sweep draws y_rep around mu.
         impl_->data().refresh_all();
 
+        N_ = N;
         if (keep_history_) impl_->set_keep_history(true);
     }
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) throw std::runtime_error("n_steps must be >= 0");
+        if (n_steps < 0)
+            ai4b::stop("HSGPRegression::step: n_steps must be >= 0 (got %d)", n_steps);
+        // x written alone with a new N: y must follow with the same N.
+        const std::size_t N_x = impl_->data().get("x").n_elem;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        if (N_x != N_y)
+            ai4b::stop("HSGPRegression::step: x has length %d and y has length "
+                       "%d; write the other key with the same N first",
+                       (int)N_x, (int)N_y);
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
     AI4BayesCode::state_map get_current() const {
         AI4BayesCode::state_map out;
-        out["Intercept"] = impl_->data().get("Intercept");
-        out["log_amp"]   = impl_->data().get("log_amp");
-        out["log_ell"]   = impl_->data().get("log_ell");
-        out["log_sigma"] = impl_->data().get("log_sigma");
+        out["Intercept"] = impl_->data().get("Intercept");     // derived
+        out["Intercept_c"] = impl_->data().get("Intercept_c");
+        out["amp"]       = impl_->data().get("amp");
+        out["ell"]       = impl_->data().get("ell");
+        out["sigma"]     = impl_->data().get("sigma");
         out["z"]         = impl_->data().get("z");
-        // Convenience: also expose natural-scale scalars.
-        const double a = std::exp(impl_->data().get("log_amp")[0]);
-        const double e = std::exp(impl_->data().get("log_ell")[0]);
-        const double s = std::exp(impl_->data().get("log_sigma")[0]);
-        out["amp"]   = arma::vec{a};
-        out["ell"]   = arma::vec{e};
-        out["sigma"] = arma::vec{s};
         return out;
     }
 
+    // get_current(true): get_current() plus the DATA keys y and x (length N
+    // each), the values last passed to the constructor or set_current.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["y"] = impl_->data().get("y");
+            out["x"] = impl_->data().get("x");
+        }
+        return out;
+    }
+
+    // set_current(params): the parameters Intercept, amp, ell, sigma (> 0)
+    // and z (length M) are the state of the joint block; they are loaded into
+    // the block, and the next sweep starts from them. The DATA keys are y and
+    // x (length N each; |x| < L, the basis domain fixed at construction); an
+    // x write recomputes phi, then f and mu. N is
+    // dynamic: x may be written alone with a new N (y_rep is resized and the
+    // stored draws are discarded), and y afterwards with that N; step()
+    // raises while their lengths differ. Any other key is ignored with one
+    // warning. Every key is checked before anything is written, so a call
+    // that raises changes nothing; no history row is appended.
     void set_current(const AI4BayesCode::state_map& params) {
-        // Intercept, log_amp, log_ell, log_sigma and z are the state of the
-        // joint block, so they are loaded into the block and the next sweep
-        // starts from them. Their lengths are checked before anything is
-        // written. Every other key is written to the shared data.
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("HSGPRegression::set_current", params,
+            {"Intercept_c", "amp", "ell", "sigma", "z",  // parameters
+             "Intercept",                                // derived, written via Intercept_c
+             "y", "x"});                                // DATA, constructor names
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
-        arma::vec cat = jblk.current();   // [Intercept, log_amp, log_ell, log_sigma, z]
+        const std::size_t M = impl_->data().get("lambda").n_elem;
+        const auto end  = params.end();
+        const auto it_y = params.find("y"), it_x = params.find("x");
+
+        // 2. Validate every key; nothing is written before this block ends.
+        arma::vec cat = jblk.current();   // [Intercept_c, amp, ell, sigma, z], natural scale
         bool touched = false;
-        auto load = [&](const std::string& k, std::size_t off, std::size_t len) {
+        auto load = [&](const char* k, std::size_t off, std::size_t len, bool positive) {
             auto it = params.find(k);
-            if (it == params.end()) return;
+            if (it == end) return;
             if (it->second.n_elem != len)
-                throw std::runtime_error("HSGPRegression::set_current: " +
-                    k + " must have length " + std::to_string(len));
+                ai4b::stop("HSGPRegression::set_current: %s has length %d, expected %d",
+                           k, (int)it->second.n_elem, (int)len);
+            for (std::size_t j = 0; j < len; ++j) {
+                const double v = it->second[j];
+                if (!std::isfinite(v) || (positive && !(v > 0.0)))
+                    ai4b::stop("HSGPRegression::set_current: %s[%d] = %g; %s must be "
+                               "finite%s", k, (int)j, v, k, positive ? " and > 0" : "");
+            }
             cat.subvec(off, off + len - 1) = it->second;
             touched = true;
         };
-        load("Intercept", 0, 1);
-        load("log_amp",   1, 1);
-        load("log_ell",   2, 1);
-        load("log_sigma", 3, 1);
-        load("z",         4, cat.n_elem - 4);
-        for (const auto& [k, v] : params) {
-            if (k == "amp" || k == "ell" || k == "sigma" || k == "Intercept" ||
-                k == "log_amp" || k == "log_ell" || k == "log_sigma" ||
-                k == "z") continue;
-            impl_->data().set(k, v);
+        load("Intercept_c", 0, 1, false);
+        load("amp",       1, 1, true);
+        load("ell",       2, 1, true);
+        load("sigma",     3, 1, true);
+        load("z",         4, M, false);
+        std::size_t N_new = N_;
+        if (it_x != end) {
+            if (it_x->second.n_elem == 0 || !it_x->second.is_finite())
+                ai4b::stop("HSGPRegression::set_current: x has %d values; x must "
+                           "hold at least one value, all finite",
+                           (int)it_x->second.n_elem);
+            const double L = impl_->data().get("L")[0];
+            const double x_max = arma::max(arma::abs(it_x->second));
+            if (x_max >= L)
+                ai4b::stop("HSGPRegression::set_current: max |x| = %g is not inside "
+                           "the basis domain (-L, L), L = %g fixed at construction; "
+                           "construct a new model for these inputs", x_max, L);
+            N_new = it_x->second.n_elem;
         }
-        if (touched) jblk.set_current(cat);
-        // Writes the block's sub-parameters to the shared data and recomputes
-        // sqrt_spd, f and mu from them and the current phi and lambda.
-        impl_->sync_child(0);
+        if (it_y != end && (it_y->second.n_elem != N_new || !it_y->second.is_finite()))
+            ai4b::stop("HSGPRegression::set_current: y has length %d, N = %d (x %s); "
+                       "y must have length N, all values finite",
+                       (int)it_y->second.n_elem, (int)N_new,
+                       it_x != end ? "in this call" : "currently stored");
+        // A POSITIVE slice passes through log and exp in
+        // joint_nuts_block::set_current, so values equal bit for bit to the
+        // block's current ones are not loaded again.
+        // Intercept = Intercept_c - mean_n f(x_n) is written through Intercept_c
+        // when Intercept_c is not given in the same call.
+        const auto it_I = params.find("Intercept");
+        if (it_I != end && params.find("Intercept_c") == end) {
+            if (it_I->second.n_elem != 1 || !std::isfinite(it_I->second[0]))
+                ai4b::stop("HSGPRegression::set_current: Intercept must be one finite value");
+            const arma::vec& lam = impl_->data().get("lambda");
+            const arma::vec phi_bar = (it_x != end)
+                ? hsgp_phi_bar(hsgp_basis(it_x->second, impl_->data().get("L")[0], lam), M)
+                : arma::vec(impl_->data().get("phi_bar"));
+            cat[0] = it_I->second[0] +
+                     arma::dot(hsgp_sqrt_spd(cat[1], cat[2], lam) % cat.subvec(4, 4 + M - 1), phi_bar);
+            touched = true;
+        }
+        const bool load_block = touched && !same_bits_(cat, jblk.current());
+
+        // 3. Write every copy step() uses, then refresh the derived keys.
+        if (it_x != end) {
+            impl_->data().set("x", it_x->second);
+            impl_->data().refresh_key("phi");
+            impl_->data().set("phi_bar", hsgp_phi_bar(impl_->data().get("phi"), M));
+            if (N_new != N_) {
+                impl_->data().set("y_rep", arma::vec(N_new, arma::fill::zeros));
+                impl_->data().set("N", arma::vec{static_cast<double>(N_new)});
+                N_ = N_new;
+                // Draws of another N are discarded: the mixin's clear_history().
+                if (keep_history_) clear_history();
+            }
+        }
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        if (load_block) {
+            jblk.set_current(cat);
+            // Writes the block's sub-parameters to the shared data and
+            // recomputes sqrt_spd, f and mu from them, phi and lambda.
+            impl_->sync_child(0);
+        } else if (it_x != end) {
+            impl_->data().refresh_derived_for("hsgp_joint");   // f, mu at the new phi
+        }
     }
 
     // Posterior predictive through the predict DAG declared in the
-    // constructor. new_data is empty or holds "phi", the spectral basis
-    // evaluated at new x with the training L and lambda, as N_new*M values:
-    // the column-major vectorisation of the N_new x M basis (R also accepts
-    // the matrix itself). Every output key is a matrix with one row per draw.
+    // constructor. new_data is empty or holds "x", the new inputs (N_new
+    // finite values, |x| < L, the basis domain fixed at construction); every
+    // other key -- also "phi", the data input of earlier
+    // versions -- is ignored with one warning. phi is the basis at x with
+    // the training L and lambda. Every output key is a matrix with one row
+    // per draw.
     //
     //   History mode (keep_history TRUE, last_draw_only FALSE): for each
-    //   stored draw d, the values of Intercept, log_amp, log_ell, log_sigma
-    //   and z in row d of get_history(), and phi (new_data's, else the
-    //   training phi), are passed to impl_->predict_at, which computes
+    //   stored draw d, x (new_data's, else the training x) and the values of
+    //   Intercept, amp, ell, sigma and z in row d of get_history() are passed
+    //   to impl_->predict_at, which computes
+    //       phi = basis(x),
     //       sqrt_spd_m = sqrt(amp_d^2 sqrt(2 pi) ell_d exp(-ell_d^2 lambda_m / 2)),
     //       f = phi (sqrt_spd % z_d),  mu = Intercept_d + f,
-    //       y_rep ~ N(mu, exp(log_sigma_d)^2)   (one draw from predict_rng_),
-    //   with amp_d = exp(log_amp_d), ell_d = exp(log_ell_d).
-    //   Returns sqrt_spd (n_draws x M) and f, mu and y_rep, each
-    //   n_draws x N.
+    //       y_rep ~ N(mu, sigma_d^2)   (one draw from predict_rng_).
+    //   Returns phi (n_draws x N*M), sqrt_spd (n_draws x M) and f, mu and
+    //   y_rep, each n_draws x N.
     //
-    //   Single-draw path (last_draw_only TRUE, or keep_history FALSE): one
-    //   impl_->predict_at call at the current state with phi (new_data's,
-    //   else the training phi), each key one row: f, mu and y_rep at that
-    //   phi, and sqrt_spd of the current state.
+    //   Single-draw path (last_draw_only TRUE, or keep_history FALSE): the
+    //   same impl_->predict_at call with the values of the current state;
+    //   each key one row.
     /// predict_at(new_data) = predict_at(new_data, last_draw_only = false).
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data) const {
@@ -633,100 +792,86 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("HSGPRegression::predict_at", new_data, inputs);
 
-        bool has_phi = false;
-        auto it = new_data.find("phi");
-        if (it != new_data.end()) {
-            const arma::vec& pf = it->second;
-            const std::size_t M = impl_->data().get("sqrt_spd").n_elem;
-            if (pf.n_elem == 0 || pf.n_elem % M != 0) {
-                throw std::runtime_error(
-                    "HSGPRegression::predict_at: phi length " +
-                    std::to_string(pf.n_elem) +
-                    " is not a positive multiple of M = " +
-                    std::to_string(M) +
-                    " (pass vectorise(Phi_new), N_new*M col-major).");
-            }
-            has_phi = true;
-            // A key next to phi that is not a declared data input is ignored,
-            // with a warning that names it (1.1.2 ignored it).
-            ai4b::warn_ignored_predict_keys("HSGPRegression::predict_at", new_data,
-                                            impl_->data().valid_predict_inputs());
-        } else {
-            for (const auto& kv : new_data) {
-                throw std::runtime_error(
-                    "HSGPRegression::predict_at: unknown key '" +
-                    kv.first + "'. Valid: 'phi' (or empty).");
-            }
-        }
+        // Data input x: the supplied value, else the training value. An
+        // ignored key is not copied into data_in.
+        block_context data_in;
+        data_in["x"] = impl_->data().get("x");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        if (data_in["x"].n_elem == 0 || !data_in["x"].is_finite())
+            ai4b::stop("HSGPRegression::predict_at: x has %d values; x must "
+                       "hold at least one value, all finite",
+                       (int)data_in["x"].n_elem);
+        const double L = impl_->data().get("L")[0];
+        const double x_max = arma::max(arma::abs(data_in["x"]));
+        if (x_max >= L)
+            ai4b::stop("HSGPRegression::predict_at: max |x| = %g is not inside "
+                       "the basis domain (-L, L), L = %g fixed at construction",
+                       x_max, L);
 
+        // The sampled keys a refresher uses, installed per draw.
+        static const char* const kParams[] = {"Intercept_c", "amp", "ell", "sigma", "z"};
         AI4BayesCode::history_map out;
 
-        if (!use_history) {
-            block_context replaced;
-            replaced["phi"] = has_phi ? it->second : impl_->data().get("phi");
-            block_context r = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : r) out.emplace(kv.first, arma::mat(kv.second.t()));
-            // sqrt_spd depends on log_amp, log_ell and lambda only, so the
-            // walk above does not reach it; it is a node of the predict DAG
-            // and is returned at the current state.
-            if (!out.count("sqrt_spd"))
-                out.emplace("sqrt_spd", arma::mat(impl_->data().get("sqrt_spd").t()));
+        if (!use_history) {                            // one row, current state
+            block_context replaced = data_in;
+            for (const char* k : kParams) replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode. Intercept, log_amp, log_ell, log_sigma and z are
-        // sub-parameters of the joint block and declared sources of the
-        // predict DAG, so impl_->predict_at accepts them as replaced values.
-        // phi is passed for every draw: f is recomputed only when each of its
-        // parents is available, and a data input is available only when it is
-        // in the replaced set. Without phi, f would equal its value at the
-        // current state and mu would be computed from that f.
+        // History mode. Intercept, amp, ell, sigma and z are sub-parameters
+        // of the joint block and declared sources of the predict DAG, so
+        // impl_->predict_at accepts them as replaced values; x is passed for
+        // every draw, so phi, f and mu are recomputed at it.
         const AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& Intercept_h = hist.at("Intercept");   // n_draws x 1
-        const arma::mat& log_amp_h   = hist.at("log_amp");     // n_draws x 1
-        const arma::mat& log_ell_h   = hist.at("log_ell");     // n_draws x 1
-        const arma::mat& log_sigma_h = hist.at("log_sigma");   // n_draws x 1
-        const arma::mat& z_h         = hist.at("z");           // n_draws x M
-        const std::size_t n_draws = Intercept_h.n_rows;
-        if (log_amp_h.n_rows != n_draws || log_ell_h.n_rows != n_draws ||
-            log_sigma_h.n_rows != n_draws || z_h.n_rows != n_draws) {
-            throw std::runtime_error(
-                "HSGPRegression::predict_at: the stored draws of Intercept, "
-                "log_amp, log_ell, log_sigma and z differ in number.");
+        const arma::uword n_draws = hist.at("Intercept_c").n_rows;
+        for (const char* k : kParams)
+            if (hist.at(k).n_rows != n_draws)
+                ai4b::stop("HSGPRegression::predict_at: the stored draws of "
+                           "Intercept_c, amp, ell, sigma and z differ in number");
+        for (arma::uword d = 0; d < n_draws; ++d) {    // one row per stored draw
+            block_context replaced = data_in;
+            for (const char* k : kParams) replaced[k] = hist.at(k).row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
-
-        block_context replaced;
-        replaced["phi"] = has_phi ? it->second : impl_->data().get("phi");
-        const std::size_t N_pred = replaced["phi"].n_elem / z_h.n_cols;
-        arma::mat f_out(n_draws, N_pred), mu_out(n_draws, N_pred),
-                  yrep_out(n_draws, N_pred), spd_out(n_draws, z_h.n_cols);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            replaced["Intercept"] = Intercept_h.row(d).t();
-            replaced["log_amp"]   = log_amp_h.row(d).t();
-            replaced["log_ell"]   = log_ell_h.row(d).t();
-            replaced["log_sigma"] = log_sigma_h.row(d).t();
-            replaced["z"]         = z_h.row(d).t();
-            const block_context r = impl_->predict_at(replaced, predict_rng_);
-            spd_out.row(d)  = r.at("sqrt_spd").t();
-            f_out.row(d)    = r.at("f").t();
-            mu_out.row(d)   = r.at("mu").t();
-            yrep_out.row(d) = r.at("y_rep").t();
-        }
-        out.emplace("sqrt_spd", std::move(spd_out));
-        out.emplace("f",     std::move(f_out));
-        out.emplace("mu",    std::move(mu_out));
-        out.emplace("y_rep", std::move(yrep_out));
         return out;
     }
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
-    AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
+    // get_history(): the block's draws (Intercept_c, amp, ell, sigma, z) plus
+    // Intercept = Intercept_c - mean_n f(x_n) per draw, at the training x.
+    AI4BayesCode::history_map get_history() const {
+        AI4BayesCode::history_map h = impl_->get_history();
+        const auto ic = h.find("Intercept_c");
+        if (ic != h.end()) {
+            const arma::mat& amp = h.at("amp");
+            const arma::mat& ell = h.at("ell");
+            const arma::mat& z   = h.at("z");
+            const arma::vec& lam = impl_->data().get("lambda");
+            const arma::vec& phi_bar = impl_->data().get("phi_bar");
+            arma::mat I(ic->second.n_rows, 1);
+            for (arma::uword d = 0; d < I.n_rows; ++d)
+                I(d, 0) = ic->second(d, 0) - arma::dot(
+                    hsgp_sqrt_spd(amp(d, 0), ell(d, 0), lam) % arma::vec(z.row(d).t()), phi_bar);
+            h["Intercept"] = I;
+        }
+        return h;
+    }
 
-    /// 7th R-level method: re-tune NUTS metric (mass matrix + step size +
-    /// dual averaging) without advancing chain state. Available because
+    /// 7th R-level method: re-tune the NUTS step size (dual averaging; the
+    /// mass matrix is kept) without advancing chain state. Available because
     /// the composite contains NUTS-family children. See system_design.md
-    /// Sec.13 NUTS-family + validator.md Sec.24.
+    /// Sec.13 NUTS-family + validator.md Sec.23.
     // FORK MARKER (2026-07-26 restore) [target_accept API expose, default=0.55]
     // 4-arg CORE + 3-arg backward-compat forwarder. Rcpp modules ignore
     // C++ default args so both arities are also exposed as separate
@@ -749,11 +894,19 @@ public:
 
 
 private:
+    // Equal length and equal bits (memcmp), so -0.0 differs from 0.0.
+    static bool same_bits_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem &&
+               (a.n_elem == 0 ||
+                std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+    }
+
     std::mt19937_64 rng_;
     mutable std::mt19937_64 predict_rng_;   // predict_at() const advances it
     mutable std::mt19937_64 readapt_rng_; // readapt_NUTS() advances it (7th method)
     std::unique_ptr<composite_block> impl_;
     bool keep_history_ = false;
+    std::size_t N_ = 0;                   // current N = length of x (and y)
 };
 
 // ============================================================================
@@ -765,18 +918,32 @@ RCPP_MODULE(HSGPRegression_module) {
     Rcpp::class_<HSGPRegression>("HSGPRegression")
         .constructor<arma::vec, arma::vec, int, int, bool>(
             "1-D Hilbert-space GP regression (canonical reduced-rank GP).\n"
-            "Args: y (N), x (N), M (basis count, e.g. 25), seed, keep_history.")
+            "Args: y (N), x (N), M (basis count, default 30), rng_seed, keep_history.")
         .method("step", (void (HSGPRegression::*)())    &HSGPRegression::step, "Run one sweep.")
         .method("step", (void (HSGPRegression::*)(int)) &HSGPRegression::step, "Run n sweeps.")
-        .method("get_current", &HSGPRegression::get_current)
-        .method("set_current", &HSGPRegression::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(HSGPRegression)
+        .method("set_current", &HSGPRegression::set_current,
+                "set_current(params): any subset of these keys. Parameters (loaded "
+                "into the joint block, natural scale): Intercept_c (Intercept + mean f at the training x), amp (> 0), ell (> 0), "
+                "sigma (> 0), z (length M). DATA (constructor names): y and x, plain "
+                "vectors of length N, with |x| < L (the basis domain, L = 1.5 max |x| "
+                "of the constructor's x, or 1 if that is 0; else an error); an x write "
+                "recomputes phi, f and mu with the L and lambda fixed at construction. "
+                "N is dynamic and x leads: x may be "
+                "written alone with a new N (y_rep is resized and the stored draws are "
+                "discarded), then y with that N; step() raises while their lengths "
+                "differ. No read-only keys; M and the prior hyperparameters are fixed "
+                "at construction. Any other key is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (HSGPRegression::*)(const AI4BayesCode::state_map&) const)
                     &HSGPRegression::predict_at,
-                "predict_at(new_data), new_data = list() or list(phi = <N_new x M basis>): "
-                "f, mu and y_rep with one row per stored draw (keep_history = TRUE; "
-                "predict_at(list()) at the training phi), or one row from the current "
-                "state (keep_history = FALSE; predict_at(list()) returns y_rep only).")
+                "predict_at(new_data), new_data = list() or list(x = <N_new inputs>): "
+                "phi (the basis at x, N_new*M values), sqrt_spd, Intercept, f, mu and y_rep, one row "
+                "per stored draw (keep_history = TRUE) or one row from the current state "
+                "(keep_history = FALSE); list() predicts at the training x. x must be "
+                "finite with |x| < L (the basis domain fixed at construction), else an "
+                "error. Any other key, also phi (the data input of earlier versions), "
+                "is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (HSGPRegression::*)(const AI4BayesCode::state_map&, bool) const)
                     &HSGPRegression::predict_at,
@@ -803,25 +970,35 @@ PYBIND11_MODULE(HSGPRegression, m) {
         .def("step", (void (HSGPRegression::*)())    &HSGPRegression::step, "Run one sweep.")
         .def("step", (void (HSGPRegression::*)(int)) &HSGPRegression::step,
              pybind11::arg("n_steps"))
-        .def("get_current", &HSGPRegression::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(HSGPRegression)
         .def("set_current", &HSGPRegression::set_current,
-             pybind11::arg("params"))
+             pybind11::arg("params"),
+             "set_current(params): any subset of these keys. Parameters (loaded "
+             "into the joint block, natural scale): Intercept_c (Intercept + mean f at the training x), amp (> 0), ell (> 0), "
+             "sigma (> 0), z (length M). DATA (constructor names): y and x, 1-D "
+             "arrays of length N, with |x| < L (the basis domain, L = 1.5 max |x| of "
+             "the constructor's x, or 1 if that is 0; else an error); an x write "
+             "recomputes phi, f and mu with the L and lambda fixed at construction. "
+             "N is dynamic and x leads: x may be "
+             "written alone with a new N (y_rep is resized and the stored draws are "
+             "discarded), then y with that N; step() raises while their lengths "
+             "differ. No read-only keys; M and the prior hyperparameters are fixed "
+             "at construction. Any other key is ignored with one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (HSGPRegression::*)(const AI4BayesCode::state_map&, bool) const)
                  &HSGPRegression::predict_at,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
              "predict_at(new_data, last_draw_only=False), new_data = {} or "
-             "{'phi': vectorise(Phi_new)} (N_new*M values, column-major): f, mu and "
-             "y_rep with one row per stored draw (keep_history=True and "
-             "last_draw_only=False; {} at the training phi), else one row from the "
-             "current state ({} returns y_rep only).")
+             "{'x': <N_new inputs>}: phi (the basis at x, N_new*M values), sqrt_spd, "
+             "f, mu and y_rep, one row per stored draw (keep_history=True and "
+             "last_draw_only=False), else one row from the current state; {} "
+             "predicts at the training x. x must be finite with |x| < L (the basis "
+             "domain fixed at construction), else an error. Any other key, also "
+             "'phi' (the data input of earlier versions), is ignored with one warning.")
         .def("get_dag",     &HSGPRegression::get_dag)
         .def("get_history", &HSGPRegression::get_history)
-        .def("readapt_NUTS", (void (HSGPRegression::*)(int, bool, int, double)) &HSGPRegression::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(HSGPRegression)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(HSGPRegression);
 }
 #endif
@@ -852,8 +1029,8 @@ int main() {
     auto g_true = [](double x) { return 1.5 * std::sin(2.0 * x) + 0.3 * x; };
 
     std::mt19937_64 sim_rng(20240601ULL);
-    std::uniform_real_distribution<double> x_gen(-3.0, 3.0);
-    std::normal_distribution<double>       noise(0.0, sigma_true);
+    std::uniform_real_distribution<double> x_gen(-3.0, 3.0);       // U(-3, 3); E[X] = 0
+    std::normal_distribution<double>       noise(0.0, sigma_true); // N(mean 0, SD sigma_true), SD not variance; E[X] = 0
 
     arma::vec x(N), y(N), g(N);
     for (std::size_t n = 0; n < N; ++n) {

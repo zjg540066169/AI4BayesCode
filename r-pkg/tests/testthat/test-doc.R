@@ -134,3 +134,35 @@ test_that("the Methods list covers clear_history and the macro-bound methods", {
         has(card_methods(x), "clear_history"), logical(1))]
     expect_equal(without, character(0))
 })
+
+test_that("a source bound with AI4BAYESCODE_BIND_GET_CURRENT lists get_current", {
+    card_methods <- function(f) {
+        out <- utils::capture.output(invisible(ai4bayescode_doc(f)))
+        i <- which(out == "Methods:"); j <- which(out == "Example:")
+        out[(i + 1L):(if (length(j)) j[1L] - 1L else length(out))]
+    }
+    src <- c(
+        "//  K.cpp -- m",
+        "// [[Rcpp::depends(RcppArmadillo)]]",
+        "#include <RcppArmadillo.h>",
+        "class K {",
+        "public:",
+        "    K(const arma::vec& y) {}",
+        "    void step(int n) {}",
+        "};",
+        "RCPP_MODULE(K_module){ Rcpp::class_<K>(\"K\").constructor<arma::vec>()",
+        "    .method(\"step\", &K::step)",
+        "    AI4BAYESCODE_BIND_GET_CURRENT(K)",
+        "    AI4BAYESCODE_BIND_KERNEL_CONTROL(K); }")
+    f <- tempfile(fileext = ".cpp"); on.exit(unlink(f), add = TRUE)
+    writeLines(src, f)
+    m <- card_methods(f)
+    expect_true(any(startsWith(m, "  $get_current(")))
+    expect_true(any(grepl("get_current(TRUE)", m, fixed = TRUE)))   # canonical line
+
+    # The macro name in a comment registers nothing.
+    g <- tempfile(fileext = ".cpp"); on.exit(unlink(g), add = TRUE)
+    writeLines(sub("    AI4BAYESCODE_BIND_GET_CURRENT", "    // AI4BAYESCODE_BIND_GET_CURRENT",
+                   src, fixed = TRUE), g)
+    expect_false(any(startsWith(card_methods(g), "  $get_current(")))
+})

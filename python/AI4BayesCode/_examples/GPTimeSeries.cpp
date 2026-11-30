@@ -45,6 +45,12 @@
 // celerite_gp_block is placed LAST in the composite's Gibbs order, so
 // celerite_logp is the log marginal likelihood at the post-sweep state.
 //
+// The training times t may come in any order. The celerite solver requires
+// ascending times, so the slice blocks and the celerite block compute the
+// likelihood from the pairs (t_i, y_i) sorted by t (stable for tied times),
+// stored under the shared keys t_sorted and y_sorted; the likelihood does
+// not depend on the order of the pairs.
+//
 // POSTERIOR PREDICTIVE (predict_at). t* is the "t" of new_data, or the
 // training t when new_data is empty. Given y and hyperparameters
 // (amp, tau, sigma), f(t*) is Gaussian with mean m and covariance C,
@@ -76,7 +82,10 @@
 // distribution given f(s_{k+1}) and the observations at s_0, ..., s_k. The
 // standard normal draws come from predict_rng_, for each stored draw in the
 // order: one per node from s_last down to s_first, then e_1, ..., e_{N*} in
-// the order of t*.
+// the order of t*, from a normal distribution reset at the start of each
+// stored draw. predict_at computes each row with composite_block::predict_at
+// from the refreshers of the predict DAG (a_real, c_real, obs_diag, f_mean,
+// f_sd, f_star, y_rep), with the row's amp, tau and sigma installed.
 //
 // COST per stored draw: O(N + N*) time and memory; sorting t* adds
 // O(N* log N*) once per call.
@@ -96,14 +105,14 @@
 //   t_test <- (N:(N + 4)) * dt                              # 5 times after the data
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(GPTimeSeries, t, y, seed, TRUE),
+//       function(seed) new(GPTimeSeries, t = t, y = y, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(t = t_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(GPTimeSeries, t, y, 7L, TRUE)  # t, y, rng_seed, keep_history=TRUE
+//   m <- new(GPTimeSeries, t = t, y = y, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())      # amp / tau / sigma / logp
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -120,14 +129,14 @@
 //   Mod = AI4BayesCode.example("GPTimeSeries")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GPTimeSeries(t, y, seed, True),
+//       lambda seed: Mod.GPTimeSeries(t=t, y=y, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"t": t_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GPTimeSeries(t, y, 7, True)                 # t, y, rng_seed, keep_history
+//   m = Mod.GPTimeSeries(t=t, y=y, rng_seed=7, keep_history=True)
 //   m.step(2500); print(m.get_current())               # dict: amp / tau / sigma / logp
 // @example:end
 
@@ -243,8 +252,8 @@ double amp_slice_log_density(const arma::vec& amp_unc,
             const double s = ctx.at("amp_prior_sd")[0];
             const double lp_prior = -0.5 * a * a / (s * s);
 
-            const arma::vec& t_vec    = ctx.at("t");
-            const arma::vec& y_vec    = ctx.at("y");
+            const arma::vec& t_vec    = ctx.at("t_sorted");
+            const arma::vec& y_vec    = ctx.at("y_sorted");
             const arma::vec& c_real   = ctx.at("c_real");
             const arma::vec& obs_diag = ctx.at("obs_diag");
             const arma::vec a_real_prop{a * a};
@@ -267,8 +276,8 @@ double tau_slice_log_density(const arma::vec& tau_unc,
             const double lp_prior =
                 -(shape + 1.0) * std::log(tau) - scale / tau;
 
-            const arma::vec& t_vec    = ctx.at("t");
-            const arma::vec& y_vec    = ctx.at("y");
+            const arma::vec& t_vec    = ctx.at("t_sorted");
+            const arma::vec& y_vec    = ctx.at("y_sorted");
             const arma::vec& a_real   = ctx.at("a_real");
             const arma::vec& obs_diag = ctx.at("obs_diag");
             const arma::vec c_real_prop{1.0 / std::max(tau, 1e-10)};
@@ -293,8 +302,8 @@ double sigma_slice_log_density(const arma::vec& sigma_unc,
             const double sig = sigma_nat[0];
             const double lp_prior = -std::log(sig);  // Jeffreys
 
-            const arma::vec& t_vec  = ctx.at("t");
-            const arma::vec& y_vec  = ctx.at("y");
+            const arma::vec& t_vec  = ctx.at("t_sorted");
+            const arma::vec& y_vec  = ctx.at("y_sorted");
             const arma::vec& a_real = ctx.at("a_real");
             const arma::vec& c_real = ctx.at("c_real");
             const arma::vec obs_diag_prop{sig * sig};
@@ -437,31 +446,20 @@ void ou_sample(const ou_nodes& g, ou_work& w,
                + std::sqrt(w.Pc[k]) * nd(rng);
 }
 
-// One row of the predict_at output at the output times of g: f_mean = m,
-// f_sd = sqrt(diag C), f_star = a draw from N(m, C) and
-// y_rep = f_star + sigma * e, for kernel variance a, rate c, noise variance
-// r of the training observations and noise sd sigma of y_rep. Normal draws:
-// those of ou_sample, then e_1, ..., e_n in the order of the output times.
-void ou_predict(const ou_nodes& g, const arma::vec& y, double a, double c,
-                double r, double sigma, ou_work& w,
-                std::normal_distribution<double>& nd, std::mt19937_64& rng,
-                arma::vec& f_mean, arma::vec& f_sd, arma::vec& f_star,
-                arma::vec& y_rep) {
-    const std::size_t n = g.node_of.size();
-    f_mean.set_size(n);
-    f_sd.set_size(n);
-    f_star.set_size(n);
-    y_rep.set_size(n);
-    if (n == 0) return;
-    ou_smooth(g, y, a, c, r, w);
-    ou_sample(g, w, nd, rng);
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::size_t k = g.node_of[i];
-        f_mean[i] = w.ms[k];
-        f_sd[i]   = std::sqrt(w.Ps[k]);
-        f_star[i] = w.x[k];
-    }
-    for (std::size_t i = 0; i < n; ++i) y_rep[i] = f_star[i] + sigma * nd(rng);
+// The training pairs (t_i, y_i) in the order of increasing t, stable for
+// tied times (GPTimeSeries::load_training_ writes them).
+struct training_pairs {
+    arma::vec t, y;
+};
+
+// The indices 0, ..., n - 1 of the times t in the order of increasing time;
+// tied times keep their order. Every time is finite.
+std::vector<std::size_t> time_order(const arma::vec& t) {
+    std::vector<std::size_t> ord(t.n_elem);
+    std::iota(ord.begin(), ord.end(), std::size_t{0});
+    std::stable_sort(ord.begin(), ord.end(),
+                     [&t](std::size_t p, std::size_t q) { return t[p] < t[q]; });
+    return ord;
 }
 
 // The single element of a length-1 shared-data key (a_real, c_real,
@@ -495,7 +493,8 @@ public:
                    : std::mt19937_64{static_cast<std::uint64_t>(rng_seed)
                                      ^ 0x9E3779B97F4A7C15ULL}),
           impl_(std::make_unique<composite_block>("GPTimeSeries")),
-          keep_history_(keep_history)
+          keep_history_(keep_history),
+          train_(std::make_shared<training_pairs>())
     {
         if (t.n_elem != y.n_elem)
             ai4b::stop("GPTimeSeries: t and y length mismatch");
@@ -510,17 +509,23 @@ public:
             t_arma[i] = t[i];
             y_arma[i] = y[i];
         }
-        // celerite requires t sorted ascending.
-        for (std::size_t i = 1; i < N; ++i) {
-            if (t_arma[i] < t_arma[i-1])
-                ai4b::stop("GPTimeSeries: t must be sorted ascending");
-        }
+        // Any order of the times; each must be finite (they are sorted).
+        for (std::size_t i = 0; i < N; ++i)
+            if (!std::isfinite(t_arma[i]))
+                ai4b::stop("GPTimeSeries: entry %d of t (counting from 1) is "
+                           "%g; every time must be finite",
+                           static_cast<int>(i + 1), t_arma[i]);
 
         impl_->data().set("t", t_arma);
         impl_->data().set("y", y_arma);
+        // The pairs (t_i, y_i) sorted by t: the shared t_sorted, y_sorted
+        // and *train_.
+        load_training_();
+        const arma::vec& t_sorted = train_->t;
 
         // ---- Priors + initial values ---------------------------------
-        const double sd_y = arma::stddev(y_arma);
+        // From the pairs sorted by t, so they do not depend on their order.
+        const double sd_y = arma::stddev(train_->y);
         impl_->data().set("amp_prior_sd",
             arma::vec{std::max(sd_y, 0.1)});
 
@@ -530,12 +535,12 @@ public:
         // When the span does not exceed the smallest gap (two time points),
         // the prior is InvGamma(5, 5 * median gap).
         arma::vec gaps(N - 1);
-        for (std::size_t i = 0; i < N - 1; ++i) gaps[i] = t_arma[i+1] - t_arma[i];
+        for (std::size_t i = 0; i < N - 1; ++i) gaps[i] = t_sorted[i+1] - t_sorted[i];
         arma::vec gaps_sorted = arma::sort(gaps);
         const double median_dt = gaps_sorted[gaps_sorted.n_elem / 2];
         double min_gap = 0.0;
         for (double g : gaps_sorted) if (g > 0.0) { min_gap = g; break; }
-        const double span = t_arma.max() - t_arma.min();
+        const double span = t_sorted.max() - t_sorted.min();
         double tau_shape = 5.0, tau_scale = 5.0 * median_dt;
         if (min_gap > 0.0 && span > 1.001 * min_gap)
             gpts_prior::inv_gamma_from_tails(min_gap, span, 0.01, tau_shape, tau_scale);
@@ -580,26 +585,31 @@ public:
         impl_->data().set("celerite_logp", arma::vec{0.0});
 
         // ---- Gibbs dependency declarations ------------------------------
-        // Slice blocks read t, y, their own prior hyperparams, and the
-        // sibling hyperparameters' derived celerite inputs (a_real,
-        // c_real, obs_diag) from ctx.
+        // The slice log-densities take t_sorted, y_sorted (the pairs sorted
+        // by t), their own prior hyperparams, and the sibling
+        // hyperparameters' derived celerite inputs (a_real, c_real,
+        // obs_diag) from ctx.
         impl_->data().declare_dependencies("amp",
-            {"amp_prior_sd", "t", "y", "c_real", "obs_diag"});
+            {"amp_prior_sd", "t_sorted", "y_sorted", "c_real", "obs_diag"});
         impl_->data().declare_dependencies("tau",
             {"tau_prior_shape", "tau_prior_scale",
-             "t", "y", "a_real", "obs_diag"});
+             "t_sorted", "y_sorted", "a_real", "obs_diag"});
         impl_->data().declare_dependencies("sigma",
-            {"t", "y", "a_real", "c_real"});
+            {"t_sorted", "y_sorted", "a_real", "c_real"});
         // celerite_gp_block (runs LAST) reads everything for its
         // end-of-sweep solver refresh + logp cache.
         impl_->data().declare_dependencies("celerite_logp",
-            {"t", "y", "a_real", "c_real", "obs_diag"});
+            {"t_sorted", "y_sorted", "a_real", "c_real", "obs_diag"});
 
         // Invalidates: each slice block updates its natural-scale key,
         // which triggers the matching refresher.
         impl_->data().declare_invalidates("amp",   {"a_real"});
         impl_->data().declare_invalidates("tau",   {"c_real"});
         impl_->data().declare_invalidates("sigma", {"obs_diag"});
+        // set_current recomputes the three from the loaded values (also
+        // while their block is frozen).
+        impl_->data().declare_refreshed_after_set_current(
+            {"a_real", "c_real", "obs_diag"});
 
         // ---- Predict DAG + refreshers ----------------------------------
         // The nodes predict_at returns (POSTERIOR PREDICTIVE in the file
@@ -608,23 +618,22 @@ public:
         //       refreshers above);
         //   t, a_real, c_real, obs_diag -> f_mean, f_sd       (the marginal
         //       mean and sd of f given the training t and y; deterministic);
-        //   f_mean, f_sd -> f_star                            (one joint draw
+        //   t, a_real, c_real, obs_diag -> f_star             (one joint draw
         //       of f from N(m, C); stochastic);
         //   f_star, sigma -> y_rep                            (y_rep = f_star
         //       + sigma * e; stochastic, sampled after f_star).
-        // The training t and y are fixed inputs of the conditional and are
-        // captured by the refreshers, so y is not a node of the predict DAG.
-        // "t" is the one declared data input: predict_at accepts new times
-        // under that key. predict_at computes the same values directly
-        // (ou_predict); the refreshers serve composite_block::predict_at.
+        // The training pairs (t, y), sorted by t, are fixed inputs of the
+        // conditional: the refreshers take them from *train_, which
+        // set_current rewrites with every change of t or y, so y is not a
+        // node of the predict DAG. "t" is the one declared data input:
+        // predict_at accepts new times under that key and computes every
+        // row with composite_block::predict_at from these refreshers.
         impl_->data().declare_data_input("t");
         impl_->data().declare_predict_edges("amp",      {"a_real"});
         impl_->data().declare_predict_edges("tau",      {"c_real"});
         impl_->data().declare_predict_edges("sigma",    {"obs_diag", "y_rep"});
         for (const char* parent : {"t", "a_real", "c_real", "obs_diag"})
-            impl_->data().declare_predict_edges(parent, {"f_mean", "f_sd"});
-        impl_->data().declare_predict_edges("f_mean",   {"f_star"});
-        impl_->data().declare_predict_edges("f_sd",     {"f_star"});
+            impl_->data().declare_predict_edges(parent, {"f_mean", "f_sd", "f_star"});
         impl_->data().declare_predict_edges("f_star",   {"y_rep"});
 
         // ---- Generative-DAG context (VIZ-ONLY; predict_at BFS never
@@ -641,11 +650,11 @@ public:
         // times that composite_block::predict_at installs under "t").
         for (const bool want_sd : {false, true}) {
             impl_->data().register_refresher(want_sd ? "f_sd" : "f_mean",
-                [t_train = t_arma, y_train = y_arma, want_sd](
+                [train = train_, want_sd](
                         const AI4BayesCode::shared_data_t& d) {
-                    const ou_nodes g = make_ou_nodes(t_train, d.get("t"));
+                    const ou_nodes g = make_ou_nodes(train->t, d.get("t"));
                     ou_work w;
-                    ou_smooth(g, y_train, scalar_of(d.get("a_real"), "a_real"),
+                    ou_smooth(g, train->y, scalar_of(d.get("a_real"), "a_real"),
                               scalar_of(d.get("c_real"), "c_real"),
                               noise_var_(scalar_of(d.get("obs_diag"), "obs_diag")), w);
                     arma::vec v(g.node_of.size());
@@ -657,20 +666,19 @@ public:
                 });
         }
         // f_star and y_rep draw from one normal_distribution, reset at the
-        // start of each f_star draw: the f_star draw and then e_1, ..., e_n,
-        // the order of ou_predict, so from the same engine state the two
-        // refreshers give the f_star and y_rep of the single-draw
-        // predict_at. composite_block::predict_at samples f_star before
-        // y_rep (y_rep reads f_star).
-        auto nd_pair = std::make_shared<std::normal_distribution<double>>(0.0, 1.0);
+        // start of each f_star draw: the f_star draw (one normal per node
+        // from s_last down to s_first) and then e_1, ..., e_n, the order of
+        // POSTERIOR PREDICTIVE in the file header. composite_block::predict_at
+        // samples f_star before y_rep (y_rep is computed from f_star).
+        auto nd_pair = std::make_shared<std::normal_distribution<double>>(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
         impl_->data().register_stochastic_refresher("f_star",
-            [t_train = t_arma, y_train = y_arma, nd_pair](
+            [train = train_, nd_pair](
                     const AI4BayesCode::shared_data_t& d,
                     std::mt19937_64& rng) {
                 nd_pair->reset();
-                const ou_nodes g = make_ou_nodes(t_train, d.get("t"));
+                const ou_nodes g = make_ou_nodes(train->t, d.get("t"));
                 ou_work w;
-                ou_smooth(g, y_train, scalar_of(d.get("a_real"), "a_real"),
+                ou_smooth(g, train->y, scalar_of(d.get("a_real"), "a_real"),
                           scalar_of(d.get("c_real"), "c_real"),
                           noise_var_(scalar_of(d.get("obs_diag"), "obs_diag")), w);
                 arma::vec f(g.node_of.size());
@@ -743,6 +751,7 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
+        check_same_N_("step");
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -755,60 +764,134 @@ public:
         return out;
     }
 
+    // include_data = true adds the DATA keys t and y (length N each, in the
+    // order last passed), as set_current takes them.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["t"] = impl_->data().get("t");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
+    // set_current: parameters amp, tau, sigma (length 1 each, finite and
+    // positive); the read-only key logp (recomputed from the state); the
+    // DATA t (finite times, any order, N >= 3) and y (finite, length N). N
+    // is dynamic and t leads: t may be written alone with a new N, and y
+    // afterwards with that N; while the two lengths differ, step() and
+    // predict_at raise. A new N clears the stored draws. The priors
+    // (amp_prior_sd, tau_prior_shape, tau_prior_scale) keep their
+    // construction values. Any other key is ignored with one warning.
     void set_current(const AI4BayesCode::state_map& params) {
-        auto refresh_all_after = [&]() {
-            impl_->data().refresh_all();
-            refresh_logp_();   // celerite_logp at the loaded a_real, c_real, obs_diag
-        };
-        auto it_amp = params.find("amp");
-        auto it_tau = params.find("tau");
-        auto it_sigma = params.find("sigma");
-        // All three are checked before anything is written, so a call that
-        // throws leaves the state and the derived keys unchanged.
-        for (const auto& it : {it_amp, it_tau, it_sigma})
-            if (it != params.end() && it->second.n_elem < 1)
-                ai4b::stop("%s must have length 1", it->first.c_str());
-        if (it_amp != params.end() && !(it_amp->second[0] > 0))
-            ai4b::stop("amp must be positive");
-        if (it_tau != params.end() && !(it_tau->second[0] > 0))
-            ai4b::stop("tau must be positive");
-        if (it_sigma != params.end() && !(it_sigma->second[0] > 0))
-            ai4b::stop("sigma must be positive");
-        if (it_amp != params.end()) {
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("GPTimeSeries::set_current", params,
+            {"amp", "tau", "sigma",   // parameters
+             "logp",                  // read-only: log p(y | amp, tau, sigma)
+             "t", "y"});              // DATA, constructor names
+        const auto end      = params.end();
+        const auto it_amp   = params.find("amp");
+        const auto it_tau   = params.find("tau");
+        const auto it_sigma = params.find("sigma");
+        const auto it_t     = params.find("t");
+        const auto it_y     = params.find("y");
+
+        // 2. Validate every key; nothing is written before this block ends,
+        //    so a call that raises leaves the state and the derived keys
+        //    unchanged.
+        for (const auto& it : {it_amp, it_tau, it_sigma}) {
+            if (it == end) continue;
+            if (it->second.n_elem != 1)
+                ai4b::stop("GPTimeSeries::set_current: %s has length %d, "
+                           "expected 1", it->first.c_str(),
+                           static_cast<int>(it->second.n_elem));
+            const double v = it->second[0];
+            if (!(v > 0.0) || !std::isfinite(v))
+                ai4b::stop("GPTimeSeries::set_current: %s is %g, expected a "
+                           "finite positive value", it->first.c_str(), v);
+        }
+        std::size_t N_t = impl_->data().get("t").n_elem;
+        if (it_t != end) {
+            const arma::vec& t_new = it_t->second;
+            if (t_new.n_elem < 3)
+                ai4b::stop("GPTimeSeries::set_current: t has %d entries, "
+                           "expected N >= 3", static_cast<int>(t_new.n_elem));
+            for (std::size_t i = 0; i < t_new.n_elem; ++i)
+                if (!std::isfinite(t_new[i]))
+                    ai4b::stop("GPTimeSeries::set_current: entry %d of t "
+                               "(counting from 1) is %g; every time must be "
+                               "finite", static_cast<int>(i + 1), t_new[i]);
+            N_t = t_new.n_elem;
+        }
+        if (it_y != end) {
+            if (it_y->second.n_elem != N_t)
+                ai4b::stop("GPTimeSeries::set_current: y has length %d, "
+                           "expected N = %d (the length of t)",
+                           static_cast<int>(it_y->second.n_elem),
+                           static_cast<int>(N_t));
+            if (!it_y->second.is_finite())
+                ai4b::stop("GPTimeSeries::set_current: y has a non-finite "
+                           "entry");
+        }
+
+        // 3. Write every copy step() and predict_at use.
+        if (it_amp != end) {
             const double a = it_amp->second[0];
             dynamic_cast<univariate_slice_sampling_block&>(
                 impl_->child(0)).set_current(arma::vec{a});
             impl_->data().set("amp", arma::vec{a});
         }
-        if (it_tau != params.end()) {
+        if (it_tau != end) {
             const double t = it_tau->second[0];
             dynamic_cast<univariate_slice_sampling_block&>(
                 impl_->child(1)).set_current(arma::vec{t});
             impl_->data().set("tau", arma::vec{t});
         }
-        if (it_sigma != params.end()) {
+        if (it_sigma != end) {
             const double s = it_sigma->second[0];
             dynamic_cast<univariate_slice_sampling_block&>(
                 impl_->child(2)).set_current(arma::vec{s});
             impl_->data().set("sigma", arma::vec{s});
         }
-        refresh_all_after();
+        if (it_t != end) impl_->data().set("t", it_t->second);
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        if (N_t != N_) {
+            // A new N: the per-observation slots take the new length, and
+            // the stored draws (fitted to the previous data) are discarded.
+            N_ = N_t;
+            for (const char* key : {"f_mean", "f_sd", "f_star", "y_rep"})
+                impl_->data().set(key, arma::vec(N_t, arma::fill::zeros));
+            if (keep_history_) clear_history();    // the mixin's
+        }
+
+        // 4. Refresh the derived keys. While t and y differ in N, only the
+        //    kernel coefficients; the call that writes the other key with
+        //    the same N sorts the pairs and computes celerite_logp.
+        if (impl_->data().get("y").n_elem == N_) {
+            if (it_t != end || it_y != end) load_training_();
+            impl_->data().refresh_all();
+            refresh_logp_();   // celerite_logp at the loaded t, y, a_real, c_real, obs_diag
+        } else {
+            for (const char* key : {"a_real", "c_real", "obs_diag"})
+                impl_->data().refresh_key(key);
+        }
     }
 
     // predict_at: backend-neutral I/O. INPUT new_data is empty or holds the
     // key "t" (a flat arma::vec of finite time points, any order, repeats
-    // allowed); any other key is an error. OUTPUT is a history_map with
-    // f_mean, f_sd, f_star and y_rep at the new times, or at the training t
-    // when new_data is empty or its "t" has no elements, and the kernel
-    // coefficients a_real = amp^2, c_real = 1 / tau and the noise variance
-    // obs_diag = sigma^2 (nodes of the predict DAG, one column each); every
-    // key is an arma::mat (1-row in stateful mode, n_draws-row in history
-    // mode). Row d
-    // holds the marginal means and sds of f given y, one joint draw of f
-    // from its distribution given y, and y_rep = f_star + sigma * e, all
-    // under the hyperparameters of draw d. Formulas and the order of the
-    // normal draws: POSTERIOR PREDICTIVE in the file header; O(N + N_new)
-    // time per draw (COST there).
+    // allowed); any other key is ignored with one warning. OUTPUT is a
+    // history_map with f_mean, f_sd, f_star and y_rep at the new times, or
+    // at the training t when new_data is empty or its "t" has no elements,
+    // and the kernel coefficients a_real = amp^2, c_real = 1 / tau and the
+    // noise variance obs_diag = sigma^2 (nodes of the predict DAG, one column
+    // each); every key is an arma::mat (1-row in stateful mode, n_draws-row
+    // in history mode). Row d holds the marginal means and sds of f given y,
+    // one joint draw of f from its distribution given y, and
+    // y_rep = f_star + sigma * e, all under the hyperparameters of draw d,
+    // computed by composite_block::predict_at with t and the draw's amp, tau
+    // and sigma installed. Formulas and the order of the normal draws:
+    // POSTERIOR PREDICTIVE in the file header; O(N + N_new) time per draw
+    // (COST there).
     /// One-argument form: predict_at(new_data) equals
     /// predict_at(new_data, false). The overload below adds the switch.
     AI4BayesCode::history_map predict_at(
@@ -822,88 +905,48 @@ public:
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input (get_dag()$data_inputs,
+        // i.e. "t") is ignored, with one warning that names it.
+        ai4b::warn_ignored_predict_keys("GPTimeSeries::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
+        check_same_N_("predict_at");
 
-        // The declared data inputs (get_dag()$data_inputs, i.e. "t") are the
-        // only keys accepted.
-        for (const auto& kv : new_data)
-            if (impl_->data().valid_predict_inputs().count(kv.first) == 0u)
-                ai4b::stop("GPTimeSeries::predict_at: unknown key '%s'. "
-                           "Valid: 't' (new times), or an empty map/list for "
-                           "the training times.", kv.first.c_str());
-
-        auto it_t = new_data.find("t");
+        // The data input t: the supplied times (a flat arma::vec), else the
+        // training t; the computation below is the same for both.
+        const auto it_t = new_data.find("t");
         const bool has_t = it_t != new_data.end() && it_t->second.n_elem > 0;
+        block_context data_in;
+        data_in["t"] = has_t ? it_t->second : impl_->data().get("t");
 
-        // t arrives as a flat (vectorised) arma::vec under key "t". Without
-        // it, the output times are the training t; the computation below is
-        // the same for both.
-        const auto& dat = impl_->data();
-        const arma::vec& t_tr = dat.get("t");
-        const arma::vec& y_tr = dat.get("y");
-        const ou_nodes g = make_ou_nodes(t_tr, has_t ? it_t->second : t_tr);
-        const std::size_t N_new = g.node_of.size();
-
-        ou_work w;                                  // reused across draws
-        std::normal_distribution<double> nd(0.0, 1.0);
-        arma::vec f_mean, f_sd, f_star, y_rep;
-        arma::mat mu_mat, sd_mat, fs_mat, yr_mat;
-        arma::mat a_mat, c_mat, od_mat;             // n_rows x 1 each
-        auto store_row = [&](std::size_t d) {
-            mu_mat.row(d) = f_mean.t();
-            sd_mat.row(d) = f_sd.t();
-            fs_mat.row(d) = f_star.t();
-            yr_mat.row(d) = y_rep.t();
-        };
-
+        // (amp, tau, sigma) of each row: the stored draws (history path) or
+        // the current state (single-draw path).
+        arma::mat amp_m, tau_m, sig_m;
         if (use_history) {
-            // One row per stored draw d, with (amp_d, tau_d, sigma_d) from
-            // the history and the formulas of the a_real, c_real and
-            // obs_diag refreshers.
             const AI4BayesCode::history_map hist = impl_->get_history();
-            const arma::mat& amp_hist   = hist.at("amp");
-            const arma::mat& tau_hist   = hist.at("tau");
-            const arma::mat& sigma_hist = hist.at("sigma");
-            const std::size_t n_draws   = amp_hist.n_rows;
-            for (auto* m : {&mu_mat, &sd_mat, &fs_mat, &yr_mat})
-                m->set_size(n_draws, N_new);
-            for (auto* m : {&a_mat, &c_mat, &od_mat})
-                m->set_size(n_draws, 1);
-            for (std::size_t d = 0; d < n_draws; ++d) {
-                const double amp_d   = amp_hist(d, 0);
-                const double tau_d   = tau_hist(d, 0);
-                const double sigma_d = sigma_hist(d, 0);
-                a_mat(d, 0)  = amp_d * amp_d;
-                c_mat(d, 0)  = 1.0 / std::max(tau_d, 1e-10);
-                od_mat(d, 0) = sigma_d * sigma_d;
-                ou_predict(g, y_tr, amp_d * amp_d, 1.0 / std::max(tau_d, 1e-10),
-                           noise_var_(sigma_d * sigma_d), sigma_d, w, nd,
-                           predict_rng_, f_mean, f_sd, f_star, y_rep);
-                store_row(d);
-            }
+            amp_m = hist.at("amp");
+            tau_m = hist.at("tau");
+            sig_m = hist.at("sigma");
         } else {
-            // One row at the current state, from the same inputs as the
-            // y_rep refresher.
-            for (auto* m : {&mu_mat, &sd_mat, &fs_mat, &yr_mat})
-                m->set_size(1, N_new);
-            a_mat  = arma::mat(1, 1, arma::fill::value(scalar_of(dat.get("a_real"), "a_real")));
-            c_mat  = arma::mat(1, 1, arma::fill::value(scalar_of(dat.get("c_real"), "c_real")));
-            od_mat = arma::mat(1, 1, arma::fill::value(scalar_of(dat.get("obs_diag"), "obs_diag")));
-            ou_predict(g, y_tr, scalar_of(dat.get("a_real"), "a_real"),
-                       scalar_of(dat.get("c_real"), "c_real"),
-                       noise_var_(scalar_of(dat.get("obs_diag"), "obs_diag")),
-                       scalar_of(dat.get("sigma"), "sigma"), w, nd,
-                       predict_rng_, f_mean, f_sd, f_star, y_rep);
-            store_row(0);
+            amp_m = arma::mat(1, 1, arma::fill::value(impl_->data().get("amp")[0]));
+            tau_m = arma::mat(1, 1, arma::fill::value(impl_->data().get("tau")[0]));
+            sig_m = arma::mat(1, 1, arma::fill::value(impl_->data().get("sigma")[0]));
         }
+        const std::size_t n_rows = amp_m.n_rows;
 
         AI4BayesCode::history_map out;
-        out.emplace("f_mean", std::move(mu_mat));
-        out.emplace("f_sd",   std::move(sd_mat));
-        out.emplace("f_star", std::move(fs_mat));
-        out.emplace("y_rep",  std::move(yr_mat));
-        out.emplace("a_real",   std::move(a_mat));
-        out.emplace("c_real",   std::move(c_mat));
-        out.emplace("obs_diag", std::move(od_mat));
+        for (std::size_t d = 0; d < n_rows; ++d) {
+            block_context replaced = data_in;
+            replaced["amp"]   = arma::vec{amp_m(d, 0)};
+            replaced["tau"]   = arma::vec{tau_m(d, 0)};
+            replaced["sigma"] = arma::vec{sig_m(d, 0)};
+            // a_real, c_real, obs_diag, f_mean, f_sd, f_star, y_rep
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_rows, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
+        }
         return out;
     }
 
@@ -911,10 +954,13 @@ public:
     AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
 
 private:
-    // Configuration of the celerite block (child 3).
+    // Configuration of the celerite block (child 3), whose log-likelihood
+    // is computed from the pairs sorted by t (t_sorted, y_sorted).
     static celerite_gp_block_config celerite_config_() {
         celerite_gp_block_config cfg;
-        cfg.name = "celerite_logp";
+        cfg.name  = "celerite_logp";
+        cfg.t_key = "t_sorted";
+        cfg.y_key = "y_sorted";
         return cfg;
     }
 
@@ -923,6 +969,37 @@ private:
     // so the posterior of f matches the likelihood the sampler targets.
     static double noise_var_(double obs_diag) {
         return obs_diag + celerite_config_().jitter;
+    }
+
+    // t (length N) and y differ in length between a set_current that writes
+    // t with a new N and the one that writes y with that N.
+    void check_same_N_(const char* where) const {
+        const std::size_t N_t = impl_->data().get("t").n_elem;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        if (N_t != N_y)
+            ai4b::stop("GPTimeSeries::%s: t has length %d and y has length %d; "
+                       "write the other key with the same N first",
+                       where, static_cast<int>(N_t), static_cast<int>(N_y));
+    }
+
+    // The pairs (t_i, y_i) of the shared t and y (same length) in the order
+    // of increasing t, stable for tied times: written to the shared
+    // t_sorted and y_sorted (inputs of the slice blocks and the celerite
+    // block) and to *train_ (input of the f_mean, f_sd and f_star
+    // refreshers).
+    void load_training_() {
+        const arma::vec& t = impl_->data().get("t");
+        const arma::vec& y = impl_->data().get("y");
+        const std::vector<std::size_t> ord = time_order(t);
+        arma::vec ts(t.n_elem), ys(t.n_elem);
+        for (std::size_t k = 0; k < ord.size(); ++k) {
+            ts[k] = t[ord[k]];
+            ys[k] = y[ord[k]];
+        }
+        impl_->data().set("t_sorted", ts);
+        impl_->data().set("y_sorted", ys);
+        train_->t = ts;
+        train_->y = ys;
     }
 
     // celerite_logp at the current t, y, a_real, c_real and obs_diag,
@@ -942,6 +1019,10 @@ private:
     std::unique_ptr<composite_block> impl_;
     std::size_t                      N_ = 0;
     bool                             keep_history_ = false;
+    // The training pairs sorted by t, an input of the f_mean, f_sd and
+    // f_star refreshers (each holds a copy of this pointer); load_training_
+    // writes it.
+    std::shared_ptr<training_pairs>  train_;
 };
 
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -956,13 +1037,25 @@ RCPP_MODULE(GPTimeSeries_module) {
             "See file header for v0.5 design notes.")
         .method("step", (void (GPTimeSeries::*)())    &GPTimeSeries::step, "Run one sweep.")
         .method("step", (void (GPTimeSeries::*)(int)) &GPTimeSeries::step, "Run n sweeps.")
-        .method("get_current", &GPTimeSeries::get_current)
-        .method("set_current", &GPTimeSeries::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(GPTimeSeries)
+        .method("set_current", &GPTimeSeries::set_current,
+                "set_current(params): any subset of these keys, in any order. "
+                "Parameters: amp, tau, sigma (length 1 each, finite and "
+                "positive). Read-only: logp, accepted and ignored (log p(y | "
+                "amp, tau, sigma), recomputed from the state). DATA: t, the "
+                "observation times (finite, any order; the pairs (t_i, y_i) "
+                "are sorted by t internally), and y, the response (length N). "
+                "N is dynamic and t leads: t may be written alone with a new N "
+                "(N >= 3), then y with that N; while the two lengths differ, "
+                "step() and predict_at raise. A new N clears the stored draws. "
+                "The priors keep their construction values. No STRUCTURE "
+                "arguments. Any other key is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GPTimeSeries::*)(const AI4BayesCode::state_map&) const)
                     &GPTimeSeries::predict_at,
                 "predict_at(new_data): new_data = list(t = <new times>), or "
-                "list() for the training times. Returns f_mean and f_sd (the "
+                "list() for the training times; any other key is ignored with "
+                "one warning. Returns f_mean and f_sd (the "
                 "marginal posterior mean and sd of f at those times), f_star "
                 "(one joint draw of f at those times from its posterior) and "
                 "y_rep = f_star + sigma * e; one row per stored draw with "
@@ -991,7 +1084,7 @@ PYBIND11_MODULE(GPTimeSeries, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (GPTimeSeries::*)())    &GPTimeSeries::step, "Run one sweep.")
         .def("step", (void (GPTimeSeries::*)(int)) &GPTimeSeries::step,  pybind11::arg("n_steps"))
-        .def("get_current", &GPTimeSeries::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GPTimeSeries)
         .def("set_current", &GPTimeSeries::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (GPTimeSeries::*)(const AI4BayesCode::state_map&, bool) const)
@@ -999,7 +1092,8 @@ PYBIND11_MODULE(GPTimeSeries, m) {
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
              "predict_at(new_data, last_draw_only=False): new_data = "
-             "{'t': <new times>}, or {} for the training times. Returns "
+             "{'t': <new times>}, or {} for the training times; any other "
+             "key is ignored with one warning. Returns "
              "f_mean and f_sd (the marginal posterior mean and sd of f at "
              "those times), f_star (one joint draw of f at those times from "
              "its posterior) and y_rep = f_star + sigma * e; one row per "
@@ -1028,7 +1122,8 @@ PYBIND11_MODULE(GPTimeSeries, m) {
 //  => stationary Var(f) = amp^2, lag-k corr = exp(-k*dt/tau), matching
 //     k(dt) = amp^2 exp(-|dt|/tau).
 //
-//  State is read via the full-contract get_current() (keys amp / tau / sigma).
+//  The demo takes the state from get_current() (keys amp / tau / sigma /
+//  logp; it uses amp, tau and sigma).
 //==============================================================================
 #if !defined(AI4BAYESCODE_RCPP_MODULE) && !defined(AI4BAYESCODE_PYBIND_MODULE)
 #include <cstdio>
@@ -1047,7 +1142,7 @@ int main() {
     const double      sigma_true = 1.0;     // observation noise sd
 
     std::mt19937_64 sim_rng(2026);
-    std::normal_distribution<double> nd(0.0, 1.0);
+    std::normal_distribution<double> nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
 
     const double rho      = std::exp(-dt / tau_true);
     const double innov_sd = amp_true * std::sqrt(1.0 - rho * rho);

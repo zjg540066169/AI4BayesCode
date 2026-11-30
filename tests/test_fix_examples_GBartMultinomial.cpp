@@ -47,6 +47,12 @@
 //    C11 a model with clear_history() after K1 sweeps and K2 more sweeps
 //        gives K2 rows of r and probs, equal to the last K2 rows of a model
 //        built and stepped with the same seed without the call, bit for bit.
+//  set_current:
+//    C12 with every key of get_current(true), at its stored value (a value
+//        equal to the stored one is not written), r, probs and log_phi_aug
+//        stay bit-identical and no history row is added;
+//    C13 log_phi_aug is a parameter key: a new value lands in get_current()
+//        and in the augmentation block, and no history row is added.
 //  The fits are the blocks' own current values; probs is compared with a
 //  softmax computed in this test (relative tolerance 1e-12).
 // ============================================================================
@@ -342,6 +348,28 @@ int main() {
     std::printf("C11 clear_history(): rows %d (model without the call: %d)\n",
                 (int)RA.n_rows, (int)RB.n_rows);
     check(tail11, "C11 after clear_history() the rows are the draws of the later sweeps");
+
+    // C12
+    const auto c12_before = mA.get_current();
+    const arma::uword c12_rows = mA.get_history().at(r_key(1)).n_rows;
+    mA.set_current(mA.get_current(true));
+    const auto c12_after = mA.get_current();
+    bool same12 = true;
+    for (const char* k : {"r", "probs", "log_phi_aug"})
+        same12 = same12 && same_bits(c12_before.at(k), c12_after.at(k));
+    check(same12 && mA.get_history().at(r_key(1)).n_rows == c12_rows,
+          "C12 set_current(get_current(true)) leaves r, probs and log_phi_aug bit-identical, "
+          "no history row");
+
+    // C13
+    const arma::vec lp13 = mA.get_current().at("log_phi_aug") + 0.25;
+    AI4BayesCode::state_map s13;
+    s13["log_phi_aug"] = lp13;
+    mA.set_current(s13);
+    check(same_bits(mA.get_current().at("log_phi_aug"), lp13) &&
+          same_bits(impl(mA).child(0).current(), lp13) &&
+          mA.get_history().at(r_key(1)).n_rows == c12_rows,
+          "C13 set_current(log_phi_aug) writes the augmentation block and the shared value");
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

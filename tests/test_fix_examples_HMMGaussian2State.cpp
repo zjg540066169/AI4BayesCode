@@ -13,8 +13,9 @@
 //    C2  set_current with a z entry outside {0, 1} after rounding throws and
 //        leaves the block's labels and the shared z unchanged; so does a
 //        valid z with a y of the wrong length;
-//    C3  the error for a z entry outside {0, 1} after rounding is
-//        std::invalid_argument, the exception of hmm_block::set_current.
+//    C3  the error for a z entry outside {0, 1} after rounding is raised by
+//        ai4b::stop (std::runtime_error under the standalone backend) and
+//        names the entry of z.
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -104,11 +105,15 @@ int main() {
           "C2 a failing set_current leaves the labels and the shared z unchanged");
 
     {
-        bool invalid_argument = false;
+        bool runtime_error = false, names_z = false;
         try { m.set_current(b1); }
-        catch (const std::invalid_argument&) { invalid_argument = true; }
+        catch (const std::runtime_error& e) {
+            runtime_error = true;
+            names_z = std::string(e.what()).find("z[") != std::string::npos;
+        }
         catch (const std::exception&) {}
-        check(invalid_argument, "C3 a z entry outside {0, 1} throws std::invalid_argument");
+        check(runtime_error && names_z,
+              "C3 a z entry outside {0, 1} raises ai4b::stop (std::runtime_error) naming z");
     }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

@@ -16,7 +16,10 @@
 //    C5  set_current(get_current()) after 5 more sweeps returns the same
 //        get_current() values, with "mu" exact;
 //    C6  set_current with an empty alpha, or an empty sigma, throws and
-//        leaves get_current() unchanged.
+//        leaves get_current() unchanged;
+//    C7  after set_current of X alone with a new row count, step() and
+//        readapt_NUTS throw naming both lengths and change nothing; after
+//        set_current of y with that row count, step() runs.
 //  "mu" is compared with a loop in this test (relative tolerance 1e-12).
 //  y_rep is centred when the mean of (y_rep - mu) / sigma lies within
 //  5 / sqrt(N) of 0.
@@ -193,6 +196,33 @@ int main() {
                 ok = ok && after.count(kv.first) && same_bits(kv.second, after.at(kv.first));
         }
         check(ok, "C6 set_current with an empty alpha or sigma throws and leaves get_current() unchanged");
+    }
+
+    {
+        LinearRegJointMixed m7(y, X, 19, true);
+        m7.step(3);
+        AI4BayesCode::state_map sx;
+        sx["X"] = arma::vec(arma::vectorise(arma::mat(X.rows(0, 39))));
+        m7.set_current(sx);
+        const auto before = m7.get_current();
+        std::string msg, msg_ra;
+        try { m7.step(1); } catch (const std::exception& e) { msg = e.what(); }
+        try { m7.readapt_NUTS(50); } catch (const std::exception& e) { msg_ra = e.what(); }
+        bool ok = msg.find("X has 40 rows and y has length 120") != std::string::npos &&
+                  msg_ra.find("X has 40 rows and y has length 120") != std::string::npos;
+        const auto after = m7.get_current();
+        for (const auto& kv : before)
+            ok = ok && after.count(kv.first) && same_bits(kv.second, after.at(kv.first));
+        AI4BayesCode::state_map sy;
+        sy["y"] = arma::vec(y.subvec(0, 39));
+        m7.set_current(sy);
+        bool stepped = true;
+        try { m7.step(2); } catch (const std::exception&) { stepped = false; }
+        const arma::mat yr = m7.predict_at(AI4BayesCode::state_map{}).at("y_rep");
+        std::printf("C7 X alone with 40 rows: step() message \"%s\"\n", msg.c_str());
+        check(ok && stepped && yr.n_rows == 2 && yr.n_cols == 40,
+              "C7 X alone with a new N: step() and readapt_NUTS throw and change nothing; "
+              "y with that N lets step() run");
     }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

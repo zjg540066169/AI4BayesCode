@@ -79,9 +79,8 @@
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   mod <- new(GBartHeteroscedastic, X, y, rng_seed = 42L)   # ntrees 50, phi_init 1.0
-//   #          X,  y, ntrees, phi_init, seed, keep_tree
-//   mod$step(2000); str(mod$get_current())           # $r, $mean, $phi
+//   mod <- new(GBartHeteroscedastic, X, y, rng_seed = 42L, keep_tree = TRUE)   # ntrees 50, phi_init 1.0
+//   mod$step(2000); str(mod$get_current())           # $r, $mean, $phi (TRUE adds $X, $y)
 //   # ---- Posterior at new X from every stored draw: keep_tree = TRUE ----
 //   # (predict(run, list(X = Xn)) requires keep_tree = TRUE in the factory as well)
 //   mh <- new(GBartHeteroscedastic, X, y, rng_seed = 42L, keep_tree = TRUE, keep_history = TRUE)
@@ -107,7 +106,7 @@
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m_ = Mod.GBartHeteroscedastic(X, y, rng_seed=42)   # ntrees 50, phi_init 1.0
+//   m_ = Mod.GBartHeteroscedastic(X, y, rng_seed=42, keep_tree=True)   # ntrees 50, phi_init 1.0
 //   m_.step(2000); print(m_.get_current())            # r, mean, phi
 //   # ---- Posterior at new X from every stored draw: keep_tree=True ----
 //   # (AI4BayesCode.predict(chains, {"X": ...}) requires keep_tree=True in the factory as well)
@@ -157,6 +156,16 @@ using AI4BayesCode::block_context;
 using AI4BayesCode::composite_block;
 using AI4BayesCode::genbart_block;
 using AI4BayesCode::genbart_block_config;
+
+namespace {
+// true when a and b have the same length and equal elements (exact compare).
+inline bool same_values(const arma::vec& a, const arma::vec& b) {
+    if (a.n_elem != b.n_elem) return false;
+    for (arma::uword i = 0; i < a.n_elem; ++i)
+        if (!(a[i] == b[i])) return false;
+    return true;
+}
+} // namespace
 
 // ============================================================================
 //  User-facing class. Backend-neutral signatures: arma containers,
@@ -224,6 +233,7 @@ public:
         impl_->data().set("X", arma::vec(arma::vectorise(X)));
         impl_->data().declare_data_input("X");
         x_ncol_ = static_cast<std::size_t>(X.n_cols);
+        N_      = N;
 
         likelihood_ = std::make_unique<genbart::lik::heteroscedastic_lik>(
             phi_init);
@@ -239,13 +249,14 @@ public:
         //            block each step)
         //   y_rep ~ N(mean_r, phi * mean_r)    (stochastic; reads ONLY
         //            mean_r, phi)
-        // mean_r/phi kept current via declare_invalidates("r", {...}).
-        // Behaviour-preserving: same exp(r) and phi, same per-i normal
-        // draw order => bit-identical y_rep under a fixed predict RNG.
-        // genBART history mode stays a documented shadow loop (Ruling
-        // A -- tree forests cannot pass predict_at replaced-validation).
+        // mean_r/phi (and "mean" below) are kept current via
+        // declare_invalidates("r", {...}), so get_current() reads them from
+        // the shared data. The forest node r has no refresher (Ruling A):
+        // predict_at installs r and phi of each draw, with X, in the
+        // replaced context, and the refreshers compute mean_r, mean and
+        // y_rep from them.
         impl_->data().set("mean_r", arma::vec(N, arma::fill::ones));
-        impl_->data().set("phi",    arma::vec{phi_init});
+        impl_->data().set("phi",    arma::vec{lik_ptr->phi()});
         impl_->data().set("y_rep",  arma::vec(N, arma::fill::zeros));
         impl_->data().register_refresher(
             "mean_r",
@@ -263,8 +274,8 @@ public:
             });
         impl_->data().declare_invalidates("r", {"mean_r", "phi"});
         // "mean" = exp(r) as well: the name get_current() and predict_at use
-        // for the conditional mean. A predict-DAG node of its own, computed
-        // at predict time only (not in the invalidation list above).
+        // for the conditional mean. A predict-DAG node of its own, also kept
+        // current after each update of r.
         impl_->data().set("mean", arma::vec(N, arma::fill::ones));
         impl_->data().register_refresher(
             "mean",
@@ -275,6 +286,7 @@ public:
                     m[i] = std::exp(r[i]);
                 return m;
             });
+        impl_->data().declare_invalidates("r", {"mean"});
 
         // ---- Declare predict DAG (generative direction) -----------------
         //   X      -> r       (genBART tree traversal)
@@ -298,7 +310,7 @@ public:
                std::mt19937_64& rng) {
                 const arma::vec& mean_r = d.get("mean_r");
                 const double phi = d.get("phi")[0];
-                std::normal_distribution<double> norm(0.0, 1.0);
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(mean_r.n_elem);
                 for (std::size_t i = 0; i < mean_r.n_elem; ++i) {
                     const double m  = mean_r[i];
@@ -339,21 +351,27 @@ public:
         }
     }
 
-    // Current draw: r + mean (= exp(r)) + phi (dispersion). The serialized
-    // genBART forest snapshot stays reachable via get_tree(); it is not a
-    // numeric state vector so it lives outside the state_map.
+    // Current draw, from the shared data: r + mean (= exp(r)) + phi
+    // (dispersion). The serialized genBART forest snapshot stays reachable
+    // via get_tree(); it is not a numeric state vector so it lives outside
+    // the state_map.
     AI4BayesCode::state_map get_current() const {
-        const arma::vec& r = impl_->data().get("r");
-        arma::vec mean_out(r.n_elem);
-        for (std::size_t i = 0; i < r.n_elem; ++i) {
-            mean_out[i] = std::exp(r[i]);
-        }
-        auto* lik_ptr = static_cast<genbart::lik::heteroscedastic_lik*>(
-            likelihood_.get());
         AI4BayesCode::state_map out;
-        out["r"]    = r;
-        out["mean"] = mean_out;
-        out["phi"]  = arma::vec{lik_ptr->phi()};
+        out["r"]    = impl_->data().get("r");
+        out["mean"] = impl_->data().get("mean");
+        out["phi"]  = impl_->data().get("phi");
+        return out;
+    }
+
+    // include_data = true: get_current() plus the DATA keys under their
+    // constructor names, in the encoding set_current takes: X (N x p,
+    // flattened column-major) and y (length N).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
         return out;
     }
 
@@ -366,57 +384,91 @@ public:
         return blk.get_tree();
     }
 
-    // Update parameters / data inputs from an outer sampler.
-    // Supported keys (any subset; order independent):
-    //   y : length-N vector. New working response for subsequent sweeps.
-    //   X : FLATTENED column-major N x p matrix (length N*p). Replaces the
-    //       design matrix. Row count and column count must match the
-    //       construction-time dimensions.
-    //   r : SILENTLY IGNORED -- derived from the trees (no unique inverse).
-    //       Use set_tree(...) to restore a forest.
-    // Unknown keys are silently ignored per system_design.md Sec.7 so that
-    // set_current(get_current()) round-trips cleanly.
+    // Write phi and data inputs (any subset of the keys below, in any order):
+    //   phi : parameter, the dispersion (one finite value > 0; a value below
+    //       1e-6 is stored as 1e-6, the floor of the likelihood); written to
+    //       the likelihood (heteroscedastic_lik::set_phi) and the shared
+    //       data. The next sweep updates r given it, then draws phi again.
+    //   X : DATA, the N x p design flattened column-major (length N * p).
+    //       The forest is kept and r is recomputed at the new X.
+    //   y : DATA, the length-N response (finite). New working response
+    //       for subsequent sweeps.
+    //   N is fixed: genBART keeps the number of observations, so another
+    //   length raises an error (construct a new model to change N or p).
+    //   r, mean : read-only keys of get_current() (the forest fit and
+    //       exp(r)); accepted, no state change. set_tree() restores a
+    //       forest.
+    // Any other key is ignored with one warning. Every key is checked
+    // before the first write; a value equal to the stored one is not
+    // written, so r, mean_r and mean stay bit-identical; no history row is
+    // added.
     void set_current(const AI4BayesCode::state_map& params) {
-        auto* blk = dynamic_cast<genbart_block*>(&impl_->child(0));
-
-        // r is read-only output; silently ignored on input so that
-        // round-trip set_current(get_current()) is supported per
-        // system_design.md Sec.7 / Sec.16. Use set_tree() to restore the forest.
-
+        ai4b::warn_ignored_set_current_keys("GBartHeteroscedastic::set_current", params,
+            {"phi",                // parameter
+             "r", "mean",          // read-only keys of get_current()
+             "X", "y"});           // DATA, constructor names
+        const auto end  = params.end();
         const auto it_X = params.find("X");
         const auto it_y = params.find("y");
-        const bool has_X = it_X != params.end();
-        const bool has_y = it_y != params.end();
+        const auto it_p = params.find("phi");
 
-        // Reshape flattened X (column-major) back into an N x p matrix.
-        auto reshape_X = [&](const arma::vec& x_flat) -> arma::mat {
-            const std::size_t p = x_ncol_;
-            if (p == 0 || (x_flat.n_elem % p) != 0) {
-                ai4b::stop("GBartHeteroscedastic::set_current: flattened X "
-                           "length %d is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)p);
-            }
-            return arma::reshape(x_flat, x_flat.n_elem / p, p);
-        };
-
-        if (has_X && has_y) {
-            arma::mat X_new = reshape_X(it_X->second);
-            const arma::vec& y_new = it_y->second;
-            blk->set_data(X_new, y_new, arma::vec());
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-            impl_->data().set("y", y_new);
-        } else if (has_X) {
-            arma::mat X_new = reshape_X(it_X->second);
-            blk->set_X(X_new);
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_y) {
-            const arma::vec& y_new = it_y->second;
-            blk->set_Y(y_new);
-            impl_->data().set("y", y_new);
+        // Validate every key; nothing is written before this block ends.
+        if (it_X != end) {
+            const arma::vec& x_new = it_X->second;
+            if (x_new.n_elem != N_ * x_ncol_)
+                ai4b::stop("GBartHeteroscedastic::set_current: X has %d elements, "
+                           "expected N * p = %d * %d (genBART keeps N fixed; "
+                           "construct a new model to change N or p)",
+                           (int)x_new.n_elem, (int)N_, (int)x_ncol_);
+            if (!x_new.is_finite())
+                ai4b::stop("GBartHeteroscedastic::set_current: X must be finite");
         }
-        // The forest's r at the training X, and "mean_r" derived from it, in
-        // the shared data (get_current and predict_at({}) use them).
-        if (has_X || has_y) impl_->sync_child(0);
+        if (it_y != end) {
+            const arma::vec& y_new = it_y->second;
+            if (y_new.n_elem != N_)
+                ai4b::stop("GBartHeteroscedastic::set_current: y has length %d, "
+                           "expected N = %d (genBART keeps N fixed; construct a "
+                           "new model to change N)", (int)y_new.n_elem, (int)N_);
+            if (!y_new.is_finite())
+                ai4b::stop("GBartHeteroscedastic::set_current: y must be finite");
+        }
+        if (it_p != end) {
+            const arma::vec& phi_new = it_p->second;
+            if (phi_new.n_elem != 1)
+                ai4b::stop("GBartHeteroscedastic::set_current: phi has length %d, "
+                           "expected 1", (int)phi_new.n_elem);
+            if (!(std::isfinite(phi_new[0]) && phi_new[0] > 0.0))
+                ai4b::stop("GBartHeteroscedastic::set_current: phi = %g, expected "
+                           "a finite value > 0", phi_new[0]);
+        }
+
+        // A value equal to the stored one is not written.
+        const bool new_X = it_X != end && !same_values(it_X->second, impl_->data().get("X"));
+        const bool new_y = it_y != end && !same_values(it_y->second, impl_->data().get("y"));
+        const bool new_p = it_p != end && !same_values(it_p->second, impl_->data().get("phi"));
+        if (new_p) {
+            // phi of the likelihood that the genbart_block child uses
+            // (cfg.lik), then the shared "phi" from its refresher.
+            static_cast<genbart::lik::heteroscedastic_lik*>(likelihood_.get())
+                ->set_phi(it_p->second[0]);
+            impl_->data().refresh_key("phi");
+        }
+        if (!new_X && !new_y) return;
+
+        // Write every copy step() uses: the block's own X / Y and the shared keys.
+        auto& blk = dynamic_cast<genbart_block&>(impl_->child(0));
+        if (new_X && new_y)
+            blk.set_data(arma::reshape(it_X->second, N_, x_ncol_), it_y->second, arma::vec());
+        else if (new_X)
+            blk.set_X(arma::reshape(it_X->second, N_, x_ncol_));
+        else
+            blk.set_Y(it_y->second);
+        if (new_X) impl_->data().set("X", it_X->second);
+        if (new_y) impl_->data().set("y", it_y->second);
+        // The forest's r at the training X, and "mean_r" / "mean" derived
+        // from it, in the shared data (get_current and predict_at({}) use
+        // them).
+        impl_->sync_child(0);
     }
 
     // Restore the full genBART forest from a serialized snapshot previously
@@ -455,33 +507,27 @@ public:
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
 
-    // Predict at new data. Takes a state_map with optional key "X".
-    //
-    //   * empty map, keep_history = FALSE:
-    //       r, mean, mean_r: the current r and exp(r) at the TRAINING X.
-    //       y_rep: posterior-predictive at TRAINING X from current draw.
-    //   * empty map, keep_history = TRUE:
-    //       r, mean, mean_r, y_rep: n_draws x N at training X, one row per
-    //              stored draw (documented shadow loop -- tree forests
-    //              cannot pass predict_at replaced-validation): r_d = the
-    //              stored r of draw d, mean_d = mean_r_d = exp(r_d).
-    //   * X supplied, keep_history = FALSE (or last_draw_only = TRUE):
-    //       r, mean: from current trees at X_new.
-    //       mean_r, y_rep: routed through the predict DAG (real
-    //              posterior-predictive at X_new from the current draw).
-    //   * X supplied, keep_history = TRUE: r, mean, mean_r, y_rep, each
-    //       n_draws x N_new, one row per stored draw d. r_d = the forest
-    //       stored at sweep d evaluated at X_new
-    //       (genbart_block::predict_history; no offset), mean_d = mean_r_d =
-    //       exp(r_d), y_rep_d ~ N(mean_d, phi_d * mean_d) per point, with
-    //       phi_d the phi of sweep d. With more than one stored draw this
-    //       requires keep_tree = TRUE (the forests of the stored draws are
-    //       stored only then); without it the call raises an error. With
-    //       keep_tree = FALSE and at most one stored draw, the one row comes
-    //       from the current forest.
-    //
-    // X is passed as a FLATTENED column-major vector under key "X"
-    // (length N_new * p); reshaped here back into an N_new x p matrix.
+    // Predict at new data. Takes a state_map with optional key "X", the
+    // declared data input: the N_new x p design FLATTENED column-major
+    // (length N_new * p); omitted, the training X is used. Any other key is
+    // ignored with one warning. Returns r, mean, mean_r and y_rep, each with
+    // N_new columns:
+    //   * keep_history = FALSE (or last_draw_only = TRUE): one row from the
+    //       current draw; r = the current r at the training X, or the
+    //       current trees evaluated at the supplied X; phi = the current phi.
+    //   * keep_history = TRUE: one row per stored draw d; r_d = the stored
+    //       r of draw d at the training X, or the forest stored at sweep d
+    //       evaluated at the supplied X (genbart_block::predict_history; no
+    //       offset), and phi_d = the phi of sweep d. At a supplied X with
+    //       more than one stored draw this requires keep_tree = TRUE (the
+    //       forests of the stored draws are stored only then); without it
+    //       the call raises an error. With keep_tree = FALSE and at most one
+    //       stored draw, the one row comes from the current forest.
+    // For each row, X, the forest node r (Ruling A: a forest is installed
+    // per draw) and phi go into a replaced context, and impl_->predict_at
+    // computes mean = mean_r = exp(r) and y_rep ~ N(mean_r, phi * mean_r)
+    // with the registered refreshers. Draws only from predict_rng_; does
+    // NOT modify MCMC state in any mode.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -495,103 +541,32 @@ public:
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("GBartHeteroscedastic::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        const bool has_X = new_data.find("X") != new_data.end();
-        for (const auto& kv : new_data) {
-            if (kv.first != "X") {
-                ai4b::stop("GBartHeteroscedastic::predict_at: unknown key "
-                           "'%s'. Valid keys: 'X' (flattened column-major "
-                           "N_new x p matrix) or empty map for posterior "
-                           "predictive at training X.",
-                           kv.first.c_str());
-            }
-        }
-
-        if (!has_X) {
-            // ---- Training-X posterior predictive ------------------------
-            if (use_history) {
-                // History mode at training X: per-draw y_rep_d from r_d and
-                // the phi of the same sweep.
-                AI4BayesCode::history_map hist = impl_->get_history();
-                const arma::mat& r_hist = hist.at("r");   // n_draws x N
-                const std::size_t n_draws = r_hist.n_rows;
-                const std::size_t N_local = r_hist.n_cols;
-                // Before the first sweep the history is the current state
-                // (one row) and no phi has been stored: that row uses the
-                // current phi.
-                if (!phi_hist_.empty() && phi_hist_.size() != n_draws) {
-                    ai4b::stop("GBartHeteroscedastic::predict_at: inconsistent "
-                               "history sizes (r=%d, phi=%d)",
-                               (int)n_draws, (int)phi_hist_.size());
-                }
-                auto* lik_ptr = static_cast<genbart::lik::heteroscedastic_lik*>(
-                    likelihood_.get());
-                arma::mat mean_mat(n_draws, N_local), yrep_mat(n_draws, N_local);
-                std::normal_distribution<double> norm(0.0, 1.0);
-                for (std::size_t d = 0; d < n_draws; ++d) {
-                    const double phi =
-                        phi_hist_.empty() ? lik_ptr->phi() : phi_hist_[d];
-                    for (std::size_t i = 0; i < N_local; ++i) {
-                        const double m  = std::exp(r_hist(d, i));
-                        const double sd = std::sqrt(phi * m);
-                        mean_mat(d, i)  = m;
-                        yrep_mat(d, i)  = m + sd * norm(predict_rng_);
-                    }
-                }
-                AI4BayesCode::history_map out;
-                out.emplace("r",      r_hist);
-                out.emplace("mean",   mean_mat);
-                out.emplace("mean_r", std::move(mean_mat));
-                out.emplace("y_rep",  std::move(yrep_mat));
-                return out;
-            }
-
-            // Stateful mode: route through the framework predict DAG so the
-            // training-X path returns a posterior-predictive y_rep. r, mean
-            // = exp(r) and mean_r (kept current by declare_invalidates) are
-            // nodes of the predict DAG and are returned with it.
-            const block_context empty;
-            block_context result = impl_->predict_at(empty, predict_rng_);
-            AI4BayesCode::history_map out;
-            {
-                const arma::vec& r = impl_->data().get("r");
-                arma::mat rm(1, r.n_elem), mm(1, r.n_elem);
-                for (std::size_t i = 0; i < r.n_elem; ++i) {
-                    rm(0, i) = r[i];
-                    mm(0, i) = std::exp(r[i]);
-                }
-                out.emplace("r",      std::move(rm));
-                out.emplace("mean",   std::move(mm));
-                out.emplace("mean_r", arma::mat(impl_->data().get("mean_r").t()));
-            }
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t i = 0; i < kv.second.n_elem; ++i)
-                    m(0, i) = kv.second[i];
-                out.emplace(kv.first, std::move(m));
-            }
-            return out;
-        }
-
-        // ---- New-X prediction -------------------------------------------
-        // Reconstruct X_new (N_new x p) from the flattened input.
-        const arma::vec& x_flat = new_data.at("X");
-        if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-            ai4b::stop("GBartHeteroscedastic::predict_at: flattened X length "
-                       "%d is not a multiple of p = %d",
+        // Data input X: the supplied value, else the training value.
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_flat.n_elem == 0 || (x_flat.n_elem % x_ncol_) != 0) {
+            ai4b::stop("GBartHeteroscedastic::predict_at: X has %d elements, not "
+                       "a positive multiple of p = %d",
                        (int)x_flat.n_elem, (int)x_ncol_);
         }
         const std::size_t n_new = x_flat.n_elem / x_ncol_;
-        arma::mat X_new = arma::reshape(x_flat, n_new, x_ncol_);
 
+        // The forest node r, one row per draw.
         auto& blk = dynamic_cast<genbart_block&>(impl_->child(0));
-
-        if (use_history) {
-            // History mode: one row per stored draw d, computed from the
-            // forest stored at sweep d and the phi of the same sweep.
-            arma::mat r_hist = blk.predict_history(X_new);  // n_draws x N_new
-            const std::size_t n_draws = r_hist.n_rows;
-            if (n_draws != blk.history_size()) {
+        arma::mat r_draws;
+        if (!use_history) {
+            r_draws = has_X
+                ? arma::mat(blk.predict_r(arma::reshape(x_flat, n_new, x_ncol_)).t())
+                : arma::mat(impl_->data().get("r").t());
+        } else if (!has_X) {
+            r_draws = impl_->get_history().at("r");          // n_draws x N
+        } else {
+            r_draws = blk.predict_history(arma::reshape(x_flat, n_new, x_ncol_));
+            if (r_draws.n_rows != blk.history_size()) {
                 // The forests are stored only with keep_tree = TRUE; without
                 // them predict_history returns one row (the current forest),
                 // which differs from the number of stored draws once more
@@ -606,64 +581,40 @@ public:
                                "current forest.", (int)blk.history_size());
                 ai4b::stop("GBartHeteroscedastic::predict_at: inconsistent "
                            "history sizes (forests=%d, r=%d)",
-                           (int)n_draws, (int)blk.history_size());
+                           (int)r_draws.n_rows, (int)blk.history_size());
             }
-            // Before the first sweep, or right after clear_history(), the
-            // history is the current state (one row) and no phi is stored:
-            // that row uses the current phi.
-            if (!phi_hist_.empty() && phi_hist_.size() != n_draws) {
-                ai4b::stop("GBartHeteroscedastic::predict_at: inconsistent "
-                           "history sizes (r=%d, phi=%d)",
-                           (int)n_draws, (int)phi_hist_.size());
-            }
-            auto* lik_ptr = static_cast<genbart::lik::heteroscedastic_lik*>(
-                likelihood_.get());
-            arma::mat mean_mat(n_draws, n_new), yrep_mat(n_draws, n_new);
-            std::normal_distribution<double> norm(0.0, 1.0);
-            for (std::size_t d = 0; d < n_draws; ++d) {
-                const double phi =
-                    phi_hist_.empty() ? lik_ptr->phi() : phi_hist_[d];
-                for (std::size_t i = 0; i < n_new; ++i) {
-                    const double m  = std::exp(r_hist(d, i));
-                    const double sd = std::sqrt(phi * m);
-                    mean_mat(d, i) = m;
-                    yrep_mat(d, i) = m + sd * norm(predict_rng_);
-                }
-            }
-            AI4BayesCode::history_map out;
-            out.emplace("r",      std::move(r_hist));
-            out.emplace("mean",   mean_mat);
-            out.emplace("mean_r", std::move(mean_mat));
-            out.emplace("y_rep",  std::move(yrep_mat));
-            return out;
+        }
+        const arma::uword n_draws = r_draws.n_rows;
+        // phi of each row: the phi of sweep d in the history path. Before
+        // the first sweep, or right after clear_history(), the history is
+        // the current state (one row) and no phi is stored: that row uses
+        // the current phi.
+        const double phi_cur = impl_->data().get("phi")[0];
+        if (use_history && !phi_hist_.empty() && phi_hist_.size() != n_draws) {
+            ai4b::stop("GBartHeteroscedastic::predict_at: inconsistent "
+                       "history sizes (r=%d, phi=%d)",
+                       (int)n_draws, (int)phi_hist_.size());
         }
 
-        arma::vec r = blk.predict_r(X_new);
-
-        // Route through the framework predict DAG so the new-X path returns
-        // a REAL posterior-predictive y_rep. Inject r (block name "r" ->
-        // valid replaced key); Pass-1 recomputes mean_r=exp(r); Pass-2
-        // samples y_rep ~ N(mean_r, phi*mean_r) using the current phi.
-        block_context replaced;
-        replaced["r"] = r;
-        block_context res = impl_->predict_at(replaced, predict_rng_);
-
+        // One impl_->predict_at call per row: X, r and phi installed, mean,
+        // mean_r and y_rep computed by the refreshers; r is added to the
+        // output, since impl_->predict_at returns no key of the replaced
+        // context.
         AI4BayesCode::history_map out;
-        // Echo r and mean (mean = exp(r)).
-        {
-            arma::mat rm(1, r.n_elem), mm(1, r.n_elem);
-            for (std::size_t i = 0; i < r.n_elem; ++i) {
-                rm(0, i) = r[i];
-                mm(0, i) = std::exp(r[i]);
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["X"]   = x_flat;
+            replaced["r"]   = arma::vec(r_draws.row(d).t());
+            replaced["phi"] = arma::vec{(use_history && !phi_hist_.empty())
+                                            ? phi_hist_[d] : phi_cur};
+            block_context res = impl_->predict_at(replaced, predict_rng_);
+            res["r"] = replaced["r"];
+            for (const auto& kv : res) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
-            out.emplace("r",    std::move(rm));
-            out.emplace("mean", std::move(mm));
-        }
-        for (const auto& kv : res) {
-            arma::mat m(1, kv.second.n_elem);
-            for (std::size_t i = 0; i < kv.second.n_elem; ++i)
-                m(0, i) = kv.second[i];
-            out.emplace(kv.first, std::move(m));
         }
         return out;
     }
@@ -705,6 +656,7 @@ private:
     std::unique_ptr<composite_block>     impl_;
     std::unique_ptr<genbart::likelihood> likelihood_;
     std::size_t                          x_ncol_ = 0;
+    std::size_t                          N_      = 0;   // fixed: genBART keeps N
     bool                                 keep_tree_    = false;
     bool                                 keep_history_ = false;
     std::vector<double>                  phi_hist_;   // phi of each sweep (keep_history_)
@@ -738,29 +690,31 @@ RCPP_MODULE(GBartHeteroscedastic_module) {
         .method("step", (void (GBartHeteroscedastic::*)())    &GBartHeteroscedastic::step, "Run one sweep.")
         .method("step", (void (GBartHeteroscedastic::*)(int)) &GBartHeteroscedastic::step,
                 "Run n RJMCMC sweeps.")
-        .method("get_current", &GBartHeteroscedastic::get_current,
-                "Return the current draw as a named list with $r, $mean "
-                "(= exp(r)) and $phi (dispersion). The serialized genBART "
-                "forest is available separately via get_tree().")
-        .method("get_tree",    &GBartHeteroscedastic::get_tree,
-                "Return the serialized genBART forest as a length-1 string "
-                "(round-trips through set_tree()).")
+        AI4BAYESCODE_BIND_GET_CURRENT(GBartHeteroscedastic)
         .method("set_current", &GBartHeteroscedastic::set_current,
-                "Overwrite working response (y) and/or X from a named "
-                "list. Supported keys: y, X (flattened column-major N x p). "
-                "r is read-only; use set_tree() to restore the forest.")
-        .method("set_tree",    &GBartHeteroscedastic::set_tree,
-                "Restore the genBART forest from a serialized snapshot "
-                "string previously obtained from get_tree().")
+                "Write any subset of the keys from a named list. Parameter: "
+                "phi (dispersion, one finite value > 0; a value below 1e-6 "
+                "is stored as 1e-6; drawn again in every sweep, after the "
+                "update of r given phi). DATA: "
+                "X (the N x p design, flattened column-major, length N * p) "
+                "and y (length-N finite response). N is fixed (genBART keeps "
+                "the number of observations): another length raises an "
+                "error; construct a new model to change N or p. Read-only "
+                "keys of get_current(): r (forest fit at the training X) "
+                "and mean (= exp(r)); accepted, no state change; set_tree() "
+                "restores a forest. No STRUCTURE argument. Any other key is "
+                "ignored with one warning. A value equal to the stored one "
+                "is not written; no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartHeteroscedastic::*)(Rcpp::List) const)
                     &GBartHeteroscedastic::predict_at_r,
-                "Predict at new data. Pass list(X = as.vector(X_new)) "
-                "(flattened column-major) for new-X, or an empty list for "
-                "training-X posterior predictive. keep_history = TRUE: one "
-                "row per stored draw (new X with more than one stored draw "
-                "requires keep_tree = TRUE). "
-                "Const, no state mutation.")
+                "Predict at new data. Pass list(X = X_new) (an N_new x p "
+                "matrix, or flattened column-major) for r, mean, mean_r and "
+                "y_rep at X_new, or an empty list for the training X. "
+                "keep_history = TRUE: one row per stored draw (new X with "
+                "more than one stored draw requires keep_tree = TRUE). Any "
+                "other key is ignored with one warning. Const, no state "
+                "mutation.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartHeteroscedastic::*)(Rcpp::List, bool) const)
                     &GBartHeteroscedastic::predict_at_r,
@@ -771,6 +725,12 @@ RCPP_MODULE(GBartHeteroscedastic_module) {
         .method("get_history", &GBartHeteroscedastic::get_history,
                 "Return the history as a named list of matrices "
                 "(r [n_draws x N], phi [n_draws x 1]).")
+        .method("get_tree",    &GBartHeteroscedastic::get_tree,
+                "Return the serialized genBART forest as a length-1 string "
+                "(round-trips through set_tree()).")
+        .method("set_tree",    &GBartHeteroscedastic::set_tree,
+                "Restore the genBART forest from a serialized snapshot "
+                "string previously obtained from get_tree().")
         .method("get_tree_history", &GBartHeteroscedastic::get_tree_history,
                 "Return per-draw serialized genBART forests (one per stored "
                 "draw when keep_tree=TRUE; else the current forest).")
@@ -787,6 +747,34 @@ RCPP_MODULE(GBartHeteroscedastic_module) {
 PYBIND11_MODULE(GBartHeteroscedastic, m) {
     AI4BayesCode::register_ai4bayescode_types(m);
 
+    pybind11::class_<GBartHeteroscedastic>(m, "GBartHeteroscedastic")
+        .def(pybind11::init<arma::mat, arma::vec,
+                            int, double, int, bool, bool>(),
+             pybind11::arg("X"),
+             pybind11::arg("y"),
+             pybind11::arg("ntrees")       = 50,
+             pybind11::arg("phi_init")     = 1.0,
+             pybind11::arg("rng_seed")     = 1,
+             pybind11::arg("keep_tree")    = false,
+             pybind11::arg("keep_history") = false)
+        .def("step", (void (GBartHeteroscedastic::*)())    &GBartHeteroscedastic::step, "Run one sweep.")
+        .def("step", (void (GBartHeteroscedastic::*)(int)) &GBartHeteroscedastic::step,
+             pybind11::arg("n_steps"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GBartHeteroscedastic)
+        .def("set_current",     &GBartHeteroscedastic::set_current,
+             pybind11::arg("params"))
+        .def("predict_at",
+             &GBartHeteroscedastic::predict_at_py,
+             pybind11::arg("new_data"),
+             pybind11::arg("last_draw_only") = false)
+        .def("get_dag",         &GBartHeteroscedastic::get_dag)
+        .def("get_history",     &GBartHeteroscedastic::get_history)
+        .def("get_tree",        &GBartHeteroscedastic::get_tree)
+        .def("set_tree",        &GBartHeteroscedastic::set_tree,
+             pybind11::arg("tree_s"))
+        .def("get_tree_history", &GBartHeteroscedastic::get_tree_history)
+        AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GBartHeteroscedastic);
+
     // genBART draws from its OWN thread-local kernel RNG stream
     // (bart_rng in bart_pure_cpp/src/r_compat.h); the std::mt19937 passed
     // to step() is ignored. The constructor seeds the kernel stream with a
@@ -801,34 +789,6 @@ PYBIND11_MODULE(GBartHeteroscedastic, m) {
           "Seed the genBART kernel RNG stream of the calling thread. A "
           "constructor with rng_seed != 0 seeds the stream itself, which "
           "replaces a seed set before the construction.");
-
-    pybind11::class_<GBartHeteroscedastic>(m, "GBartHeteroscedastic")
-        .def(pybind11::init<arma::mat, arma::vec,
-                            int, double, int, bool, bool>(),
-             pybind11::arg("X"),
-             pybind11::arg("y"),
-             pybind11::arg("ntrees")       = 50,
-             pybind11::arg("phi_init")     = 1.0,
-             pybind11::arg("rng_seed")     = 1,
-             pybind11::arg("keep_tree")    = false,
-             pybind11::arg("keep_history") = false)
-        .def("step", (void (GBartHeteroscedastic::*)())    &GBartHeteroscedastic::step, "Run one sweep.")
-        .def("step", (void (GBartHeteroscedastic::*)(int)) &GBartHeteroscedastic::step,
-             pybind11::arg("n_steps"))
-        .def("get_current",     &GBartHeteroscedastic::get_current)
-        .def("get_tree",        &GBartHeteroscedastic::get_tree)
-        .def("set_current",     &GBartHeteroscedastic::set_current,
-             pybind11::arg("params"))
-        .def("set_tree",        &GBartHeteroscedastic::set_tree,
-             pybind11::arg("tree_s"))
-        .def("predict_at",
-             &GBartHeteroscedastic::predict_at_py,
-             pybind11::arg("new_data"),
-             pybind11::arg("last_draw_only") = false)
-        .def("get_dag",         &GBartHeteroscedastic::get_dag)
-        .def("get_history",     &GBartHeteroscedastic::get_history)
-        .def("get_tree_history", &GBartHeteroscedastic::get_tree_history)
-        AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GBartHeteroscedastic);
 }
 #endif
 
@@ -854,8 +814,8 @@ int main() {
     const double phi_true = 0.5;
 
     std::mt19937_64 gen(20260622ULL);
-    std::uniform_real_distribution<double> unif(-1.0, 1.0);
-    std::normal_distribution<double>       znorm(0.0, 1.0);
+    std::uniform_real_distribution<double> unif(-1.0, 1.0);  // Uniform on [-1, 1); E[X] = 0
+    std::normal_distribution<double>       znorm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
 
     arma::mat X(N, p);
     arma::vec y(N);

@@ -23,8 +23,9 @@
 //        with both blocks frozen and Intercept loaded as -5, then 5, the rows
 //        of the held draws are centred on -5 and 5 respectively;
 //    C5  last_draw_only = true, and a keep_history = false model, return one
-//        row drawn from the current state (bit for bit as in C4); a
-//        non-empty new_data throws std::runtime_error;
+//        row drawn from the current state (bit for bit as in C4); a key of
+//        new_data that is not a declared data input is ignored (one warning)
+//        and the call returns y_rep as for an empty new_data;
 //    C6  clear_history() (clear_history_contract.hpp): after k1 sweeps,
 //        clear_history() and k2 sweeps, get_history() equals the last k2
 //        rows of a run without the call and y_rep has k2 rows;
@@ -209,14 +210,18 @@ int main() {
     s3["phi"] = arma::linspace<arma::vec>(-1.0, 1.0, N);
     m.set_current(s3);
     const auto g3 = m.get_current();
-    bool c3 = same_bits(impl(m).child(0).current(), s3.at("phi"));
-    for (const auto& kv : s3) c3 = c3 && same_bits(g3.at(kv.first), kv.second);
+    bool c3 = same_bits(impl(m).child(0).current(), s3.at("phi")) &&
+              same_bits(g3.at("phi"), s3.at("phi"));
     // The joint block holds tau and sigma through their logarithms, so its
-    // natural values equal the loaded ones up to rounding (rel. 1e-12).
+    // natural values equal the loaded ones up to rounding (rel. 1e-12), and
+    // get_current() reports the values the block publishes, bit for bit.
     const arma::vec& jb = impl(m).child(1).current();
     const arma::vec want{2.0, 3.0, 0.75};
     c3 = c3 && jb.n_elem == 3 &&
-         arma::max(arma::abs(jb - want) / arma::abs(want)) <= 1e-12;
+         arma::max(arma::abs(jb - want) / arma::abs(want)) <= 1e-12 &&
+         same_bits(g3.at("Intercept"), arma::vec{jb[0]}) &&
+         same_bits(g3.at("tau"), arma::vec{jb[1]}) &&
+         same_bits(g3.at("sigma"), arma::vec{jb[2]});
     check(c3, "C3 the loaded values are reported and held by the blocks");
 
     // C4
@@ -280,11 +285,14 @@ int main() {
               "C5 keep_history = false: one row, drawn from the current state");
         AI4BayesCode::state_map nd;
         nd["node_idx"] = node;
-        bool runtime_error = false;
-        try { (void)m.predict_at(nd); }
-        catch (const std::runtime_error&) { runtime_error = true; }
-        catch (const std::exception&) {}
-        check(runtime_error, "C5 a non-empty new_data throws std::runtime_error");
+        bool ignored = false;
+        try {
+            const auto p3 = m.predict_at(nd);
+            ignored = p3.size() == 1 && p3.count("y_rep") &&
+                      p3.at("y_rep").n_rows == 1 && p3.at("y_rep").n_cols == N;
+        } catch (const std::exception&) {}
+        check(ignored, "C5 a key of new_data that is not a data input is ignored: "
+                       "y_rep is returned as for an empty new_data");
     }
 
     // C6

@@ -8,7 +8,7 @@ description: |
   Authoritative recipe for code-generating samplers for any
   hierarchical model with group-level Gaussian random effects
   (theta_j ~ Normal(mu, sigma)). Covers pattern recognition,
-  the funnel geometry problem, the MANDATORY non-centered
+  the funnel geometry problem, the default non-centered
   reparameterization, joint_nuts_block slice ordering,
   log-density and gradient structure, dense-metric escalation
   rule, crossed-effects (multiple hierarchies), and a
@@ -98,13 +98,20 @@ For any hierarchical model matching Sec.1, the wrapper MUST:
 2. Use the **non-centered reparameterization**:
    `alpha_j = mu + sigma_alpha * alpha_raw_j`,
    with `alpha_raw_j ~ Normal(0, 1)` as the SAMPLED parameter.
-3. Compute `alpha_j` deterministically AFTER each step in the
-   wrapper and write it to shared_data, so y_rep and downstream
-   generated quantities can read it.
+   A level kept centered or partially non-centered requires a
+   `// Sampling note: <reason>` line, the reason stating the data
+   property (e.g. many observations per group), within the 20 lines
+   above the code that declares that level (its slot in the joint
+   log-density layout) -- Check #24(a).
+3. Register a deterministic refresher `register_refresher("alpha", ...)`
+   that computes `alpha = mu + sigma_alpha * alpha_raw` from shared_data,
+   and list `alpha` in `declare_invalidates(<joint block name>, {...})`,
+   so y_rep and downstream generated quantities are computed from the
+   current `alpha`.
 
 This rule applies REGARDLESS of:
 - Whether the user prompt uses centered or non-centered notation.
-  Always implement NC.
+  Implement NC by default (item 2).
 - The number of groups J. There is no "small enough J" exception.
 - The number of fixed-effects coefficients P. Always include `beta`
   in the same joint block.
@@ -146,6 +153,10 @@ cfg.log_density_grad = [&, J, P, group_idx_key, y_key, x_key,
     (const arma::vec& theta_cat,
      const block_context& ctx,
      arma::vec* grad_nat) -> double {
+
+    if (theta_cat.n_elem != 3 + J + P)                 // size guard
+        ai4b::stop("joint log-density: theta_cat has length %d, expected 3 + J + P = %d",
+                   (int)theta_cat.n_elem, (int)(3 + J + P));
 
     // 1. Slice the joint vector.
     const double mu          = theta_cat[0];
@@ -341,9 +352,10 @@ Composite Gibbs sweep:
    `(mu_b, sigma_b, b_raw)` against current `sigma_y`.
 
 Both blocks compute their own residuals using the OTHER hierarchy's
-current `a` (or `b`) values. Wrapper computes `a = mu_a + sigma_a *
-a_raw` and `b = mu_b + sigma_b * b_raw` after each step, writes to
-shared_data.
+current `a` (or `b`) values. The wrapper registers refreshers for
+`a = mu_a + sigma_a * a_raw` and `b = mu_b + sigma_b * b_raw`,
+invalidated by Block 1 and Block 2 respectively, so each block's
+log-density is evaluated at the other hierarchy's current value.
 
 This is correct under the standard Gibbs-on-conditional argument:
 each block targets its own conditional given the other block's
@@ -390,6 +402,7 @@ posterior at R-hat 1.02-1.07, with three of four parameters under the 1.05
 gate. Write the offsets out for THIS layout:
 
 ```
+guard (ai4b::stop): theta_cat.n_elem == 2 + J + P
 grad[0]         = d/d mu_alpha
 grad[1]         = d/d sigma_alpha
 grad[2 + g]     = d/d alpha_raw_g      g = 0..J-1
@@ -409,7 +422,7 @@ and any GLMM with a single hierarchy.
 Escalate the metric when EITHER signal shows the diagonal metric is inadequate
 at the 20k+20k budget -- MEASURE, do NOT predict from dimension or model family:
 
-- 2-chain rhat > 1.05 on the joint posterior (diagonal cannot converge), OR
+- 2-chain rhat > 1.01 on the joint posterior (diagonal cannot converge), OR
 - LOW ess_ratio EVEN WHEN R-hat PASSES (ess_ratio = min-ESS / n_keep in the
   WARN/FAIL zone the runner already flags, < ~0.01). A diagonal metric can reach
   rhat < 1.05 at 20k draws while being an order of magnitude LESS EFFICIENT than
@@ -431,7 +444,7 @@ ESCALATE BY MEASUREMENT, keep only if it helps (do NOT enable dense blindly):
    diagonal (another `.cpp` change, re-checked the same way). The inefficiency is NOT a rotated-metric problem; the real fix is a
    reparameterization (NC for a residual funnel) or a specialized block
    (`gmrf_precision_block` / `gmrf_whitened_ess_block` for spatial ICAR / CAR;
-   whitened ESS for dense GP latents). A speculative dense metric can be SLOWER
+   whitened single joint_nuts_block for dense GP latents). A speculative dense metric can be SLOWER
    and can FAIL on some geometries -- that is why this is measure-then-keep.
 
 ```cpp
@@ -466,14 +479,17 @@ Before declaring a hierarchical wrapper complete, verify:
       `(mu_alpha, sigma_alpha, sigma_y, alpha_raw, beta)`.
 - [ ] Slice ordering matches Sec.4 (or Sec.6 for crossed).
 - [ ] `alpha_raw` is the sampled parameter; `alpha = mu + sigma_alpha
-      * alpha_raw` is computed deterministically in the wrapper after
-      each step and written to `shared_data["alpha"]`.
+      * alpha_raw` is computed by a refresher that the joint block
+      invalidates and written to `shared_data["alpha"]`.
+- [ ] If `get_current()` returns the derived `alpha`, `set_current`
+      accepts it as a read-only key: no state change, no warning
+      (`skills/stateful_interface.md` Sec.4.3).
 - [ ] `y_rep` stochastic refresher reads `alpha` (not `alpha_raw`)
       and `beta` from shared_data.
 - [ ] Hand-coded gradient + autodiff verification (Check #12) PASS.
 - [ ] 2-chain rhat at 20k+20k < 1.05 on `(mu_alpha, sigma_alpha,
-      sigma_y, alpha_raw)`. If not: enable `use_dense_metric` with
-      Check #18 justification.
+      sigma_y, alpha_raw)`. If not, or if it is above 1.01 (Sec.8):
+      enable `use_dense_metric` with Check #18 justification.
 - [ ] Cross-impl rhat against Stan reference (sim1) < 1.05 on
       `(mu_alpha, sigma_alpha, sigma_y, alpha)` with appropriate
       relabeling (none needed -- alpha_raw + recovered alpha are
@@ -492,12 +508,13 @@ patterns at review:
    index `g(n)`. The group index is a fixed observed feature, NOT
    a latent.
 3. Centered parameterization (`alpha ~ Normal(mu, sigma)` directly,
-   without the alpha_raw layer) inside the joint block. Even joint
+   without the alpha_raw layer) inside the joint block, with no
+   `// Sampling note:` line stating the data property (Sec.3 item 2). Even joint
    NUTS can struggle with the centered funnel under diagonal metric;
    NC is structurally cleaner.
 4. Putting `alpha` (the RE values) in shared_data as a SAMPLED key.
    `alpha` is DERIVED from `(mu, sigma_alpha, alpha_raw)`. Register
-   it via `register_refresher` if downstream blocks need it; do
+   it via `register_refresher` (Sec.3 item 3); do
    NOT ship a `nuts_block(alpha)`.
 5. Multiple Gibbs sweeps over disjoint subsets of
    `(mu, sigma_alpha, alpha_raw)`. Even if each conditional is

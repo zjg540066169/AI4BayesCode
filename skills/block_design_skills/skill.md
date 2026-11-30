@@ -112,9 +112,9 @@ blocks it pairs with) -- do NOT write a full worked example here; that lives in 
 **(f) Example path** -- `examples/<Model>.cpp`, the Tier-A reference example IF one was authored.
 The EXAMPLE phase is OPTIONAL but STRONGLY RECOMMENDED (`00_flow.md` Sec.1): it is the cheapest
 end-to-end check of the block and what a future registry submission needs, but the user may
-decline, in which case the bundle simply has no example. The file is discovered as the
-bundle's `examples/<Model>.cpp`; optionally record its path in the manifest's OPTIONAL `Example:`
-field (Sec.3.2) for non-standard names.
+decline, in which case the bundle simply has no example. Record its path in the manifest's
+`Example:` field (Sec.3.2; REQUIRED when an example is authored: `block_catalogue/index.md` and the
+install report use only this field for the example path).
 
 ### 2.2 Block-SPECIFIC failure modes (`BL#`) -- in a SEPARATE validation skill, NOT this file
 
@@ -147,7 +147,9 @@ Draw them from the Stage 1-3 answers. Typical sources (keep only the ones that a
  their topology/likelihood (cite the block's own test results, never invent numbers).
 
 For any **generic** failure mode (Jacobian discipline, RNG separation, dense-metric misuse,
-non-centering of a centered scale-governed effect = hard Check #24(a) FAIL), DO NOT restate
+non-centering of a centered scale-governed effect = hard Check #24(a) FAIL unless the 20 lines
+above the code that declares that level contain a `// Sampling note: <reason>` line stating the
+data property), DO NOT restate
 it -- cite the defining file (`validator.md` check #N, or the relevant `system_design` module)
 and move on. Per the 2026-06-20 audit: no phantom "Check #11.7"; dense metric is a
 diagnostic-driven escalation (start diagonal, measure, escalate), NOT a dimension threshold;
@@ -161,6 +163,7 @@ visibly obeys the delimitation rule:
 ```
 ## Shared conventions (cited, not restated)
 - interface contract (core-6 R methods + kernel-control: freeze/unfreeze/get_frozen/clear_history + readapt_NUTS iff NUTS-family child): system_design Sec.1 (interface.md)
+- wrapper member-function behaviour: skills/stateful_interface.md
 - constraint transforms / the 15 joint_constraint kinds: constraints.md
 - block-selection / Exception taxonomy: codegen_priors.md Sec.2b
 - metric + warmup policy: system_design Sec.13 (families.md)
@@ -202,7 +205,7 @@ ONE identity. Three derivations are ENFORCED CONVENTIONS, NOT fields:
 
 | Field | Purpose | When |
 |---|---|---|
-| `Example` | Tier-A reference path | if `examples/<Model>.cpp` authored |
+| `Example` | Tier-A reference path | REQUIRED if `examples/<Model>.cpp` authored |
 | `LabelSwitching` | `true` if the target is permutation-invariant over K exchangeable components (finite mixture / HMM / LDA / BNP clusters) -> its draws need POST-MCMC relabeling; `false` / absent otherwise | **conditionally REQUIRED: set `true` whenever the block is exchangeable** (design.md Stage 2 rule). Signals the analysis / runner layer to relabel per `label_switching.md`; the block itself NEVER resolves labels |
 | `Maintainer` | contact | **REQUIRED at submission** [FUTURE] |
 | `ChecksApplicable` | core `#N` faced + block-local `BL#` defined | informational locally; submission uses it |
@@ -223,8 +226,7 @@ ONE identity. Three derivations are ENFORCED CONVENTIONS, NOT fields:
 ### 3.4 Filled example (locked example -- reproduce this shape)
 
 ```
-Block: poisson_icar_ess_block # => class poisson_icar_ess_block; header <Block>.hpp;
- # bundle blocks_local/<Block>/
+Block: poisson_icar_ess_block
 Version: 0.1.0
 Title: Elliptical-slice sampler for sparse-GMRF latent fields
 Description: ESS (Murray 2010) on an implicit GMRF prior via sparse-Q backsolve,

@@ -74,9 +74,9 @@ likelihood and classify:
 | `y ~ N(alpha + X beta, sigma^2)` -- additive linear mean | **High** | `joint_nuts_block(alpha, beta, sigma)` |
 | `y ~ N(X beta + Z u, sigma^2)`, `u ~ N(0, tau^2)` -- fixed + random effect sharing mean | **High** | `joint_nuts_block(alpha, beta, u_raw, tau, sigma)` -- non-centered `u = tau * u_raw`, so tau belongs with the raw effects it multiplies (Mode 1). Then read the hierarchical row below, which governs. |
 | Correlation between continuous params visible in the generative model | **High** | joint |
-| Hierarchical hyperparameter over vector of children: `u_i ~ N(mu_u, tau^2)` -- hyper and children both continuous | **High** (REQUIRED) | **MANDATORY: read `skills/hierarchical_re.md` in full BEFORE generating code.** Single `joint_nuts_block` over `(mu_u, tau, [sigma_y if Gaussian likelihood], u_raw, beta)` with **non-centered (NC) reparameterization** `u_i = mu_u + tau * z_i, z_i ~ N(0, 1)`. NEVER split these across separate `nuts_block`s -- the funnel between `(tau, u_i)` returns immediately, even with NC, because separated Gibbs steps re-create the inverse funnel (Betancourt-Girolami 2015 Sec.3.3). Empirical failure mode: coverage collapses well below nominal vs the reference across single-RE hierarchical models (centered and non-centered) and a binomial-RE model -- caused by separate-block composition, not by the parameterization label. The rule applies regardless of G (no "small enough G" exception). Set `cfg.use_dense_metric = true` as a Check #18 escalation when 2-chain rhat > 1.05 OR ess_ratio is low (the WARN/FAIL zone) at 20k+20k on the joint posterior -- START DIAGONAL, measure, then escalate, and measure-then-keep (keep dense only if ESS materially improves, else revert -- see `hierarchical_re.md Sec.8`); do NOT gate dense on a dimension threshold (large G makes dense *likely*, not mandatory -- confirm via R-hat/ESS). For CROSSED effects (e.g. `a_g + b_s` with shared `sigma_y`): TWO joint_nuts_block instances, one per RE level, sharing `sigma_y` via shared_data; see `hierarchical_re.md Sec.6`. |
-| **Multivariate hierarchical** with d-dim per-unit random effects: `u_i ~ MultiNormal(0, Sigma)` where `Sigma` has d scale parameters `sigma_1..sigma_d` and possibly correlations `rho_{jk}` (e.g., bivariate normal latent species effect, random intercept + slope, multi-output GLMM) | **High** | **`joint_nuts_block` over `(sigma_1..sigma_d` POSITIVE`, [rho_jk` REAL via z-transform`], u_raw[G*d]` REAL`)`** -- the d scales, the d*(d-1)/2 correlations, and the G*d non-centered raw effects are all multiplicatively / Cholesky-coupled and CANNOT be separated into independent NUTS blocks without catastrophic cross-impl bias (same bug class as univariate hierarchical-LM: separated POSITIVE-scale + REAL-vec joint NUTS gives wrong cross-impl posteriors even when single-chain rhat looks fine). at large `G*d` dense metric is often needed, but **start diagonal and escalate to `cfg.use_dense_metric = true` as a Check #18 step only when R2/R3 diagnostics show diagonal is inadequate (rhat > 1.05 OR low ess_ratio), measure-then-keep per `hierarchical_re.md Sec.8`** (measure, don't predict -- no fixed dimension threshold). For `Sigma` parameterization: the simplest correct path is `Sigma = diag(sigma) * L_corr * L_corr' * diag(sigma)` with `L_corr` from `cholesky_corr` constraint sampled in its own block, leaving `(sigma, u_raw)` jointly POSITIVE+REAL in the joint block. For d=2 with a single correlation `rho`, a reparameterization `rho = 2*sigmoid(z_rho) - 1` keeps `z_rho` in the joint block as REAL. |
-| BART tree ensemble + residual sigma (BART has its own kernel) | Low | `bart_block` + `nuts_block(sigma)` (specialized, NOT joint) |
+| Hierarchical hyperparameter over vector of children: `u_i ~ N(mu_u, tau^2)` -- hyper and children both continuous | **High** (REQUIRED) | **MANDATORY: read `skills/hierarchical_re.md` in full BEFORE generating code.** Single `joint_nuts_block` over `(mu_u, tau, [sigma_y if Gaussian likelihood], u_raw, beta)` with **non-centered (NC) reparameterization** `u_i = mu_u + tau * z_i, z_i ~ N(0, 1)`. NEVER split these across separate `nuts_block`s -- the funnel between `(tau, u_i)` returns immediately, even with NC, because separated Gibbs steps re-create the inverse funnel (Betancourt-Girolami 2015 Sec.3.3). Empirical failure mode: coverage collapses well below nominal vs the reference across single-RE hierarchical models (centered and non-centered) and a binomial-RE model -- caused by separate-block composition, not by the parameterization label. The rule applies regardless of G (no "small enough G" exception). Set `cfg.use_dense_metric = true` as a Check #18 escalation when 2-chain rhat > 1.01 OR ess_ratio is low (the WARN/FAIL zone) at 20k+20k on the joint posterior -- START DIAGONAL, measure, then escalate, and measure-then-keep (keep dense only if ESS materially improves, else revert -- see `hierarchical_re.md Sec.8`); do NOT gate dense on a dimension threshold (large G makes dense *likely*, not mandatory -- confirm via R-hat/ESS). For CROSSED effects (e.g. `a_g + b_s` with shared `sigma_y`): TWO joint_nuts_block instances, one per RE level, sharing `sigma_y` via shared_data; see `hierarchical_re.md Sec.6`. |
+| **Multivariate hierarchical** with d-dim per-unit random effects: `u_i ~ MultiNormal(0, Sigma)` where `Sigma` has d scale parameters `sigma_1..sigma_d` and possibly correlations `rho_{jk}` (e.g., bivariate normal latent species effect, random intercept + slope, multi-output GLMM) | **High** | **`joint_nuts_block` over `(sigma_1..sigma_d` POSITIVE`, [rho_jk` REAL via z-transform`], u_raw[G*d]` REAL`)`** -- the d scales, the d*(d-1)/2 correlations, and the G*d non-centered raw effects are all multiplicatively / Cholesky-coupled and CANNOT be separated into independent NUTS blocks without catastrophic cross-impl bias (same bug class as univariate hierarchical-LM: separated POSITIVE-scale + REAL-vec joint NUTS gives wrong cross-impl posteriors even when single-chain rhat looks fine). at large `G*d` dense metric is often needed, but **start diagonal and escalate to `cfg.use_dense_metric = true` as a Check #18 step only when R2/R3 diagnostics show diagonal is inadequate (rhat > 1.01 OR low ess_ratio), measure-then-keep per `hierarchical_re.md Sec.8`** (measure, don't predict -- no fixed dimension threshold). For `Sigma` parameterization: the simplest correct path is `Sigma = diag(sigma) * L_corr * L_corr' * diag(sigma)` with `L_corr` a `CHOLESKY_CORR` slice of the same joint block as `(sigma, u_raw)`. For d=2 with a single correlation `rho`, a reparameterization `rho = 2*sigmoid(z_rho) - 1` keeps `z_rho` in the joint block as REAL. |
+| BART tree ensemble + residual sigma (BART has its own kernel) | Low | `bart_block` + `univariate_slice_sampling_block(sigma)` (specialized, NOT joint) |
 | Polya-Gamma augmented logistic (conjugate after augmentation) | Low | **`pg_logistic_block`** -- 10-100x faster than NUTS-on-logistic for p < 1000. **LINEAR LOGISTIC ONLY -- NOT for logistic BART** (use `genbart_block + logistic_lik` instead; PG breaks BART's tree-scale identifiability). |
 | Poisson / NB / heteroscedastic / AFT / beta / gamma_shape BART | Medium | **`genbart_block` with the matching `genbart::lik::*`** (Linero 2022 RJMCMC with Laplace leaf proposals; the single primitive handles all 10 shipped likelihoods + user-supplied). WARNING **genbart's RJMCMC is much slower than `bart_block` -- this row is for genuinely NON-Gaussian responses ONLY. A plain Gaussian mean is `bart_block` (NOT `genbart_block + normal_lik`); an additive / varying-coefficient Gaussian BART (VC-BART) is backfitting `bart_block`s + `weights_key`, see the `bart_block` card -- NOT a custom genbart likelihood.** Reference examples shipped: `examples/GBartPoisson.cpp` (count regression), `GBartHeteroscedastic.cpp` (mean = variance = exp(r)). For NB / AFT / beta / gamma_shape / beta_binomial, the agent should compose from `GBartPoisson.cpp` + the corresponding `genbart::lik::*` likelihood header in `bart_pure_cpp/src/GENBART/likelihoods/`. |
 | Bernoulli BART (binary classification) | Medium | **`genbart_block + logistic_lik`** directly (no augmentation) -- see `examples/GBartLogistic.cpp`. Do NOT use `pg_logistic_block + bart_block` -- PG's kappa = y - 0.5 pseudo-response breaks BART's Gaussian-observation tree-scale identifiability. |
@@ -84,15 +84,15 @@ likelihood and classify:
 | Dirichlet-Categorical conjugate | Low | `dirichlet_gibbs_block` + `categorical_gibbs_block` |
 | GP regression with **Gaussian** observation likelihood | (no latent f sampled) | **Marginal-likelihood architecture**: integrate f out, sample only `(amplitude, lengthscale, sigma)` from `y ~ N(0, K + sigma^2 I)` via one `joint_nuts_block` (3 POSITIVE slices). Analytic gradient via Rasmussen & Williams Sec.5.5 Eq. (5.9) `0.5 tr((alpha alpha' - K^-1) dK/dtheta)`. NO ESS, NO latent f or z. See `examples/GPRegression.cpp`. Matches Stan / libgp / GaussianProcesses. |
 | Latent **dense GP** + **non-Gaussian** likelihood (GP classification, GP regression with Poisson / Student-t / NB observations) | **High** -- `(amp, f)` is a funnel, and whitening alone does not fix it if `(amp, ell)` and `z` are then Gibbs-alternated | **Whitened, in ONE `joint_nuts_block`**: reparameterise `f = L(amp, ell) * z` with `z ~ N(0, I)`, and put `[{amp,1,POSITIVE},{ell,1,POSITIVE},{z,N,REAL}]` in a SINGLE `joint_nuts_block` (diagonal metric). The GP prior's `-0.5 log\|K\|` cancels against the whitening Jacobian, so the density is `loglik(y \| L z) - 0.5 z'z + log p(amp) + log p(ell)`. Use a MULTIPLICATIVE jitter `K = amp^2 (R + eps I)` so that `L = amp * L_R` holds exactly and `d/d amp = (r . f) / amp` is O(N) (`r = d loglik / d f`); only the lengthscale needs the Cholesky derivative `dL = L Phi(L^-1 dK L^-T)`, `Phi(A) = tril(A)` with the diagonal halved (Murray 2016). Do NOT split this into a hyperparameter block plus an `elliptical_slice_sampling_block` on z: with z held fixed `p(theta \| z, y)` is far sharper than `p(theta \| y)`, so the alternation random-walks -- measured on `examples/GPClassification.cpp`'s own dataset at 4 chains x (1000 + 2000), amp R-hat 1.62 (ESS 7) diagonal / 1.10 (ESS 28) dense, against 1.001 (ESS 1937) for the single joint block. See `examples/GPClassification.cpp`. |
-| Latent **sparse GMRF** (Q sparse PSD: CAR / ICAR / RW1 / RW2 / 2D lattice GMRF) + **non-Gaussian** likelihood (Poisson / Bernoulli / Student-t / NB / log-Gaussian Cox) | N/A for the latent x | **`gmrf_whitened_ess_block`** (Murray 2010 ESS on the IMPLICIT GMRF prior; Rue 2001 sparse-Cholesky permuted backsolve for prior draws). User supplies `Q_fn(ctx) -> arma::sp_mat` and `log_lik(x, ctx) -> double`. Strictly more efficient than the dense `elliptical_slice_sampling_block` path when Q is sparse (e.g. 4-NN / 6-NN lattice -- Q has O(n) non-zeros, dense Sigma has n^2 non-zeros). Sum-to-zero preserved exactly by ESS rotation linearity. Compose with `nuts_block` for hyperparameters (linear-predictor intercept on the real line, log-precision on the positive line, ...). See `block_catalogue/index.md` `gmrf_whitened_ess_block` section for the example recipe and verified convergence budgets at N=16 / N=64. |
-| GP hyperparameters under the **whitened ESS** path -- known `(amp, ell)` **banana ridge** | **High** for `(log_amp, log_ell)` | Default: one `joint_nuts_block({amp, ell})` (POSITIVE x 2), reading the latent `z` and computing the likelihood at proposed `(amp, ell)` via `f = L(amp, ell) * z`. Modular per-slice NUTS slow-mixes along the banana ridge (5-10x ESS loss on `amp` at long chains) and is NOT recommended even as a starting point. If `ell` ESS is still inadequate at the extended budget, escalate to a reverse-mode Cholesky-AD analytic gradient inside the joint log-density. See `block_catalogue/index.md` "GP convergence troubleshooting ladder". |
+| Latent **sparse GMRF** (Q sparse PSD: CAR / ICAR / RW1 / RW2 / 2D lattice GMRF) + **non-Gaussian** likelihood (Poisson / Bernoulli / Student-t / NB / log-Gaussian Cox) | N/A for the latent x | **`gmrf_whitened_ess_block`** (Murray 2010 ESS on the IMPLICIT GMRF prior; Rue 2001 sparse-Cholesky permuted backsolve for prior draws). User supplies `Q_fn(ctx) -> arma::sp_mat` and `log_lik(x, ctx) -> double`. Strictly more efficient than the dense `elliptical_slice_sampling_block` path when Q is sparse (e.g. 4-NN / 6-NN lattice -- Q has O(n) non-zeros, dense Sigma has n^2 non-zeros). Sum-to-zero preserved exactly by ESS rotation linearity. Compose with ONE `joint_nuts_block` over the hyperparameters (intercept REAL, precision `kappa` POSITIVE, ...); its log-density includes log p(x \| kappa) = 0.5 rank(Q_base) log kappa - 0.5 kappa x'Q_base x (`Q = kappa * Q_base`), and x is in its `declare_dependencies` list (the elliptical step accepts on log_lik alone). See `block_catalogue/index.md` `gmrf_whitened_ess_block` section for the example recipe and verified convergence budgets at N=16 / N=64. |
+| GP hyperparameters under the **whitened ESS** path -- known `(amp, ell)` **banana ridge** | **High** for `(log_amp, log_ell)` | Do not use this path: `(amp, ell, z)` go in ONE `joint_nuts_block` (the dense-GP row above, `examples/GPClassification.cpp`). See `block_catalogue/index.md` "GP convergence troubleshooting ladder". |
 | 1-D time-series GP | N/A | `celerite_gp_block` + `univariate_slice_sampling_block` on hyperparameters |
-| **Reduced-rank GP (HSGP / Hilbert-space GP)** -- `f(x) = sum_m sqrt(spd(ell)_m) * z_m * phi_m(x)` | **High** -- `(amp, ell, z[M])` is a 3-way funnel + (Intercept, sum z phi) ridge | Reparameterise log_amp, log_ell, log_sigma to REAL; ONE `joint_nuts_block` (real-only) with `cfg.use_dense_metric = true` over `(Intercept, log_amp, log_ell, log_sigma, z[M])`. Add `+log_amp + log_ell` Jacobians manually. Identity metric on this geometry produces ESS=1-3 on amp/ell, so the dense metric is required here. See `examples/HSGPRegression.cpp`. |
-| **Penalised B-spline / smoothing spline** -- `f(x) = Bsp(x) . (sds * z)` non-centered | **High** -- (Intercept, basis-coef-mean) ridge + (sds, z) funnel | Same pattern as HSGP: ONE `joint_nuts_block` (real-only) with `use_dense_metric = true` over `(Intercept, log_sds, log_sigma, z[K_s])`. Manual Jacobian for log_sds. See `examples/BSplineRegression.cpp`. |
-| **ICAR / BYM / spatial CAR random effect** + **Gaussian** observation | Improper prior on phi (sum-to-zero needed) + (Intercept, mean phi) ridge | **Hybrid composite**: `gmrf_precision_block` over `phi[N]` (Rue 2001 sparse-Cholesky direct draw + hard sum-to-zero projection) + three separate `nuts_block` for Intercept (real), `log_tau` (positive), `log_sigma` (positive). The GMRF block samples phi via the exact Gaussian full-conditional in canonical form `Q = tau R + (1/sigma^2) diag(n_i)`; the NUTS blocks each see phi via shared_data. ~60x faster than a NUTS-only joint workaround. Use Half-Normal sigma prior (NOT Jeffreys) -- ICAR can absorb all variance, Half-Normal pushes back at sigma -> 0. See `examples/ICARSpatialGMRF.cpp`. |
-| **ICAR / CAR / RW1 / RW2 sparse-precision random effect** + **non-Gaussian** observation (Poisson / Bernoulli / NB) | Improper prior on the latent (sum-to-zero needed for ICAR-style) + (Intercept, mean latent) ridge + likelihood-induced extra curvature | **Hybrid composite**: **`gmrf_whitened_ess_block`** over the latent (Murray 2010 ESS on the implicit GMRF prior via Rue 2001 sparse-Cholesky backsolve; sum-to-zero preserved by ESS rotation linearity) + separate `nuts_block` for the linear-predictor intercept (real), log-precision (positive), and any non-spatial random effect scales. User supplies `Q_fn(ctx) -> arma::sp_mat` and `log_lik(x, ctx) -> double` (the user's observation log-density evaluated at the proposed latent). See `block_catalogue/index.md` `gmrf_whitened_ess_block` section for the example recipe and verified convergence budgets at N=16 / N=64. |
-| **Hidden discrete latent** (HMM / Ising / Potts / MRF on graph) **+ Normal emission** (Gaussian observation per latent class, possibly with per-class sigma_k) | Low for emission params given z (conjugate); High for z under spatial / sequential prior | **Hybrid composite**: specialized prior block for z (`hmm_block` for HMM, `binary_gibbs_block` for binary Ising/MRF, `categorical_gibbs_block` for K-state Potts) + **`normal_gamma_cluster_gibbs_block`** for per-class `(mu_k, lambda_k)` (Normal-Gamma conjugate; treat z as the partition). Label switching handled via post-hoc sort in runner. AVOID (not recommended) a `joint_nuts_block` with a `delta > 0` ordering constraint here -- NUTS dual-averaging interacts badly with slow-mixing z and can bias the posterior for (mu_k, sigma_k). |
-| **BNP mixture (Dirichlet Process / Pitman-Yor) -- unknown number of components K** | **Allocation z is discrete; pi is a stick-breaking simplex (correlated by construction); the per-cluster atoms may or may not be conjugate -- CHECK, do not assume** | **Truncated SBP (Ishwaran-James 2001)**: `categorical_gibbs_block` (z) + `stick_breaking_block` (pi, with DP or PY a_fn / b_fn) + **`cluster_atom_block` for the atoms BY DEFAULT** (swap in `normal_gamma_cluster_gibbs_block` (mu, lambda diagonal Normal-Gamma) only on an EXACT conjugate match) + `univariate_slice_sampling_block` on log(alpha) (a scalar in its own block; the DP/PY examples all do this) + `stick_label_swap_block` as the last child (it rewrites `z` and the atom keys, so with `cluster_atom_block` list the atom keys in the atom block's `declare_dependencies`; see both cards). **If the per-component prior is NOT Normal-Gamma (or NIW), the cluster-atom step is `cluster_atom_block`, NOT a `joint_nuts_block` over all K components** -- see the note below the table. For alpha as a derived function of other parameters, register a `register_refresher("alpha", ...)`. CRP-marginal Neal Alg 2/8 NOT shipped; Jain-Neal split-merge is `split_merge_block` (row below). See `examples/DPGaussianMixture.cpp` / `examples/PYGaussianMixture.cpp` / `examples/DPGaussianMixture_DerivedAlpha.cpp`. **Caveat**: DP truncated SBP intrinsically over-clusters on well-separated fixtures (see the DP block notes in `block_catalogue/index.md`). When K is known, prefer the finite-K wrapper below. |
+| **Reduced-rank GP (HSGP / Hilbert-space GP)** -- `f(x) = sum_m sqrt(spd(ell)_m) * z_m * phi_m(x)` | **High** -- `(amp, ell, z[M])` is a 3-way funnel + (Intercept, sum z phi) ridge | ONE `joint_nuts_block` with `cfg.use_dense_metric = true` (with the Check #18 settings listed under the decision tree) and `cfg.target_accept_rate = 0.95` over `(Intercept, amp, ell, sigma, z[M])`, with amp, ell, sigma POSITIVE slices (the block adds their log-Jacobian; the log-density has no Jacobian term). Identity metric on this geometry produces ESS=1-3 on amp/ell, so the dense metric is required here. See `examples/HSGPRegression.cpp`. |
+| **Penalised B-spline / smoothing spline** -- `f(x) = Bsp(x) . (sds * z)` non-centered | **High** -- (Intercept, basis-coef-mean) ridge + (sds, z) funnel | Same pattern as HSGP: ONE `joint_nuts_block` with `use_dense_metric = true` (with the Check #18 settings listed under the decision tree) over `(Intercept, sds, sigma, z[K_s])`, with sds, sigma POSITIVE slices (no Jacobian term in the log-density). See `examples/BSplineRegression.cpp`. |
+| **ICAR / BYM / spatial CAR random effect** + **Gaussian** observation | Improper prior on phi (sum-to-zero needed) + (Intercept, mean phi) ridge | **Hybrid composite**: `gmrf_precision_block` over `phi[N]` (Rue 2001 sparse-Cholesky direct draw + hard sum-to-zero projection) + one `joint_nuts_block` over Intercept (REAL), `tau` (POSITIVE), `sigma` (POSITIVE) with `use_diagonal_metric = true`. The GMRF block samples phi via the exact Gaussian full-conditional in canonical form `Q = tau R + (1/sigma^2) diag(n_i)`; the joint log-density depends on phi through shared_data. ~60x faster than a NUTS-only joint workaround. Use Half-Normal sigma prior (NOT Jeffreys) -- ICAR can absorb all variance, Half-Normal pushes back at sigma -> 0. See `examples/ICARSpatialGMRF.cpp`. |
+| **ICAR / CAR / RW1 / RW2 sparse-precision random effect** + **non-Gaussian** observation (Poisson / Bernoulli / NB) | Improper prior on the latent (sum-to-zero needed for ICAR-style) + (Intercept, mean latent) ridge + likelihood-induced extra curvature | **Hybrid composite**: **`gmrf_whitened_ess_block`** over the latent (Murray 2010 ESS on the implicit GMRF prior via Rue 2001 sparse-Cholesky backsolve; sum-to-zero preserved by ESS rotation linearity) + ONE `joint_nuts_block` over the hyperparameters (intercept REAL, precision `kappa` POSITIVE, any non-spatial random effect scales POSITIVE); its log-density includes log p(x \| kappa) = 0.5 rank(Q_base) log kappa - 0.5 kappa x'Q_base x (`Q = kappa * Q_base`), and x is in its `declare_dependencies` list (the elliptical step accepts on log_lik alone). User supplies `Q_fn(ctx) -> arma::sp_mat` and `log_lik(x, ctx) -> double` (the user's observation log-density evaluated at the proposed latent). See `block_catalogue/index.md` `gmrf_whitened_ess_block` section for the example recipe and verified convergence budgets at N=16 / N=64. |
+| **Hidden discrete latent** (HMM / Ising / Potts / MRF on graph) **+ Normal emission** (Gaussian observation per latent class, possibly with per-class sigma_k) | Low for emission params given z (conjugate); High for z under spatial / sequential prior | **Hybrid composite**: specialized prior block for z (`hmm_block` for HMM, `binary_gibbs_block` for binary Ising/MRF, `categorical_gibbs_block` for K-state Potts) + `cluster_atom_block` for per-class `(mu_k, sigma_k)` by default (`normal_gamma_cluster_gibbs_block` only on an exact Normal-Gamma match; treat z as the cluster partition; `hmm_block` / `binary_gibbs_block` / `ising_cluster_block` labels are 0-based, so for those publish z + 1 under a refresher key and point `z_key`, the counts refresher and the atom log-density to it). Label switching handled via post-hoc sort in runner. AVOID (not recommended) a `joint_nuts_block` with a `delta > 0` ordering constraint here -- NUTS dual-averaging interacts badly with slow-mixing z and can bias the posterior for (mu_k, sigma_k). |
+| **BNP mixture (Dirichlet Process / Pitman-Yor) -- unknown number of components K** | **Allocation z is discrete; pi is a stick-breaking simplex (correlated by construction); the per-cluster atoms may or may not be conjugate -- CHECK, do not assume** | **Truncated SBP (Ishwaran-James 2001)**: `categorical_gibbs_block` (z) + `stick_breaking_block` (pi, with DP or PY a_fn / b_fn) + **`cluster_atom_block` for the atoms BY DEFAULT** (swap in `normal_gamma_cluster_gibbs_block` (mu, lambda diagonal Normal-Gamma) only on an EXACT conjugate match) + `univariate_slice_sampling_block` on log(alpha) (a scalar in its own block; the DP/PY examples all do this) + `stick_label_swap_block` as the last child (it rewrites `z` and the atom keys, so with `cluster_atom_block` list the atom keys in the atom block's `declare_dependencies`; see both cards). While a block that owns `z`, the atom keys, `pi` or `stick_V` is frozen (whole or one of its keys), `step()` of the shipped DP / PY / DPGamma wrappers first sets each frozen block to its shared value (`set_current`) and, unless the label-swap block is already frozen, freezes it with zero accepted moves for those sweeps and unfreezes it afterwards (`hold_label_swap_()` in `examples/DPGaussianMixture.cpp`). Without this hold the label-swap move changes the values of a frozen block during `step()`, a validator #26 (c) FAIL. **If the per-component prior is NOT Normal-Gamma (or NIW), the cluster-atom step is `cluster_atom_block`, NOT a `joint_nuts_block` over all K components** -- see the note below the table. For alpha as a derived function of other parameters, register a `register_refresher("alpha", ...)`. CRP-marginal Neal Alg 2/8 NOT shipped; Jain-Neal split-merge is `split_merge_block` (row below). See `examples/DPGaussianMixture.cpp` / `examples/PYGaussianMixture.cpp` / `examples/DPGaussianMixture_DerivedAlpha.cpp`. **Caveat**: DP truncated SBP intrinsically over-clusters on well-separated fixtures (see the DP block notes in `block_catalogue/index.md`). When K is known, prefer the finite-K wrapper below. |
 | **Finite-K Gaussian mixture (K known)** | Allocation z discrete; pi Dirichlet conjugate; the per-cluster atoms may or may not be conjugate -- CHECK, do not assume | `categorical_gibbs_block` (z) + `dirichlet_gibbs_block` (pi, posterior alpha/K + counts) + `cluster_atom_block` for the atoms BY DEFAULT (swap in `normal_gamma_cluster_gibbs_block` (mu, lambda diagonal) only on an EXACT conjugate match). K and alpha are CONSTRUCTOR ARGS. See `examples/FiniteGaussianMixture.cpp`. **Recovers truth mu within 0.21 sigma on the same fixture where DP over-clusters** -- use this when K is known via domain knowledge or model selection. |
 | **DPMM with split-merge acceleration (mode-escape via Jain-Neal 2004)** | Cluster partition has slow single-i Gibbs mixing | Add `split_merge_block` as a child AFTER `categorical_gibbs_block` in any DPMM composite (DP / PY / Finite). Both write to `z`; composite allows multi-children writing the same key. List `z` in the split_merge block's `declare_dependencies`, and call `declare_invalidates(<split_merge name>, {"cluster_counts"})` and `declare_shared_history("z")` (recipe in `block_catalogue/split_merge_block.md`). See `block_catalogue/index.md` `split_merge_block` Sec. for details and acceptance asymmetry note. |
 | Independent prior branches with no shared latent (e.g. two disjoint submodels) | Low | modular per parameter |
@@ -216,9 +216,10 @@ them):
    `i`. Forget one and the sampler silently targets a different
    posterior. Modular keeps each prior local to its block's lambda, so
    the failure mode does not exist.
-2. **Missing Jacobian.** Each constrained slice (positive, simplex,
-   correlation) needs `+log|d theta_natural / d theta_unc|` added to
-   the joint log-density. Easy to drop one in a mixed block.
+2. **Double-counted Jacobian.** The block adds
+   `+log|d theta_natural / d theta_unc|` for each constrained slice
+   (positive, simplex, correlation); the joint log-density must not add
+   it again (Check #11.3).
 3. **Gradient bugs.** A single k-dim gradient is harder to verify by
    inspection than `k` individual 1-D gradients. Off-by-one, sign, and
    chain-rule errors are common.
@@ -237,11 +238,12 @@ them):
 
 - (a) State the coupling / model structure in one sentence (header
   comment).
-- (b) Include ALL prior terms and ALL Jacobians, and verify by
-  inspection (count `log p` terms = number of parameters; count
-  Jacobians = number of constrained slices). Check #11 audits this.
+- (b) Include ALL prior terms and NO Jacobian terms (the config declares
+  each constrained slice's kind, and the block adds its log|J|), and verify by
+  inspection (count `log p` terms = number of parameters). Check #11
+  audits this.
 - (c) Either identity metric is geometrically acceptable, OR
-  reparameterize to all-REAL and set `cfg.use_dense_metric = true` with
+  reparameterize and set `cfg.use_dense_metric = true` with
   a Check #18 justification.
 
 (b) is mandatory and is NOT a reason to fragment a coupled model into
@@ -265,10 +267,21 @@ Document in the header comment:
 
 Label switching (the symmetry between exchangeable component labels in
 mixture / clustering / discrete-allocation models) should PREFERABLY be
-resolved **POST-HOC in the runner**, using Stephens 2000 + Hungarian
-assignment alignment per `label_switching.md`, with convergence judged on
-label-invariant (order-statistic) R-hat. Breaking label switching inside the
-C++ sampler via a structural constraint -- such as:
+resolved **POST-HOC in the runner**, with convergence judged on
+label-invariant (order-statistic) R-hat, i.e. a per-draw sort of the
+exchangeable keys as `order_components = TRUE` does (the Stephens 2000 +
+Hungarian recipe in `label_switching.md` depends on pooled reference draws
+and a DGP truth). The generator writes two vectors in the runner from the
+composite, both empty for a model without exchangeable components:
+`EXCHANGEABLE_KEYS`, the history keys whose columns are exchangeable
+component slots (mixture / DP / PY component atoms, weights and sticks,
+e.g. `mu`, `lambda` / `sigma` / `shape` / `rate` per component, `pi`,
+`stick_V`; HMM per-state parameters; LDA `theta` and `phi`), and
+`UNGATED_KEYS`, the history keys left out of the R2 gate (per-observation
+allocations `z`, LDA token `z`, label-swap accept counters). Before R-hat
+and ESS in the R2 gate, each draw (row) of an `EXCHANGEABLE_KEYS` key is
+replaced by its sorted values (`label_switching.md` Sec.2). Breaking label
+switching inside the C++ sampler via a structural constraint -- such as:
 
 - Ordered K-vector constraint on a labeled parameter (e.g.,
   `mu_1 < mu_2 < ... < mu_K`)
@@ -326,9 +339,10 @@ message(sprintf("[timing] %.1fs across %d sweeps (%.3fs / sweep)",
                 total_wall_sec / n_sweeps_total))
 ```
 
-`total_wall_sec` is set in the R2 parallel block of the runner (see
-`codegen_r_runner.md` and `validator.md Sec.R2`). Do NOT use
-`c1$wall_sec + c2$wall_sec` -- that double-counts under parallel execution.
+`total_wall_sec` is set in the R2 block of the runner (see
+`codegen_r_runner.md` and `validator.md Sec.R2`). Do NOT sum per-chain
+times (`c1$wall_sec + c2$wall_sec`) when the chains run in parallel --
+that double-counts.
 
 Do NOT call `ai4bayescode_perf_hint()`: it is deprecated. It asked the caller
 to pass two numbers the run object already carries, and judged them against a
@@ -373,7 +387,8 @@ mixed cleanly).
    (diagonal, correct SD). This is the recommended default for generated
    joint samplers. For a tiny, already-unit-scale block, the IDENTITY
    metric (`use_diagonal_metric = false`; step-size only, NOT diagonal)
-   is fine and skips the 1000-iter windowed warmup. Do NOT emit a
+   is fine and skips the 1000-iter windowed warmup (`GaussianLocationScale.cpp`,
+   two unit-scale coordinates, is such a block). Do NOT emit a
    metric NOTE into the runner or example: "try the full-dense path
    (Check #18)" is homework the R user has NO lever to perform
    (use_dense_metric is a C++ generation-time config, and Check #18 is
@@ -399,8 +414,11 @@ mixed cleanly).
         ESS_AI/ESS_Stan ratios of 1/100 to 1/500 even when rhat
         looks fine. **REQUIRED FIX is non-centered reparameterization**
         `u_i = mu_u + tau * z_i, z_i ~ N(0, 1)` which keeps diagonal
-        sufficient. A centered scale-governed effect is a hard validator
-        Check #24(a) FAIL -- dense metric is NOT an accepted substitute for
+        sufficient. A centered scale-governed effect fails validator
+        Check #24(a) unless a `// Sampling note: <reason>` line stating the
+        data property (e.g. many observations per group) stands within the
+        20 lines above the code that declares that level -- dense metric is
+        NOT an accepted substitute for
         NCR (the funnel freezes under any static metric). This is therefore
         a "reparameterize" case, NOT a dense-justification case;
      3. **Multivariate hierarchical** (large `G*d`) per the Sec.4a coupling
@@ -465,7 +483,7 @@ the next merge. Audit grep:
 
 ---
 
-## 5. File boilerplate (copy verbatim into every generated .cpp)
+## 5. File boilerplate (copy into every generated .cpp, without the two comment paragraphs addressed to you: "THIS HEADER IS WHAT THE USER READS ..." and "Rcpp only exists in the R build ...")
 
 Every generated `.cpp` MUST begin with the project's GPL-3.0-or-later
 license header (AI4BayesCode is distributed under GPL-3.0+ -- see
@@ -526,8 +544,8 @@ self-contained license reference.
 #include "AI4BayesCode/nuts_block.hpp"
 #include "AI4BayesCode/composite_block.hpp"
 #include "AI4BayesCode/constraints.hpp"
-#include "AI4BayesCode/backend_neutral.hpp"       // ai4b::stop / ai4b::warning
-#include "AI4BayesCode/kernel_control_mixin.hpp"  // freeze / unfreeze / get_frozen / clear_history
+#include "AI4BayesCode/backend_neutral.hpp"       // ai4b::stop / ai4b::warning / ai4b::warn_ignored_*_keys
+#include "AI4BayesCode/kernel_control_mixin.hpp"  // freeze / unfreeze / get_frozen / clear_history + binding macros
 #include "AI4BayesCode/rcpp_wrap.hpp"             // Sec.9 module declarations
 #include <cmath>
 #include <cstdint>
@@ -627,9 +645,19 @@ Rules:
   `pred <- predict(run, list(<input> = <new values>), pool = FALSE)` and
   `pred_chain1 <- pred[[1]]` (Python: `pool=False` and `pred[0]`). The keys
   are the model's declared data inputs (`get_dag()`), at new values from the
-  same DGP (e.g. a held-out slice); a model without data inputs uses
+  same DGP (e.g. a held-out slice); a model with a `bart_block` /
+  `genbart_block` / `softbart_block` child also passes `keep_tree = TRUE`
+  (Python: `keep_tree=True`) in the factory and in the stateful `new()` /
+  `Mod.<ClassName>()` of the Advanced block; a model without data inputs uses
   `predict(run, pool = FALSE)` (the training data). A model whose
   `predict_at()` returns nothing (a prior-only model) leaves these lines out.
+- **Exchangeable components** (a model with a non-empty `EXCHANGEABLE_KEYS`,
+  Sec.4a "Label switching"): before the `diagnose` line, add
+  `print(ai4bayescode_rhat_summary(run, keys = c(<EXCHANGEABLE_KEYS>, <one-column keys>), order_components = TRUE))  # label-invariant (sorted per draw)`
+  (Python: `print(AI4BayesCode.rhat_summary(chains, keys=[<EXCHANGEABLE_KEYS>, <one-column keys>], order_components=True))`),
+  as the DP / PY mixture and LDA examples do; sorting leaves a one-column key
+  unchanged, and a vector key outside `EXCHANGEABLE_KEYS` goes in a second call
+  without `order_components`.
 - **Keep it compact** (<= ~8 lines per backend besides the DGP and the two
   prediction lines) and **use the installed-package API
   with a RELATIVE path**: R -> `ai4bayescode_source("<ClassName>.cpp")`
@@ -695,7 +723,8 @@ double joint_theta_b_log_density(const arma::vec& theta_cat,
     const std::size_t N = /* ... from ctx or captured ... */;
     const std::size_t J = /* ... from ctx or captured ... */;
     if (theta_cat.n_elem != N + J) {
-        return -std::numeric_limits<double>::infinity();  // size guard
+        ai4b::stop("joint log-density: theta_cat has length " +
+                   std::to_string(theta_cat.n_elem) + ", expected N + J");  // dimension assert
     }
     auto theta = theta_cat.subvec(0,     N - 1);        // layout: [theta (N); b (J)]
     auto b     = theta_cat.subvec(N, N + J - 1);
@@ -763,7 +792,7 @@ check. Set the key and declare it in the same edit.
   transform + log|Jacobian| internally. Mixing constraint types within
   a single block is fine; you do NOT need to split a positive / simplex
   parameter into a separate `nuts_block`.
-- In the `.cpp` header (and the delivered example, if it helps), add the
+- In the `.cpp` header and the delivered example, add the
   plain-language joint-sampling NOTE from Sec.4a: which parameters are
   sampled jointly and why. NO check number, no "requires Check #11" --
   Check #11 is checked by the validator at L2 and has already passed by delivery.
@@ -809,25 +838,27 @@ being violated.
 ### Storage rule
 
 Pre-store the design matrix and any token / observation index arrays
-as native armadillo types in `shared_data` once, in the constructor.
-Do NOT store flat 1-D vectors that the log-density has to "reshape"
-mentally on every call.
+in `shared_data` (a matrix as its column-major `arma::vec`, the only
+stored type) once, in the constructor, under the model's own name.
+Do NOT index that flat vector element by element in the log-density.
 
 ```cpp
 // In constructor -- once, at construction:
-impl_->data().set("X_mat", X);            // arma::mat (N x p), not flat
-impl_->data().set("y",     y);            // arma::vec (N)
+impl_->data().set("X", arma::vectorise(X));   // column-major flat (N*p)
+impl_->data().set("y", y);                    // arma::vec (N)
 
-// In the log-density lambda -- fast path:
-const arma::mat& X = ctx.at_mat("X_mat"); // zero-copy reference
+// In the log-density lambda -- a zero-copy view of the flat X:
+const arma::vec& X_flat = ctx.at("X");
+const arma::mat X(const_cast<double*>(X_flat.memptr()),
+                  N, p, /*copy_aux=*/false, /*strict=*/true);
 const arma::vec& y = ctx.at("y");
 
 arma::vec eta = X * theta_nat;            // (N x p)(p x 1) = (N x 1) -- BLAS gemv
 ```
 
-If `shared_data_t` does not yet have `at_mat()` and the existing
-`ctx.at("X")` returns a flat `arma::vec`, reconstruct a non-owning
-mat **once** at the top of the lambda (zero copy):
+`block_context` has no `at_mat()`; `ctx.at("X")` returns the flat
+`arma::vec`, so reconstruct a non-owning mat **once** at the top of the
+lambda (zero copy):
 
 ```cpp
 // The KEY is the model's own variable name -- "X", never "X_flat" or
@@ -875,7 +906,9 @@ for typical GLM dimensions (N <= 10^4, p <= 10^2).
 
 ```cpp
 // y in {0, 1}^N, X is N x p, theta_nat = beta (p x 1)
-const arma::mat& X = X_mat_view;          // (N x p), pre-stored
+const arma::vec& X_flat = ctx.at("X");    // (N*p) column-major, pre-stored
+const arma::mat X(const_cast<double*>(X_flat.memptr()),
+                  N, p, /*copy_aux=*/false, /*strict=*/true);   // (N x p) view
 const arma::vec& y = ctx.at("y");         // (N x 1)
 
 arma::vec eta = X * theta_nat;            // (N x p)(p x 1) = (N x 1)
@@ -928,7 +961,7 @@ arma::vec res = y - eta;                    // (N x 1)
 double sse    = arma::dot(res, res);        // scalar
 double lp     = -0.5 * sse / (sigma * sigma) - N * std::log(sigma);
 if (grad_beta)  *grad_beta  = X.t() * res / (sigma * sigma);   // (p x 1)
-if (grad_sigma) *grad_sigma = -N / sigma + sse / std::pow(sigma, 3);
+if (grad_sigma) *grad_sigma = -static_cast<double>(N) / sigma + sse / std::pow(sigma, 3);
 ```
 
 #### Joint case (`joint_nuts_block`)
@@ -1054,7 +1087,7 @@ function-call boundary entirely:
 ```cpp
 arma::vec eta = X * theta_nat;
 arma::vec p_hat = 1.0 / (1.0 + arma::exp(-eta));         // sigmoid inline
-double lp = arma::dot(y, eta) - arma::accu(arma::log1p(arma::exp(arma::abs(eta))))
+double lp = arma::dot(y, eta) - arma::accu(arma::log1p(arma::exp(-arma::abs(eta))))
            - arma::accu(arma::clamp(eta, 0.0, arma::datum::inf));   // softplus inline
 if (grad_nat) *grad_nat = X.t() * (y - p_hat);
 ```
@@ -1160,11 +1193,15 @@ impl_->data().set("y_rep", arma::vec(y.n_elem, arma::fill::zeros));
 //   arma::vec(const shared_data_t& d, std::mt19937_64& rng)
 impl_->data().register_stochastic_refresher(
     "y_rep",
-    [N_obs = y.n_elem](const AI4BayesCode::shared_data_t& d,
-                        std::mt19937_64& rng) {
+    // No declared data input: N_obs is computed per call from y (dynamic N);
+    // only a fixed-N model (stateful_interface.md Sec.4.6) may instead capture
+    // it as [N_obs = y.n_elem]; Hard rule 2.
+    [](const AI4BayesCode::shared_data_t& d,
+       std::mt19937_64& rng) {
+        const std::size_t N_obs = d.get("y").n_elem;   // per call
         const double mu_    = d.get("mu")[0];
         const double sigma_ = d.get("sigma")[0];
-        std::normal_distribution<double> norm(0.0, 1.0);
+        std::normal_distribution<double> norm(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
         arma::vec y_rep(N_obs);
         for (std::size_t i = 0; i < N_obs; ++i) {
             y_rep[i] = mu_ + sigma_ * norm(rng);
@@ -1179,7 +1216,8 @@ Thread it into every `impl_->predict_at(replaced, predict_rng_)` call.
 
 **3. In the `predict_at(state_map)` method**, the `y_rep` key will
 already be in the returned `block_context` -- just convert to
-an `arma::vec` entry in the returned map. No special case
+a one-row `arma::mat` entry in the returned `history_map` (one row per
+retained draw on the history path, Sec.8). No special case
 needed on the wrapper side.
 
 ### Per-observation-family templates (refresher + pointwise_loglik)
@@ -1193,7 +1231,7 @@ step 1 above); the right column is the R-side `pointwise_loglik` helper
 
 Refresher:
 ```cpp
-std::normal_distribution<double> norm(0.0, 1.0);
+std::normal_distribution<double> norm(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
 arma::vec y_rep(N_obs);
 for (std::size_t i = 0; i < N_obs; ++i) {
     y_rep[i] = mu_vec[i] + sigma * norm(rng);
@@ -1203,6 +1241,9 @@ return y_rep;
 Pointwise log-lik (R):
 ```r
 pointwise_loglik <- function(hist, y) {
+    # hist holds block outputs only: hist$mu exists when mu is a sampled slot
+    # (location model); for a derived mu (regression) rebuild it per draw from
+    # the stored parameters and the data, e.g. alpha_d + X %*% beta_d.
     mu_d    <- hist$mu      # (iter,) or (iter x N)
     sigma_d <- hist$sigma   # (iter,)
     S <- length(sigma_d); N <- length(y)
@@ -1219,7 +1260,7 @@ pointwise_loglik <- function(hist, y) {
 
 Refresher:
 ```cpp
-std::bernoulli_distribution bern(p);
+std::bernoulli_distribution bern(p);   // P(X=1) = p; E[X] = p
 arma::vec y_rep(N_obs);
 for (std::size_t i = 0; i < N_obs; ++i) {
     y_rep[i] = bern(rng) ? 1.0 : 0.0;
@@ -1243,7 +1284,7 @@ Refresher:
 ```cpp
 arma::vec y_rep(N_obs);
 for (std::size_t i = 0; i < N_obs; ++i) {
-    std::poisson_distribution<int> pois(std::exp(log_f[i]));
+    std::poisson_distribution<int> pois(std::exp(log_f[i]));   // Poisson, rate exp(log_f[i]); E[X] = exp(log_f[i])
     y_rep[i] = static_cast<double>(pois(rng));
 }
 return y_rep;
@@ -1266,7 +1307,7 @@ pointwise_loglik <- function(hist, y) {
 Refresher:
 ```cpp
 const arma::vec& theta = d.get("theta");
-std::discrete_distribution<int> cat(theta.begin(), theta.end());
+std::discrete_distribution<int> cat(theta.begin(), theta.end());   // P(X=k) = theta_k / sum(theta); E[counts_k] = N_total * theta_k / sum(theta)
 arma::vec counts(theta.n_elem, arma::fill::zeros);
 for (int n = 0; n < N_total; ++n) {
     counts[static_cast<std::size_t>(cat(rng))] += 1.0;
@@ -1300,10 +1341,19 @@ pointwise_loglik <- function(hist, y) {
    the model genuinely has no observation layer (rare). If the
    observation likelihood is not in the table above, pick the closest
    analogue and document the choice in a header comment in the `.cpp`.
-2. **Length of y_rep matches the training y** by default; wrappers
-   that accept new covariates via `predict_at(list(X = X_new))` may
-   resize y_rep to match X_new's row count inside the lambda (read
-   N from shared_data if needed).
+   Register a replicate for EVERY observed variable, and make every
+   variable that depends on a data input a predict-DAG node (validator
+   Check #6 (E)).
+2. **Length of y_rep matches the training y** by default; a refresher
+   downstream of a data input MUST size y_rep inside the lambda from that
+   input (`X_flat.n_elem / p`), never from a captured N, so
+   `predict_at(list(X = X_new))` returns X_new's row count (Sec.7a;
+   `stateful_interface.md` Sec.5.3). A model with no declared data input
+   and a fixed N (`stateful_interface.md` Sec.4.6) may capture N
+   (`set_current` raises for a `y` of another length); otherwise its
+   refresher computes N inside the lambda from the observed DATA key
+   (`d.get("y").n_elem`, step 1 above), which gives a dynamic N, and `y`,
+   used there only for its length, is not a predict parent (validator #6 (C)).
 3. **The refresher MUST NOT use `std::random_device{}()`** inside its
    body -- always use the supplied `rng` argument. See validator
    Check #13 (RNG separation).
@@ -1323,6 +1373,8 @@ pointwise_loglik <- function(hist, y) {
    node set of the user-verified DAG, any extra node appearing only in
    context edges (modulo the `y_rep` renaming of the observed `y` node). See Sec.6c below for the canonical multi-layer pattern
    and validator.md Check #6 for the structural check.
+6. **Every distribution call carries a comment with its parameterization
+   and E[X]** (validator Check #1, `rcpp_api.md` Sec.11).
 
 ---
 
@@ -1333,10 +1385,10 @@ verified DAG has an intermediate deterministic latent like
 
 ```
 flowchart TD
-    X      --> f_BART
-    Z_mat  --> Zbeta
+    X      --> f_bart
+    Z      --> Zbeta
     beta   --> Zbeta
-    f_BART --> theta
+    f_bart --> theta
     Zbeta  --> theta
     tau    --> theta
     theta_raw --> theta
@@ -1344,12 +1396,12 @@ flowchart TD
     v2     --> y
 ```
 
-the AI is strongly tempted to inline `theta = f_BART + Zbeta + tau *
+the AI is strongly tempted to inline `theta = f_bart + Zbeta + tau *
 theta_raw` directly into the `y_rep` refresher body and collapse the
 DAG to
 
 ```
-declare_predict_edges("f_BART", {"y_rep"});
+declare_predict_edges("f_bart", {"y_rep"});
 declare_predict_edges("Zbeta",  {"y_rep"});
 declare_predict_edges("tau",    {"y_rep"});
 declare_predict_edges("v2",     {"y_rep"});
@@ -1364,8 +1416,9 @@ This is **WRONG** for two reasons:
    on a multi-layer generative story; the code ships a single-layer
    story.
 
-2. **`predict_at` with intermediate replacement breaks.** If a future
-   user wants to call `predict_at(list(theta = theta_new))` (e.g. to
+2. **`predict_at` with intermediate replacement breaks.** If the
+   wrapper has to install `theta` in the `replaced` context of
+   `impl_->predict_at` (e.g. to
    propagate a posterior summary of theta through the observation
    layer without resampling), there is no `theta` node in the DAG to
    replace. The framework's DAG walk has nothing to anchor on.
@@ -1383,16 +1436,23 @@ refresher kind per node:
   `register_stochastic_refresher(key, fn)`.
 - **Stochastic terminal** (y_rep): `register_stochastic_refresher`,
   reads ONLY direct generative parents from the user-verified DAG
-  (here: `theta` and `v2`, NOT `f_BART`, `Zbeta`, `tau`, `theta_raw`).
+  (here: `theta` and `v2`, NOT `f_bart`, `Zbeta`, `tau`, `theta_raw`).
 
 ```cpp
 // === Shared-data slots -- one per node in the user-verified DAG. ===
+impl_->data().set("Zbeta",  arma::vec(N, arma::fill::zeros));
 impl_->data().set("theta",  arma::vec(N, arma::fill::zeros));
 impl_->data().set("y_rep",  arma::vec(N, arma::fill::zeros));
 // (X, Z, v2 enter via .set or declare_data_input upstream;
-//  f_bart, beta, Zbeta, tau, theta_raw come from their respective blocks.)
+//  f_bart, beta, tau, theta_raw come from their respective blocks.)
 
 // === Predict DAG -- every edge from the user-verified DAG. ===
+// Layer 0: X -> f_bart (forest node; f_bart supplied per draw as in
+// BartNoise.cpp, since impl_->predict_at raises for a node with no
+// refresher), Z, beta -> Zbeta.
+impl_->data().declare_predict_edges("X",         {"f_bart"});
+impl_->data().declare_predict_edges("Z",         {"Zbeta"});
+impl_->data().declare_predict_edges("beta",      {"Zbeta"});
 // Layer 1: feeders into the deterministic intermediate.
 impl_->data().declare_predict_edges("f_bart",    {"theta"});
 impl_->data().declare_predict_edges("Zbeta",     {"theta"});
@@ -1401,8 +1461,8 @@ impl_->data().declare_predict_edges("theta_raw", {"theta"});
 // Layer 2: theta + observation noise feeders into y_rep.
 impl_->data().declare_predict_edges("theta",     {"y_rep"});
 impl_->data().declare_predict_edges("v2",        {"y_rep"});
-// (X, Z and v2 are data_inputs -- they enter the predict DAG via the
-//  next layer.) NAME THEM AS THE MODEL NAMES THEM: a design matrix is
+// (X, Z and v2 are data_inputs -- X and Z enter through the Layer 0
+//  edges, v2 through Layer 2.) NAME THEM AS THE MODEL NAMES THEM: a design matrix is
 //  "Z", never "Z_flat" / "Z_mat_flat". These strings are what the user
 //  types into predict_at(), so an internal detail like flattening must
 //  not appear in them.
@@ -1445,10 +1505,22 @@ impl_->data().declare_predict_edges("v2",        {"y_rep"});
 // wrote before writing any guard: a guard that contradicts them is wrong.
 impl_->data().declare_data_input_group({"X", "Z", "v2"});
 
+// === Deterministic refresher for the intermediate Zbeta: d.get on Z and beta only. ===
+impl_->data().register_refresher(
+    "Zbeta",
+    [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+        const arma::vec& Z_flat = d.get("Z");                // (N*q) column-major
+        const arma::vec& beta   = d.get("beta");             // (q x 1)
+        const arma::mat  Z(const_cast<double*>(Z_flat.memptr()),
+                           Z_flat.n_elem / beta.n_elem, beta.n_elem,
+                           /*copy_aux=*/false, /*strict=*/true);   // (N x q) view
+        return Z * beta;                                     // (N x q)(q x 1) = (N x 1)
+    });
+
 // === Deterministic refresher for the intermediate theta. ===
 impl_->data().register_refresher(
     "theta",
-    [](const AI4BayesCode::shared_data_t& d) {
+    [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
         const arma::vec& f_bart    = d.get("f_bart");
         const arma::vec& Zbeta     = d.get("Zbeta");
         const double     tau_      = d.get("tau")[0];
@@ -1464,7 +1536,7 @@ impl_->data().register_stochastic_refresher(
         const arma::vec& theta = d.get("theta");
         const arma::vec& v2    = d.get("v2");
         const std::size_t N    = theta.n_elem;
-        std::normal_distribution<double> norm(0.0, 1.0);
+        std::normal_distribution<double> norm(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
         arma::vec y_rep(N);
         for (std::size_t i = 0; i < N; ++i) {
             y_rep[i] = theta[i] + std::sqrt(v2[i]) * norm(rng);
@@ -1476,7 +1548,7 @@ impl_->data().register_stochastic_refresher(
 ### Acceptance test (run mentally before shipping)
 
 1. List every node in the user-verified mermaid DAG (here: `X`,
-   `Z_mat`, `beta`, `tau`, `tau_smooth`, `theta_raw`, `f_BART`,
+   `Z`, `beta`, `tau`, `theta_raw`, `f_bart`,
    `Zbeta`, `theta`, `y`, `v2`).
 2. Read the generated wrapper. Collect:
    - keys appearing as source or target of `declare_predict_edges`,
@@ -1806,7 +1878,8 @@ per-slice constraints, e.g. real + positive): the production block
 handles transforms + log|Jacobian| internally; the user-written
 `joint_log_density` operates on the natural scale. Verify by direct
 `autodiff::gradient` on the natural-scale lp (no Jacobian needed in the
-verify -- the user's lp doesn't include one either).
+verify -- the user's lp doesn't include one either). The transforms and
+log|J| are library code, tested by `tests/test_joint_nuts_block_constraints.cpp`.
 
 ### Fallback: FD verification for lgamma / digamma
 
@@ -2029,8 +2102,11 @@ impl_->add_child(std::make_unique<genbart_block>(std::move(cfg)));
 The y_rep stochastic refresher (Sec.6a) still needs to know how to sample
 from the likelihood; the codegen agent writes the family-specific draw
 body (`rnorm`, `rpois`, rejection sampler for a general-purpose
-custom family, etc.) and captures the `likelihood_.get()` pointer
-in the lambda to read nuisance parameters at PPC time.
+custom family, etc.); the body obtains each nuisance parameter with `d.get`
+from its own slot (a refresher over `likelihood_.get()` listed in
+`declare_invalidates("r", ...)`, a `<nuisance> -> y_rep` edge, and a
+per-sweep buffer for history mode), as `GBartHeteroscedastic.cpp` does
+with `phi`.
 
 ### Safety checklist for custom likelihoods
 
@@ -2042,7 +2118,9 @@ in the lambda to read nuisance parameters at PPC time.
   overflow inside the Laplace proposal.
 - If the likelihood needs per-observation metadata (censoring
   indicators, trial counts, etc.), store in subclass state (vector
-  keyed by `obs_i`) and consult via the `obs_i` argument.
+  keyed by `obs_i`) and consult via the `obs_i` argument; each such DATA
+  argument still takes a `set_current` setter that also writes this
+  subclass state (`stateful_interface.md` Sec.4.4).
 - If update_nuisance uses RW-MH, tune `prop_sd` so acceptance rate
   lands in [0.2, 0.5] per Linero 2022 Sec.3.4 recommendations.
 
@@ -2050,10 +2128,13 @@ in the lambda to read nuisance parameters at PPC time.
 
 ## 7. Assembly order (inside constructor)
 
-1. Install fixed data + initial values: `impl_->data().set("y", y);`
+The contract for the constructor and every member function of the wrapper
+class is `skills/stateful_interface.md`; the templates of Sec.7-9 follow it.
+
+1. Install data (under the constructor's argument names) + initial values: `impl_->data().set("y", y);`
 2. Declare dependencies: `impl_->data().declare_dependencies("mu", {"y", "sigma"});`
 3. (Optional) Register refreshers for deterministic derived quantities:
-   `impl_->data().register_refresher("alpha", [](shared_data_t& d) { ... });`
+   `impl_->data().register_refresher("alpha", [](const AI4BayesCode::shared_data_t& d) -> arma::vec { ... });`
 4. **For every refresher, declare which block invalidates it** --
    `impl_->data().declare_invalidates("<block_name>", {"alpha", ...});`
 
@@ -2063,15 +2144,16 @@ in the lambda to read nuisance parameters at PPC time.
    after that block steps, so `shared_data["alpha"]` keeps its INITIAL value
    for the whole run: `get_current()$alpha` is wrong forever, and a stateless
    `predict_at()` that reads it produces y_rep from a stale parameter -- with
-   no error and no diagnostic. 23 of the 24 shipped examples that register a
+   no error and no diagnostic. 24 of the 26 shipped examples that register a
    refresher also call this.
 
    Rule of thumb: every key you pass to `register_refresher` must appear in
    the invalidate list of whichever block(s) it is computed from.
 5. **Seed the derived quantities once, before the first step**:
-   `impl_->data().refresh_all();` as the last line of setup. Otherwise
+   `impl_->data().refresh_all();` after the last `add_child` of step 7, as
+   the last line of setup. Otherwise
    `get_current()` and `predict_at()` on a freshly-constructed model read the
-   placeholder the refresher was registered against. 11 shipped examples do this.
+   placeholder the refresher was registered against. 16 shipped examples do this.
    A derived key that `set_current` recomputes itself (Sec.7a, "Derived keys
    after set_current") is declared with
    `impl_->data().declare_refreshed_after_set_current({"<key>", ...});`.
@@ -2100,7 +2182,10 @@ appears as a `set_current` key:
   resize the `y_rep` slot and clear the history (the mixin's
   `clear_history()`) in `keep_history_` mode.
 - **Cross-check** `X.nrow` against `y.length` when both are in the
-  same call.
+  same call. While they differ (`X` written alone with a new N), `step()`
+  raises `ai4b::stop` naming both keys and both lengths, before any sweep.
+- **Validate before writing**: every check that can raise precedes the
+  first write, so a call that raises changes nothing.
 
 `set_current`'s PRIMARY purpose is letting an outer sampler push DATA
 inward -- imputed covariates, a working response from a sibling block, newly
@@ -2111,16 +2196,19 @@ case. An incomplete or wrong interface is the most severe bug class for the
 generated samplers.
 
 Before writing `set_current`, list separately:
-  - what must flow OUT (parameters; `get_current` reports these), and
+  - what must flow OUT (parameters; `get_current()` reports these), and
   - what must flow IN (data an outer loop refreshes: covariates, offsets,
-    exposures, any reference copy `step()` reads).
-Then, for EVERY accepted key, classify it as
+    exposures, any reference copy `step()` uses; `get_current(TRUE)` adds
+    each DATA key under its constructor name).
+Then, for EVERY written key, classify it as
   - **data** -- must survive `step()` unchanged, or
   - **parameter** -- `step()` is expected to resample it,
 and write that classification into the `.method("set_current", ...)` doc
 string. The distinction can differ WITHIN one key: in a censored-data
 augmentation the censored cells are parameters and the observed cells are
-data. Say so explicitly.
+data. Say so explicitly. `get_current(TRUE)` then returns the observed data
+under the constructor name, and `get_current()` the imputed cells as a
+separate parameter key.
 
 A restore-from-reference-copy at the top of a sweep, e.g.
 
@@ -2131,25 +2219,29 @@ value `step()` actually reads, so a setter that writes only `Z` is reverted on
 the next sweep. Whatever the kernel reads is what the setter must write. A
 defensive invariant that never fires in ordinary operation does nothing except
 block the paths you have not anticipated yet, so it MUST ship with an explicit,
-tested channel for the legitimate case.
+tested channel for the legitimate case. `set_current` appends no history row:
+a child loader that records one (`bart_block::set_X` / `set_Y` / `set_data`)
+runs with history recording off (BartNoise's `no_history_row_`).
 
-**Read-only outputs are IGNORED, not rejected.** Having settled what must be
+**Read-only outputs are ACCEPTED and inert, not rejected.** Having settled what must be
 writable, the remaining `get_current()` keys are derived quantities the sampler
 produced -- a BART forest's `f_bart`, a genBART `r`, a fitted latent field.
 `set_current` must accept those and do nothing with them, so that
 `set_current(get_current())` round-trips: the map you hand back is the one you
-were given. Ignoring has to be INERT -- the state after the call must be
-bit-identical, not merely error-free. Unknown keys are ignored the same way,
-for the same reason. Note this rule is about TOLERATING keys; it never tells
-you which keys must be ACCEPTED, which is the question above.
+were given. Accepting them has to be INERT -- the state after the call must be
+bit-identical, not merely error-free. An unknown key (a typo, a STRUCTURE
+argument name) is ignored, with ONE warning: the first statement of
+`set_current` is `ai4b::warn_ignored_set_current_keys("<ClassName>::set_current",
+params, {<every accepted key>});`, which names it and lists the accepted keys
+(parameters, DATA keys, read-only keys); the accepted keys of the same call
+are applied. Note this rule is about TOLERATING keys; it never tells
+you which keys must be WRITTEN, which is the question above.
 
 State this in the `.method("set_current", ...)` doc string, naming the
 read-only keys and the route that DOES restore them (`set_tree()` for a
-forest). Reject a key only when writing it would be actively misleading and
-there is a correct alternative to point at -- `LdaCollapsedGibbs` rejects
-`theta`/`phi` with "update z instead and call step()", and correspondingly
-never round-trips anything but `z`. Pick one of the two and be consistent
-within the model.
+forest), and the STRUCTURE arguments, fixed at construction (the full list:
+`stateful_interface.md` Sec.4.9). Never reject a key that `get_current()`
+returns: `set_current(get_current())` produces no warning and changes nothing.
 
 **A non-centered parameterization publishes the SAMPLED coordinate.**
 If the model samples `z` and derives `u = tau * z`, the per-step history holds
@@ -2163,35 +2255,48 @@ model header MUST state the relation and which surface has which key -- e.g.
 
 ```cpp
 void set_current(const AI4BayesCode::state_map& params) {
-    // ... handle non-data keys first (sigma, beta, gamma, tau2, ...) ...
+    // 1. Keys outside this list are ignored, with ONE warning.
+    ai4b::warn_ignored_set_current_keys("<ClassName>::set_current", params,
+        {"beta", "sigma",            // parameters (gamma, tau2, ...)
+         "X", "y"});                 // DATA, constructor names
+                                     // + every read-only key of get_current()
 
     // state_map is a name -> arma::vec map, so a design MATRIX arrives
     // FLATTENED: recover N as X.n_elem / p (p is fixed by block state).
     auto it_X = params.find("X");
     auto it_y = params.find("y");
-    bool history_cleared = false;   // true once the X branch clears the history
+    bool history_cleared = false;   // true once the X write clears the history
 
-    // -------- X branch --------
+    // 2. Validate every key; nothing is written before this block ends.
+    std::size_t N_new = N_;          // X's N if X is in the call, else the current N
     if (it_X != params.end()) {
         const arma::vec& X_new = it_X->second;
         if (X_new.n_elem == 0 || X_new.n_elem % p_ != 0) {
-            throw std::runtime_error(
+            ai4b::stop(
                 "set_current: X length " + std::to_string(X_new.n_elem) +
                 " is not a positive multiple of p = " + std::to_string(p_) +
                 ". p is fixed by internal block state; reconstruct the "
                 "wrapper to change p.");
         }
-        const std::size_t N_new = X_new.n_elem / p_;
+        N_new = X_new.n_elem / p_;
+    }
+    // Cross-check y against that N (also when y arrives alone).
+    if (it_y != params.end() && it_y->second.n_elem != N_new) {
+        ai4b::stop(
+            "set_current: X implies N = " + std::to_string(N_new) +
+            " but y has length " +
+            std::to_string(it_y->second.n_elem));
+    }
+    // ... validate each parameter key (sigma, beta, ...) the same way:
+    //     length, sign, range ...
 
-        // Cross-check y if it arrived in the same call.
-        if (it_y != params.end() && it_y->second.n_elem != N_new) {
-            throw std::runtime_error(
-                "set_current: X implies N = " + std::to_string(N_new) +
-                " but y has length " +
-                std::to_string(it_y->second.n_elem));
-        }
+    // 3. Write every copy step() uses: each parameter into its child
+    //    (child.set_current) and shared_data, then the DATA keys.
+    // ... write the parameter keys ...
 
-        impl_->data().set("X", X_new);
+    // -------- X write --------
+    if (it_X != params.end()) {
+        impl_->data().set("X", it_X->second);
 
         if (N_new != N_) {
             // y_rep slot resize so the refresher writes into a
@@ -2213,16 +2318,11 @@ void set_current(const AI4BayesCode::state_map& params) {
         N_ = N_new;   // refresh cached N (system_design.md Sec.7 rule 6)
     }
 
-    // -------- y branch --------
-    if (it_y != params.end()) {
-        const arma::vec& y_new = it_y->second;
-        if (y_new.n_elem != N_) {
-            throw std::runtime_error(
-                "set_current: y length " + std::to_string(y_new.n_elem) +
-                " != current N = " + std::to_string(N_));
-        }
-        impl_->data().set("y", y_new);
-    }
+    // -------- y write (validated in step 2) --------
+    if (it_y != params.end()) impl_->data().set("y", it_y->second);
+
+    // 4. Refresh every derived key the written values feed ("Derived keys
+    //    after set_current" below).
 
     // Last statement: under R a warning can end the call before later writes.
     if (history_cleared)
@@ -2230,16 +2330,31 @@ void set_current(const AI4BayesCode::state_map& params) {
             "set_current: X row count changed -- clearing history "
             "buffers (mixed-N history is unsupported).");
 }
+
+// While X and y differ in N (X written alone with a new N), step() raises
+// before any sweep.
+void step(int n_steps) {
+    const std::size_t N_X = impl_->data().get("X").n_elem / p_;
+    const std::size_t N_y = impl_->data().get("y").n_elem;
+    if (N_X != N_y)
+        ai4b::stop("<ClassName>::step: X has %d rows and y has length %d; write "
+                   "the other key with the same N first", (int)N_X, (int)N_y);
+    for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
+}
 ```
 
 ### Derived keys after set_current
 
 `impl_->data().set(...)` recomputes no derived key. A derived key that
-`get_current()` or `predict_at()` uses (the single-draw `predict_at(list())`
-samples `y_rep` from the stored keys without recomputing them) is recomputed
-inside `set_current` with `impl_->data().refresh_key("<key>")` right after
-its inputs are written, before any later check that can throw
-(`SpikeSlabRJMCMC`: `eta` = X beta, after `beta` and after `X`). A key that
+`get_current()` or `predict_at()` uses is recomputed
+inside `set_current` with `impl_->data().refresh_key("<key>")` (or
+`refresh_derived_for("<block>")`, or `impl_->sync_child(i)` after a child
+loader) after its inputs are written; every check that can raise precedes
+the first write
+(`SpikeSlabRJMCMC`: `eta` = X beta, after `beta` and after `X`). A write that
+leaves a value unchanged leaves every derived key bit-identical, so
+`set_current(get_current())` round-trips: skip the refresh, or recompute
+exactly as `step()` does. A key that
 only `step()` uses may instead be marked in `set_current` and recomputed by
 `step(n > 0)` before the first sweep (`SpikeSlabRJMCMC`: `sse`). Declare each
 key handled in one of these two ways with
@@ -2248,9 +2363,10 @@ only if every `set_current` path handles it.
 
 ### Refresher capture rule (must hold)
 
-The y_rep stochastic refresher (and any other refresher reading X/y)
+The y_rep stochastic refresher (and any other refresher that uses X/y)
 must compute N dynamically -- capture `p` (a true constant) from the
-constructor scope but read N from data each time:
+constructor scope but compute N from the data on each call (a fixed-N
+model without a declared data input may capture N, Sec.6a Hard rule 2):
 
 ```cpp
 // CORRECT -- N is derived from the scratch context dynamically
@@ -2289,15 +2405,15 @@ length is one example), then say so explicitly in the error:
 // STRICT-N legitimate use (HMM, ARMA, change-point -- N is a model
 // invariant, not just a data dimension):
 if (X_new.n_elem / p_ != N_)
-    throw std::runtime_error(
-        "set_current: this model fixes N at construction because "
-        "<REASON>. To change N, reconstruct the wrapper.");
+    ai4b::stop(
+        "set_current: this model fixes N = %d at construction because "
+        "<REASON>. To change N, reconstruct the wrapper.", (int)N_);
 ```
 
-The validator's R1 `set_current` checks (validator.md, Layer 3 -- four
-mandatory checks, any one failing is an R1 FAIL) accept EITHER the dynamic-N
-canonical template OR the strict-N pattern with documented reason. There is
-no numbered L2 check for this; the enforcement is R1.
+The validator's R1 `set_current` checks (validator.md, Layer 3 -- five
+mandatory checks, any one failing is an R1 FAIL) and its L2 Check #6
+`set_current` dispatcher sibling check accept EITHER the dynamic-N
+canonical template OR the strict-N pattern with documented reason.
 
 ---
 
@@ -2308,11 +2424,13 @@ no numbered L2 check for this; the enforcement is R1.
 
 class <ClassName>
     : public AI4BayesCode::kernel_control_mixin<<ClassName>> {   // ALWAYS inherit mixin
+    friend class AI4BayesCode::kernel_control_mixin<<ClassName>>;   // ALWAYS the first line of the body
 public:
-    <ClassName>(/* data args (required), every hyperparameter with a LITERAL default, int rng_seed = 1, bool keep_history = false */);
+    <ClassName>(/* DATA args (no default; arma::vec / arma::mat / int / double / bool, integer data as arma::vec), STRUCTURE args (may be required), every SETTINGS arg with a LITERAL default, int rng_seed = 1, bool keep_history = false, bool keep_tree = false (BART-family child only); a count is int, never std::size_t */);
     void                      step();                             // no-arg = 1 sweep; body is just `{ step(1); }`
-    void                      step(int n_steps);                  // loops impl_->step(rng_) n_steps times
-    AI4BayesCode::state_map   get_current() const;                // backend-neutral; Rcpp/pybind auto-convert
+    void                      step(int n_steps);                  // loops impl_->step(rng_) n_steps times (dynamic N: after the N check of Sec.7a)
+    AI4BayesCode::state_map   get_current() const;                // parameters; backend-neutral; Rcpp/pybind auto-convert
+    AI4BayesCode::state_map   get_current(bool include_data) const;   // true: + every DATA key under its constructor name
     void                      set_current(const AI4BayesCode::state_map& params);
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data) const;   // = predict_at(new_data, false)
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
@@ -2320,18 +2438,27 @@ public:
     AI4BayesCode::dag_info    get_dag() const;                    // = impl_->get_dag()
     AI4BayesCode::history_map get_history() const;                // = impl_->get_history()
     // CONDITIONAL kernel-control method -- emit ONLY if the composite contains any
-    // nuts_block / joint_nuts_block child (see Sec.9). Then also add the
+    // child whose supports_readapt() is true (nuts_block / joint_nuts_block;
+    // see Sec.9). Then also add the
     // readapt_rng_ member below. Both a 4-arg method and a 3-arg
     // backward-compat forwarder are required; see Sec.9.
     void readapt_NUTS(int n, bool reset, int max_tree_depth, double target_accept);
     void readapt_NUTS(int n, bool reset = false, int max_tree_depth = -1);
+    // CONDITIONAL tree methods -- emit ONLY if the composite contains a
+    // bart_block / genbart_block / softbart_block child; each forwards to the
+    // BART child (bound as in Sec.9). set_tree loads the forest with history
+    // recording off, then writes the child's current() to its derived key
+    // (f_bart), as BartNoise.cpp does; k BART-family children:
+    // stateful_interface.md Sec.11.
+    std::string               get_tree() const;
+    void                      set_tree(const std::string& tree_s);
+    std::vector<std::string>  get_tree_history() const;
     // Kernel-control category (freeze / unfreeze / get_frozen / clear_history) is provided
     // automatically by the kernel_control_mixin<Derived> base class -- do NOT
     // declare them here. The mixin's forwarders read this->impl_ (composite
     // pointer) via the CRTP static_cast; ensure `impl_` is a member named
-    // exactly `impl_`. If it is PRIVATE -- the usual choice -- the class MUST
-    // also declare the mixin a friend, on the line right after the class
-    // header:
+    // exactly `impl_`. It is PRIVATE, so the first line of the body (above)
+    // declares the mixin a friend, in every wrapper:
     //
     //     class <ClassName> : public AI4BayesCode::kernel_control_mixin<<ClassName>> {
     //         friend class AI4BayesCode::kernel_control_mixin<<ClassName>>;
@@ -2352,6 +2479,7 @@ private:
     mutable std::mt19937_64                     readapt_rng_;  // Sec.9, NUTS-family only
     std::unique_ptr<AI4BayesCode::composite_block> impl_;    // mixin reads this
     bool                                        keep_history_ = false;
+    bool                                        keep_tree_ = false;   // BART-family child only
 };
 ```
 
@@ -2359,7 +2487,9 @@ private:
 `impl_(std::make_unique<composite_block>("<ClassName>"))` in the init list
 (the ONLY ctor is `composite_block(std::string name)`; NEVER pass a bool) --
 then, as the LAST statement of the constructor body, enable history with
-`if (keep_history_) impl_->set_keep_history(true);`. The wrapper's
+`if (keep_history_) impl_->set_keep_history(true);` (a BART-family wrapper
+stores `keep_tree` in `keep_tree_` and puts
+`if (keep_tree_) impl_->set_keep_tree(true);` right before it). The wrapper's
 `keep_history` argument is stored in `keep_history_`, NOT forwarded to the
 `composite_block` constructor. See `examples/GaussianLocationScale.cpp`
 (ctor init list ~line 162, body ~line 211).
@@ -2398,17 +2528,36 @@ invent others:**
   rng **by reference**, NOT `impl_->step(n, rng)`.
 - `impl_->set_keep_history(true)` -- enable per-draw history (call in the
   constructor body when `keep_history_` is true; see above).
+- `impl_->set_keep_tree(true)` -- BART-family: store the forest of every
+  stored draw (call when `keep_tree_` is true, right before the
+  `set_keep_history` line).
 - `impl_->current_named_outputs()` -> `state_map` (the current draw).
 - `impl_->get_history()` -> `history_map`; `impl_->get_dag()` -> `dag_info`.
-- `impl_->data()` (the shared DataContext: `.set(...)`, `.declare_dependencies(...)`,
+- `impl_->data()` (the shared DataContext: `.set(...)`, `.get(...)`, `.declare_dependencies(...)`,
   `.declare_invalidates(...)`, `.declare_data_input(...)`, `.register_refresher(...)`,
   `.register_stochastic_refresher(...)`, `.refresh_all()`, `.refresh_key(...)`,
-  `.declare_refreshed_after_set_current(...)`,
+  `.refresh_derived_for(...)`, `.declare_refreshed_after_set_current(...)`,
   `.valid_predict_inputs()`), `impl_->add_child(std::make_unique<...block>(...))`.
 - `impl_->child(i)` -> `block_sampler&` -- needed to write `set_current` for a
-  joint block: `dynamic_cast<joint_nuts_block&>(impl_->child(0)).set_slot(...)`.
-  This is what `GaussianLocationScale.cpp` and every joint example do, and it
-  is the only documented route to `set_current` for joint sub-parameters.
+  joint block: copy `jblk.current()` (jblk =
+  `dynamic_cast<joint_nuts_block&>(impl_->child(0))`), overwrite the
+  sub-parameter slices on the NATURAL scale (`jblk.sub_param_offset(name)`,
+  `jblk.sub_param_dim(name)`), call `jblk.set_current(cat)`, then
+  `impl_->sync_child(0)`. Every joint example calls `jblk.set_current(cat)`;
+  `GaussianLocationScale.cpp`, `HierarchicalLM_joint.cpp`,
+  `ICARSpatialGMRF.cpp`, `IRT1PL_joint.cpp` and `LinearRegJointMixed.cpp`
+  instead build `cat` from the shared values of the keys not supplied;
+  these five and `GPClassification.cpp`, `GPRegression.cpp` and
+  `ODE_SIR.cpp` write `jblk.current_named_outputs()` with
+  `impl_->data().set` in place of `sync_child`. Either way the shared keys
+  take the values the block publishes, never the supplied ones: a
+  constrained slot round-trips through its transform (`exp(log v)` can
+  differ from `v` in the last bit) and `step()` writes the block's value, so
+  a slot written with its supplied value and then frozen changes at the next
+  `step()` (validator R1 slot-level freeze). `jblk.set_current(cat)` is the only documented route to
+  `set_current` for joint sub-parameters.
+- `impl_->sync_child(i)` -- writes child i's named outputs to the shared data
+  and refreshes the keys it invalidates (after a child loader).
 - `impl_->history_size()` and `impl_->clear_history()` -- NOT called by
   Sec.7a's `set_current` template, which calls the mixin's `clear_history()`
   (`impl_->clear_history()`, then `clear_extra_history_()`). `history_size()`
@@ -2420,7 +2569,10 @@ invent others:**
   `declare_refreshed_after_set_current` (Sec.7 step 5).
 
 There is **NO `impl_->get_current()`**. Assemble the class's `get_current()`
-from shared_data, one entry per parameter:
+from shared_data, one entry per parameter (plus the derived keys it reports,
+such as `f_bart`), on every call. The overload `get_current(bool include_data)`
+adds, for `true`, every DATA constructor argument under its constructor name,
+in the encoding `set_current` takes:
 
 ```cpp
 AI4BayesCode::state_map get_current() const {
@@ -2429,19 +2581,32 @@ AI4BayesCode::state_map get_current() const {
     out["sigma"] = impl_->data().get("sigma");
     return out;
 }
+
+AI4BayesCode::state_map get_current(bool include_data) const {
+    AI4BayesCode::state_map out = get_current();
+    if (include_data) out["y"] = impl_->data().get("y");   // DATA, constructor name
+    return out;
+}
 ```
+
+Two overloads, not one function with a default argument (that form does not
+compile with `AI4BAYESCODE_BIND_GET_CURRENT`); Sec.9 binds them with
+`AI4BAYESCODE_BIND_GET_CURRENT(<ClassName>)` /
+`AI4BAYESCODE_PYBIND_GET_CURRENT(<ClassName>)`.
 
 Do NOT `return impl_->current_named_outputs();`: `composite_block` does not
 override it, so the base default returns `{ name() -> current() }` -- ONE entry
 keyed by the wrapper's class name, holding the concatenation of every child's
-vector. 41 of the 43 shipped examples assemble from `data().get(...)`
-(ARDLasso from its members, OrderMCMCBN from its block's accessors); none
+vector. 40 of the 43 shipped examples assemble from `data().get(...)`
+(OrderMCMCBN from its block's accessors; CategoricalIsingChainVI and
+StructuredPottsVI take their VI keys from the VI block's accessors); none
 returns `current_named_outputs()`.
 The canonical, copy-this reference is `examples/GaussianLocationScale.cpp`
-(its `get_current` / `get_history` / `predict_at` / `get_dag` bodies).
+(its `get_current()` / `get_history` / `get_dag` bodies).
 
-**NUTS-family note:** if the composite contains ANY `nuts_block` or
-`joint_nuts_block` child, the wrapper MUST ALSO expose a conditional 7th
+**NUTS-family note:** if the composite contains ANY child whose
+`supports_readapt()` is true (`nuts_block`, `joint_nuts_block`, or a block
+that owns a NUTS kernel), the wrapper MUST ALSO expose a conditional 7th
 method `void readapt_NUTS(int n, bool reset, int max_tree_depth, double target_accept);`
 plus a 3-arg backward-compat forwarder
 `void readapt_NUTS(int n, bool reset = false, int max_tree_depth = -1);`
@@ -2481,7 +2646,8 @@ Expose via `RCPP_MODULE(<ClassName>_module) { ... }`.
 
 ### Why `mutable std::mt19937_64 predict_rng_`
 
-The wrapper owns TWO RNG streams:
+The wrapper owns TWO RNG streams (a NUTS-family wrapper also owns
+`readapt_rng_`, Sec.9):
 - `rng_` -- used by MCMC `step()`. Every `step()` call advances this stream.
 - `predict_rng_` -- used by stochastic refreshers invoked via
   `predict_at` (y_rep sampling, see Sec.6a). Declared `mutable` so that
@@ -2518,7 +2684,7 @@ internally, deterministically, from the data and/or the prior -- for
 example:
 - Location (mu, alpha, beta): `mean(y)`, `0`, or `OLS(y ~ X)`
 - Scale (sigma, tau): OLS residual SD when well-defined, else `sd(y)`
-  (BART blocks: `bart_block::current_sigma()` which is the calibrated
+  (BART blocks: `bart_block::prior_sigest()` which is the calibrated
   `sigest`)
 - Probability (p): the prior mean `a / (a + b)`, clamped away from 0/1
 - Simplex (theta): the prior mean `alpha / sum(alpha)`
@@ -2539,11 +2705,13 @@ proactively; only honor an explicit ask.
 
 ### predict_at method
 
-Every generated class MUST include a backend-neutral
+Every generated class MUST include the backend-neutral overload pair
 `AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map&) const`
-method (NEVER `Rcpp::List` -- see "Return BACKEND-NEUTRAL types" above;
+(= `predict_at(new_data, false)`) and
+`AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map&, bool last_draw_only) const`
+(NEVER `Rcpp::List` -- see "Return BACKEND-NEUTRAL types" above;
 the shipped examples use this signature). The behavior depends on (1) whether the model has data
-inputs and (2) whether the class supports `keep_history`.
+inputs and (2) `use_history = keep_history_ && !last_draw_only`.
 
 **WARNING Critical #1 (data_input forwarding):** if the constructor calls
 `declare_data_input("...")` for ANY key, the `predict_at` wrapper
@@ -2557,17 +2725,21 @@ uses the OLD X, producing meaningless predictions).
 **WARNING Critical #2 (keep_history -> history-mode predict):** if the
 class has a `keep_history_` field (constructor accepts `keep_history`
 and stores per-draw history), `predict_at` MUST include a separate
-branch that **loops over all posterior draws** and returns an
+branch, on `use_history` (never on `keep_history_` alone), that **loops
+over all posterior draws** and returns an
 `n_draws x N` matrix per refreshed key. A single-draw `predict_at`
 under `keep_history_ = TRUE` is the silent-wrong-posterior-predictive
 bug: the user expects the full posterior predictive distribution and
 gets a single point estimate at the last MCMC iteration instead.
 
 **WARNING Critical #3 (output = the declared predict DAG):**
-`predict_at` accepts exactly the declared data inputs (any other key
-raises an error that names it -- the membership test in the template
-below) and returns exactly the computed nodes of the predict DAG (every
-target of `declare_predict_edges`), in both branches. `predict_at(list())`
+`predict_at` accepts exactly the declared data inputs (any other key is
+ignored with ONE warning that names it -- the call
+`ai4b::warn_ignored_predict_keys("<ClassName>::predict_at", new_data,
+impl_->data().valid_predict_inputs());` at the top of the templates below --
+and is never passed to `impl_->predict_at`) and returns exactly the computed nodes
+of the predict DAG (every target of `declare_predict_edges` that is not a
+data input), in both branches. `predict_at(list())`
 means every data input at its training value: install the training
 value of a data input that `new_data` leaves out (unless it is withheld,
 i.e. an unsupplied member of a partially supplied
@@ -2591,7 +2763,7 @@ impl_->data().register_stochastic_refresher(
         const std::size_t N_cur = X_flat.n_elem / p;   // DYNAMIC, not captured
         const arma::vec& beta   = d.get("beta");
         const double sigma      = d.get("sigma")[0];
-        std::normal_distribution<double> norm(0.0, 1.0);
+        std::normal_distribution<double> norm(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
         arma::vec y_rep(N_cur);
         for (std::size_t i = 0; i < N_cur; ++i) { /* ... */ }
         return y_rep;
@@ -2622,10 +2794,11 @@ Why declare the edge AT ALL if the refresher reads `X` via
    orphan node in the rendered DAG -- the user can't see that `X`
    produces `y_rep` in the generative story.
 2. **Full-Reconstruction Discipline (validator Check #6 (B)/(C)/(D)).**
-   Every key the refresher reads must be a declared direct parent
-   of the refresher's output node. Reading an undeclared key is a
-   silent contract violation; the validator's audit script flags
-   it.
+   Every key the refresher reads, except a DATA key whose value is
+   used only for its size (validator #6 (C)), must be a declared
+   direct parent of the refresher's output node.
+   Reading an undeclared key is a silent contract violation; the
+   validator's audit script flags it.
 
 **Correct pattern (Gaussian regression):**
 
@@ -2648,11 +2821,18 @@ Constructor declaration template:
 
 Canonical wrapper template (non-BART; for BART see `BartNoise.cpp`,
 which uses the same two-branch pattern with `bart_child.predict()`
-and `bart_child.predict_history()` for history-mode):
+and `bart_child.predict_history()` (one row per stored draw only with
+`keep_tree = TRUE`) for history-mode):
 
 ```cpp
 AI4BayesCode::history_map predict_at(
         const AI4BayesCode::state_map& new_data) const {
+    return predict_at(new_data, /*last_draw_only=*/false);
+}
+
+AI4BayesCode::history_map predict_at(
+        const AI4BayesCode::state_map& new_data, bool last_draw_only) const {
+    const bool use_history = keep_history_ && !last_draw_only;
     // ---- Parse `new_data` once (shared by both modes) -------------
     // state_map is name -> arma::vec, so a design MATRIX arrives
     // FLATTENED (column-major, N_test * p).
@@ -2668,36 +2848,42 @@ AI4BayesCode::history_map predict_at(
     //
     // Use a `_flat` suffix freely for LOCAL C++ variables holding the flat
     // view; just never for a shared_data key that reaches predict_at().
+    //
+    // A key that is not a declared data input is ignored, with ONE warning
+    // that names it and lists the declared data inputs; it is never passed
+    // to impl_->predict_at, which raises for it. shared_data_t exposes
+    // valid_predict_inputs() (the declared data-input keys, as an
+    // unordered_set); there is NO is_data_input(key) and no
+    // data_input_keys() member. Test membership with .count(key).
+    ai4b::warn_ignored_predict_keys("<ClassName>::predict_at", new_data,
+                                    impl_->data().valid_predict_inputs());
     bool has_X = false;
     arma::vec x_flat;
-    for (const auto& kv : new_data) {
-        // Membership test: shared_data_t exposes valid_predict_inputs()
-        // (the declared data-input keys, as an unordered_set); there is NO
-        // is_data_input(key) and no data_input_keys() member. Test
-        // membership with .count(key).
-        if (impl_->data().valid_predict_inputs().count(kv.first) == 0u) {
-            throw std::runtime_error(
-                "<ClassName>::predict_at: unknown key '" + kv.first +
-                "'. Valid keys: <list>.");
-        }
-    }
     auto it_X = new_data.find("X");
     if (it_X != new_data.end()) {
         x_flat = it_X->second;
         if (x_flat.n_elem == 0 || x_flat.n_elem % p_ != 0) {
-            throw std::runtime_error(
+            ai4b::stop(
                 "<ClassName>::predict_at: X must be vectorised "
                 "N_test * p (column-major); p = " + std::to_string(p_));
         }
         has_X = true;
     }
+    // X to use this call: the user's new X if given, else the training X
+    // (predict_at(list()) means every data input at its training value).
+    const arma::vec& X_use = has_X ? x_flat : impl_->data().get("X");
 
     AI4BayesCode::history_map out;
 
-    if (!keep_history_) {
-        // ---- Stateful mode: single predict at current draw --------
+    if (!use_history) {
+        // ---- Single-draw path: one row, from the current state ----
+        // replaced also holds the current value of every sampled key the
+        // history path installs per draw, so a node whose parents are all
+        // parameters is recomputed too.
         block_context replaced;
-        replaced["X"] = has_X ? x_flat : impl_->data().get("X");   // list(): training X
+        replaced["X"]     = X_use;
+        replaced["beta"]  = impl_->data().get("beta");
+        replaced["sigma"] = impl_->data().get("sigma");
         block_context result = impl_->predict_at(replaced, predict_rng_);
         for (const auto& kv : result) {
             arma::mat m(1, kv.second.n_elem);
@@ -2708,7 +2894,7 @@ AI4BayesCode::history_map predict_at(
         return out;
     }
 
-    // ---- History mode: loop over all posterior draws --------------
+    // ---- History path: one row per retained draw --------------------
     // `composite_block::predict_at` accepts replaced keys in
     // `(data_inputs  U  block_names  U  declared predict-DAG sources)`.
     // The third set is what lets you replace ONE sub-output of a composite
@@ -2717,32 +2903,27 @@ AI4BayesCode::history_map predict_at(
     //
     // So `replaced[key] = ...` works whenever `key` has a predict edge -- and
     // if it does not, nothing downstream would recompute from it anyway.
-    // Fall back to computing y_rep MANUALLY per draw only when the quantity
+    // Fall back to computing a node MANUALLY per draw only when the quantity
     // cannot be recovered from shared_data at all (a fitted BART forest at new
     // X, a GP kernel matrix), which is the same case that makes predict_at
-    // raise its missing-refresher error:
-    AI4BayesCode::history_map hist = impl_->get_history();
+    // raise its missing-refresher error.
+    const AI4BayesCode::history_map hist = impl_->get_history();
     const arma::mat& beta_hist  = hist.at("beta");   // n_draws x p
     const arma::mat& sigma_hist = hist.at("sigma");  // n_draws x 1
-    const std::size_t n_draws = beta_hist.n_rows;
+    const arma::uword n_draws = beta_hist.n_rows;
 
-    // X to use this round: training X by default, user's new X if given.
-    const arma::vec& X_use = has_X ? x_flat : impl_->data().get("X");
-    const std::size_t N_pred = X_use.n_elem / p_;
-
-    arma::mat yrep_mat(n_draws, N_pred);
-    std::normal_distribution<double> norm01(0.0, 1.0);
-    for (std::size_t d = 0; d < n_draws; ++d) {
-        const double sigma_d = sigma_hist(d, 0);
-        for (std::size_t i = 0; i < N_pred; ++i) {
-            double xb = 0.0;
-            for (std::size_t j = 0; j < p_; ++j)
-                xb += X_use[i + j * N_pred] * beta_hist(d, j);
-            yrep_mat(d, i) = xb + sigma_d * norm01(predict_rng_);
+    for (arma::uword d = 0; d < n_draws; ++d) {
+        block_context replaced;                      // fresh per draw
+        replaced["X"]     = X_use;
+        replaced["beta"]  = beta_hist.row(d).t();
+        replaced["sigma"] = sigma_hist.row(d).t();
+        for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+            auto it = out.find(kv.first);            // row d of every returned key
+            if (it == out.end())
+                it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+            it->second.row(d) = kv.second.t();
         }
     }
-
-    out.emplace("y_rep", std::move(yrep_mat));
     return out;
 }
 ```
@@ -2755,28 +2936,35 @@ composite block: `DirichletSimplex` replaces "theta", a sub-param of its
 `declare_predict_edges("theta", {"y_rep"})`. Use the `replaced[key] = ...`
 pattern -- see `BetaBernoulli.cpp`, `DirichletSimplex.cpp`.
 
-Fall back to the manual-compute pattern above only for a quantity that
+Fall back to a manual per-draw computation only for a quantity that
 shared_data cannot reproduce at all -- a fitted forest or kernel that has to
-be re-evaluated by its own child (SpikeSlabRJMCMC.cpp, ARDLasso.cpp).
+be re-evaluated by its own child (BartNoise.cpp, GPRegression.cpp).
 
 The history-mode branch needs ALL the sampled keys that downstream
 refreshers read. Enumerate each refresher's `d.get(...)` calls, pull
 each key from `impl_->get_history()`, and set them in `replaced`
-per draw. (Constants and `declare_data_input` keys are pulled from
+per draw; the single-draw path sets the same keys at their current values.
+(Constants and `declare_data_input` keys are pulled from
 `new_data` once, OUTSIDE the loop.)
 
-Validate keys and dimensions. Throw with the valid-key list on error.
-For BART children, call `bart_block::predict(X_new)` directly and
-inject the result into the `replaced` context before forwarding.
+Validate dimensions with `ai4b::stop`; a key that is not a declared data
+input is ignored with the one warning above, never an error.
+For BART children, call `bart_block::predict(X_new)` in the single-draw path
+and `bart_block::predict_history(X_new)` in the history path, inject the
+result into the `replaced` context before forwarding, and add it to the
+output (`impl_->predict_at` returns no key of `replaced`). The forest of every
+stored draw exists only with `keep_tree = TRUE`: with `keep_tree_` false and
+more than one stored draw, the history path at new covariates raises
+`ai4b::stop` with a message saying to construct with `keep_tree = TRUE`.
 
 #### Models WITHOUT covariates (no `declare_data_input` calls)
 
 Use this template ONLY when the constructor has no
 `declare_data_input(...)` call:
 
-The ONLY difference from the covariate case is that `new_data` must be
-EMPTY -- the two branches below are otherwise identical to the canonical
-wrapper. **`predict_at` still has to return `y_rep`**: validator Layer 3
+The ONLY difference from the covariate case is that every key of `new_data`
+is ignored, with the one warning -- the two branches below are otherwise
+identical to the canonical wrapper. **`predict_at` still has to return `y_rep`**: validator Layer 3
 R3 consumes `model$predict_at(list())$y_rep`, so a no-covariate model that
 returns an empty map cannot be posterior-predictive-checked at all, and R3
 silently has nothing to test.
@@ -2784,16 +2972,23 @@ silently has nothing to test.
 ```cpp
 AI4BayesCode::history_map predict_at(
         const AI4BayesCode::state_map& new_data) const {
-    if (!new_data.empty()) {
-        throw std::runtime_error(
-            "<ClassName> has no covariate inputs. "
-            "predict_at() takes an empty map/list.");
-    }
+    return predict_at(new_data, /*last_draw_only=*/false);
+}
+
+AI4BayesCode::history_map predict_at(
+        const AI4BayesCode::state_map& new_data, bool last_draw_only) const {
+    const bool use_history = keep_history_ && !last_draw_only;
+    // No declared data input: every key of new_data is ignored, with ONE
+    // warning that names it.
+    ai4b::warn_ignored_predict_keys("<ClassName>::predict_at", new_data,
+                                    impl_->data().valid_predict_inputs());
     AI4BayesCode::history_map out;
 
-    // Stateless mode: one row, from the CURRENT draw.
-    if (!keep_history_) {
-        block_context replaced;                      // nothing to replace
+    // Single-draw path: one row, from the CURRENT draw.
+    if (!use_history) {
+        block_context replaced;                      // sampled keys, current values
+        replaced["mu"]    = impl_->data().get("mu");
+        replaced["sigma"] = impl_->data().get("sigma");
         block_context result = impl_->predict_at(replaced, predict_rng_);
         for (const auto& kv : result) {
             arma::mat m(1, kv.second.n_elem);
@@ -2804,16 +2999,15 @@ AI4BayesCode::history_map predict_at(
         return out;
     }
 
-    // History mode: one row per kept draw. Same enumeration of sampled keys
-    // as the covariate case -- see the canonical wrapper above.
+    // History path: one row per retained draw. Same enumeration of sampled
+    // keys as the covariate case -- see the canonical wrapper above.
     ...
 }
 ```
 
-Ground truth: `examples/GaussianLocationScale.cpp` (joint-block sub-outputs,
-so y_rep is computed per draw), `examples/BetaBernoulli.cpp` and
-`examples/DirichletSimplex.cpp` (sampled key IS a block name, so the
-`replaced[key] = ...` pattern applies).
+Ground truth for the history path: `examples/BetaBernoulli.cpp` and
+`examples/DirichletSimplex.cpp` (the sampled key is a block name or a
+declared predict-DAG source, so the `replaced[key] = ...` pattern applies).
 
 If you find yourself returning an empty `history_map()` -- from this branch
 or any other -- STOP: that is the silent-broken-predict_at bug, and R3 will
@@ -2838,11 +3032,11 @@ all user-facing accessors return **backend-neutral types** from
 
 | Accessor | Return type |
 |---|---|
-| `get_current()`  | `AI4BayesCode::state_map` |
+| `get_current()`, `get_current(bool)` | `AI4BayesCode::state_map` |
 | `set_current()`  | takes `AI4BayesCode::state_map` |
 | `get_history()`  | `AI4BayesCode::history_map` |
 | `get_dag()`      | `AI4BayesCode::dag_info` |
-| `predict_at()`   | returns `AI4BayesCode::state_map` or `AI4BayesCode::history_map` |
+| `predict_at()`   | returns `AI4BayesCode::history_map` (one row per draw) |
 | `get_adaptation()` | `AI4BayesCode::adaptation_info` |
 
 `Rcpp::wrap()` specializations (in `AI4BayesCode/rcpp_wrap.hpp`) and
@@ -2875,7 +3069,9 @@ child, the wrapper MUST expose a conditional kernel-control method
 child (pure BART, pure Gibbs, pure VI, pure HMM, pure SBP, pure
 RJMCMC, pure slice), the wrapper has core-6 state methods + the
 always-present kernel-control category (`freeze / unfreeze / get_frozen /
-clear_history` via the mixin macro), 2 RNGs, and no `readapt_NUTS`. See
+clear_history` via the mixin macro), 2 RNGs, and no `readapt_NUTS`
+(a BART-family composite also has `get_tree / set_tree / get_tree_history`,
+Sec.8). See
 `system_design.md Sec.1` (core-6 + kernel-control formula, including
 conditional `readapt_NUTS`), Sec.8 (3rd RNG), Sec.13 NUTS-family
 contract, and `validator.md Sec.23` + `Sec.26`.
@@ -2887,9 +3083,11 @@ plus a thin 3-arg backward-compat forwarder
 `readapt_NUTS(int n, bool reset = false, int max_tree_depth = -1)` that
 delegates to the 4-arg form with `target_accept = -1.0` (sentinel, "leave
 current target unchanged"). Rcpp modules IGNORE C++ default args, so both
-arities MUST be bound as separate `.method("readapt_NUTS", ...)` overloads
-using explicit function-pointer casts; pybind11 honours defaults, so a
-single `.def` on the 4-arg pointer suffices. Do NOT copy any shorter 2-arg
+arities MUST be bound, with `AI4BAYESCODE_BIND_READAPT_NUTS(ClassName)`,
+which emits both `.method("readapt_NUTS", ...)` overloads; pybind11 uses the
+defaults given as `pybind11::arg(...) = v`, so
+`AI4BAYESCODE_PYBIND_READAPT_NUTS(ClassName)` binds the 4-arg form alone,
+with those defaults. Do NOT copy any shorter 2-arg
 form seen in older examples. `max_tree_depth = -1` = "use each block's
 configured depth" (the value the runner passes for essentially every
 model); tuning to a positive value is RARE. `target_accept = -1.0` (or any
@@ -2920,11 +3118,14 @@ readapt_rng_(rng_seed == 0
 mutable std::mt19937_64 readapt_rng_;   // readapt_NUTS only (kernel-control method)
 
 // Add to the wrapper's public method section (before private:)
-/// Re-tune the sampler's step size and mass matrix without advancing
-/// the chain. Useful after set_current() changes the data enough that
-/// the previous tuning no longer fits.
+/// Re-tune the sampler's step size (dual averaging; the mass matrix is
+/// kept) without advancing the chain. Useful after set_current() changes
+/// the data enough that the previous tuning no longer fits.
 void readapt_NUTS(int n, bool reset, int max_tree_depth, double target_accept) {
-    if (n < 0) throw std::runtime_error("readapt_NUTS: n must be non-negative");
+    if (n < 0) ai4b::stop("readapt_NUTS: n must be non-negative");
+    // composite_block::readapt_NUTS calls each NUTS child's readapt(), which
+    // restores that child's chain state at its end; there is no
+    // snapshot_state() API and no write-back here.
     // max_tree_depth: -1 = use each block's configured depth;
     //                 >0 = cap NUTS tree depth for these n adapt iters.
     // target_accept:  in (0, 1] overrides the block's dual-averaging
@@ -2966,6 +3167,7 @@ AI4BayesCode headers:
 #include "AI4BayesCode/kernel_control_mixin.hpp"
 
 class <ClassName> : public AI4BayesCode::kernel_control_mixin<<ClassName>> {
+    friend class AI4BayesCode::kernel_control_mixin<<ClassName>>;   // first line of the body
     // ... composite_block impl_; state; constructors; step / get_current / ...
 };
 ```
@@ -2976,23 +3178,31 @@ class <ClassName> : public AI4BayesCode::kernel_control_mixin<<ClassName>> {
 #ifdef AI4BAYESCODE_RCPP_MODULE
 RCPP_MODULE(<ClassName>_module) {
     Rcpp::class_<ClassName>("<ClassName>")
-        .constructor<...args...>("<docstring>")
+        .constructor<...args...>("<docstring>")   // the full parameter-type list of the first declaration
         // Rcpp modules IGNORE C++ default args, so expose step() and step(int) as
         // two arity-dispatched overloads -> both `m$step()` and `m$step(n)` work.
         .method("step", (void (ClassName::*)())    &ClassName::step)
         .method("step", (void (ClassName::*)(int)) &ClassName::step)
-        .method("get_current",  &ClassName::get_current)
-        .method("set_current",  &ClassName::set_current)
+        // get_current() and get_current(include_data): the macro binds both
+        // arities; never a plain .method("get_current", ...).
+        AI4BAYESCODE_BIND_GET_CURRENT(ClassName)
+        .method("set_current",  &ClassName::set_current,
+                "<doc string: parameter keys; each DATA key with its encoding and "
+                "N rule; read-only keys and the member that restores each; "
+                "STRUCTURE arguments, fixed at construction>")
         // predict_at is an OVERLOAD PAIR: Rcpp dispatches a method on ARITY
         // alone, so bind EACH arity with an explicit member-pointer cast --
         // one entry leaves the other call shape reporting no valid method.
+        // Both come BEFORE AI4BAYESCODE_BIND_KERNEL_CONTROL, whose two-argument
+        // predict_at misuse guard Rcpp calls instead when registered first.
         .method("predict_at",   (AI4BayesCode::history_map (ClassName::*)(const AI4BayesCode::state_map&) const)       &ClassName::predict_at)
         .method("predict_at",   (AI4BayesCode::history_map (ClassName::*)(const AI4BayesCode::state_map&, bool) const) &ClassName::predict_at)
         .method("get_dag",      &ClassName::get_dag)
         .method("get_history",  &ClassName::get_history)
         // CONDITIONAL, and the condition is a property of the MODEL, not of
         // your method list: emit this if and only if the composite CONTAINS a
-        // NUTS-family child (nuts_block / joint_nuts_block). If it does, the
+        // NUTS-family child (supports_readapt() true: nuts_block /
+        // joint_nuts_block). If it does, the
         // method is mandatory -- validator.md Check #23(0), no exception. A
         // NUTS chain that cannot be re-adapted cannot be used online or
         // sequentially, and the caller can only discover that by the method
@@ -3005,6 +3215,11 @@ RCPP_MODULE(<ClassName>_module) {
         // 4-argument call unreachable and binding only the 4-argument form
         // breaks every 3-argument call site.
         AI4BAYESCODE_BIND_READAPT_NUTS(ClassName)
+        // CONDITIONAL -- emit if and only if the composite contains a
+        // bart_block / genbart_block / softbart_block child (Sec.8).
+        .method("get_tree",         &ClassName::get_tree)
+        .method("set_tree",         &ClassName::set_tree)
+        .method("get_tree_history", &ClassName::get_tree_history)
         // ALWAYS -- kernel-control category (interface.md Sec.1).
         // The macro emits `.method("freeze", ...)`, `.method("unfreeze", ...)`,
         // `.method("get_frozen", ...)`, `.method("clear_history", ...)` bound to the mixin's forwarders. It is
@@ -3046,7 +3261,8 @@ those samplers, so code written against it would not run at all.
 
 Bind BOTH arities. Rcpp dispatches a module method on ARITY ALONE, so each
 arity needs its own `.method("predict_at", ...)` with an explicit
-member-pointer cast to pick the overload; pybind11 binds the two-argument one
+member-pointer cast to pick the overload, placed before
+`AI4BAYESCODE_BIND_KERNEL_CONTROL`; pybind11 binds the two-argument one
 with `pybind11::arg("last_draw_only") = false`. A wrapper that exposes its R
 entry point as `predict_at_r(Rcpp::List)` needs the same pair there.
 
@@ -3074,7 +3290,9 @@ is a prefix of `Class` is bound to that formal instead of being forwarded, and
 the call dies with a message about class definitions that names neither the
 parameter nor the model. Never give a constructor parameter a name that is a
 prefix of `Class`; spell the concept out instead. The same name must then be
-used for the pybind11 arg label, so both frontends publish one name.
+used for the pybind11 arg label, so both frontends publish one name. Begin
+each constructor declaration on its own line with `<ClassName>(` and no
+`explicit`: the R parser locates the constructor by that pattern.
 
 **`PYBIND11_MODULE` block (Python -- active when `AI4BAYESCODE_PYBIND_MODULE` is
 defined). Emit this too, always -- right after the RCPP block:**
@@ -3089,19 +3307,24 @@ PYBIND11_MODULE(<ClassName>, m) {
     pybind11::class_<ClassName>(m, "<ClassName>")
         // Every `= default` here MIRRORS the default already written in the
         // C++ constructor signature; it is never the only place one lives.
-        // The C++ signature is the single source both frontends read -- R
-        // recovers defaults by parsing it, so a default that exists only in
-        // this binding is optional in Python and mandatory in R. R can
+        // The C++ signature is the source of the R defaults; the Python
+        // defaults come only from this binding -- R recovers defaults by
+        // parsing the signature, so a default that exists only in this
+        // binding is optional in Python and mandatory in R. R can
         // reconstruct only a LITERAL default (bool, plain number with an
-        // optional suffix or brace-init, default-constructed arma container);
-        // an expression, named constant, non-empty initialiser or string is
-        // treated as no default and the argument stays required in R.
+        // optional suffix or brace-init, `arma::vec()` / `arma::mat()`);
+        // an expression, named constant, any other initialiser (`{}` included)
+        // or string is treated as no default and the argument stays required
+        // in R; one containing a comma (arma::vec(3, arma::fill::zeros),
+        // {1.0, 2.0}) leaves the class with no named constructor.
         .def(pybind11::init<...args...>(),
              pybind11::arg("arg1"), pybind11::arg("arg2") = default_val, ...,
              "<docstring>")
         .def("step", (void (ClassName::*)())    &ClassName::step)          // model.step() = 1 sweep
         .def("step", (void (ClassName::*)(int)) &ClassName::step, pybind11::arg("n_steps"))
-        .def("get_current",  &ClassName::get_current)
+        // get_current(include_data=False); the macro replaces a plain
+        // .def("get_current", ...), which does not compile with two overloads.
+        AI4BAYESCODE_PYBIND_GET_CURRENT(ClassName)
         .def("set_current",  &ClassName::set_current, pybind11::arg("params"))
         // predict_at: cast to the two-argument overload and default the switch,
         // so predict_at(nd) and predict_at(nd, last_draw_only=True) both work.
@@ -3110,14 +3333,14 @@ PYBIND11_MODULE(<ClassName>, m) {
         .def("get_dag",      &ClassName::get_dag)
         .def("get_history",  &ClassName::get_history)
         // CONDITIONAL -- only emit if composite has NUTS-family child.
-        // pybind11 honours C++ default arguments and can pick the right
-        // 4-arg overload from an explicit function-pointer cast, so ONE
-        // .def() is enough (unlike Rcpp above).
-        .def("readapt_NUTS",
-             (void (ClassName::*)(int, bool, int, double)) &ClassName::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        // pybind11 uses the defaults given as pybind11::arg(...) = v, which
+        // the macro writes for the 4-arg form, so ONE binding is enough
+        // (unlike Rcpp above).
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(ClassName)
+        // CONDITIONAL -- BART-family child only, as in the RCPP block.
+        .def("get_tree",         &ClassName::get_tree)
+        .def("set_tree",         &ClassName::set_tree, pybind11::arg("tree_s"))
+        .def("get_tree_history", &ClassName::get_tree_history)
     // ALWAYS -- kernel-control category (interface.md Sec.1). No ';' before
     // it: the macro CONTINUES the .def chain and terminates the statement.
     // The macro emits `.def("freeze", ...)`, `.def("unfreeze", ...)`,
@@ -3184,8 +3407,10 @@ deployment.
 
 The BART kernels are pure C++ (`bart_pure_cpp/`): they store
 data as `arma::mat` / `arma::vec` and draw from a seedable
-`std::mt19937_64` (`bart_rng::set_seed`), so nothing about them is
-R-specific. Every BART-using example (BartNoise, SoftBartNoise, the four
+`std::mt19937_64` (`bart_rng::set_seed`) in the pybind and standalone
+builds (from R's generator in the Rcpp build, so there equal `rng_seed`
+values give equal draws only after equal `set.seed()` calls), so nothing
+about them requires R. Every BART-using example (BartNoise, SoftBartNoise, the four
 GBart* wrappers, VCBart) ships BOTH module blocks plus the standalone
 `int main()`, exactly like every other example. Generate BART models for
 a Python backend normally -- there is no substitution rule.

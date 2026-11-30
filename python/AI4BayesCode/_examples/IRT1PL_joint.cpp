@@ -58,6 +58,10 @@
 //
 //  VALIDATOR CONTRACT
 //  ------------------
+//  get_current(): theta, z_b, sigma_b (the joint slots) and b = sigma_b * z_b
+//  (read-only). get_current(TRUE) adds the DATA key Y (N x J, flattened
+//  column-major, NaN at a missing cell). set_current accepts these keys; N
+//  and J are fixed at construction. predict_at({}) returns y_rep.
 // ============================================================================
 
 // @example:R
@@ -69,17 +73,18 @@
 //   b     <- sigma_b * rnorm(J)                  # item difficulties b_j = sigma_b * z_b_j
 //   eta   <- outer(theta, b, "-")                # eta_ij = theta_i - b_j   (N x J)
 //   Y     <- matrix(as.numeric(runif(N * J) < 1 / (1 + exp(-eta))), N, J)  # Bernoulli responses
-//   # ctor: Y (N x J), theta_init (len N), b_init (len J), sigma_b_init (>0), seed, keep_history
+//   # ctor: Y (N x J, NA = missing); theta_init (zeros), b_init (zeros) and
+//   # sigma_b_init (1.0) take their defaults
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(IRT1PL_joint, Y, numeric(N), numeric(J), 1.0, seed, TRUE),
+//       function(seed) new(IRT1PL_joint, Y = Y, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(IRT1PL_joint, Y, numeric(N), numeric(J), 1.0, 7L, TRUE)
+//   m <- new(IRT1PL_joint, Y = Y, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -90,17 +95,18 @@
 //   eta   = theta[:, None] - b[None, :]          # eta_ij = theta_i - b_j   (N x J)
 //   Y     = (rng.random((N, J)) < 1 / (1 + np.exp(-eta))).astype(float)    # Bernoulli responses
 //   Mod = AI4BayesCode.example("IRT1PL_joint")
-//   # ctor: Y, theta_init (len N), b_init (len J), sigma_b_init (>0), seed, keep_history
+//   # ctor: Y (N x J, NaN = missing); theta_init (zeros), b_init (zeros) and
+//   # sigma_b_init (1.0) take their defaults
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.IRT1PL_joint(Y, np.zeros(N), np.zeros(J), 1.0, seed, True),
+//       lambda seed: Mod.IRT1PL_joint(Y, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.IRT1PL_joint(Y, np.zeros(N), np.zeros(J), 1.0, 7, True)
+//   m = Mod.IRT1PL_joint(Y, rng_seed=7, keep_history=True)
 //   m.step(2500); print(m.get_current())
 // @example:end
 
@@ -133,6 +139,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
 
 using AI4BayesCode::block_context;
 using AI4BayesCode::composite_block;
@@ -195,9 +202,11 @@ double joint_theta_zb_sigma_log_density(const arma::vec& theta_cat,
     const std::size_t J = static_cast<std::size_t>(ctx.at("J")[0]);
 
     if (theta_cat.n_elem != N + J + 1) {
-        // Defensive -- dim-assert in joint_nuts_block constructor is primary.
-        if (grad_nat) grad_nat->set_size(N + J + 1);
-        return -std::numeric_limits<double>::infinity();
+        // The joint_nuts_block constructor asserts the length of initial_cat;
+        // a slice length that differs from it here is an error, not -inf.
+        ai4b::stop("joint log-density: theta_cat has length " +
+                   std::to_string(theta_cat.n_elem) + ", expected N + J + 1 = " +
+                   std::to_string(N + J + 1));  // dimension assert
     }
 
     // Slice views (offsets match sub_params declaration order).
@@ -291,9 +300,11 @@ double joint_theta_zb_sigma_log_density(const arma::vec& theta_cat,
 class IRT1PL_joint : public AI4BayesCode::kernel_control_mixin<IRT1PL_joint> {
     friend class AI4BayesCode::kernel_control_mixin<IRT1PL_joint>;
 public:
+    // theta_init and b_init: an empty vector (the default) stands for zeros
+    // of length N = nrow(Y) and J = ncol(Y).
     IRT1PL_joint(const arma::mat& Y,
-                   const arma::vec& theta_init,
-                   const arma::vec& b_init,
+                   const arma::vec& theta_init = arma::vec(),
+                   const arma::vec& b_init = arma::vec(),
                    double sigma_b_init = 1.0,
                    int rng_seed = 1,
                    bool keep_history = false)
@@ -314,51 +325,46 @@ public:
         const std::size_t N = Y.n_rows;
         const std::size_t J = Y.n_cols;
 
-        if (N < 1) throw std::runtime_error("Y must have at least 1 row");
-        if (J < 1) throw std::runtime_error("Y must have at least 1 column");
-        if (theta_init.n_elem != N)
-            throw std::runtime_error("theta_init length must equal nrow(Y)");
-        if (b_init.n_elem != J)
-            throw std::runtime_error("b_init length must equal ncol(Y)");
+        if (N < 1) ai4b::stop("Y must have at least 1 row");
+        if (J < 1) ai4b::stop("Y must have at least 1 column");
+        // An empty theta_init / b_init (the default) stands for zeros.
+        const arma::vec theta0 = theta_init.n_elem ? theta_init
+                                                   : arma::vec(N, arma::fill::zeros);
+        const arma::vec b0     = b_init.n_elem ? b_init
+                                               : arma::vec(J, arma::fill::zeros);
+        if (theta0.n_elem != N)
+            ai4b::stop("theta_init length must equal nrow(Y)");
+        if (b0.n_elem != J)
+            ai4b::stop("b_init length must equal ncol(Y)");
         if (sigma_b_init <= 0.0)
-            throw std::runtime_error("sigma_b_init must be > 0");
+            ai4b::stop("sigma_b_init must be > 0");
 
         // ---- Build Y and observation mask. NaN entries -> missing. -------
-        arma::mat Y_clean(N, J, arma::fill::zeros);
-        arma::mat M_mask (N, J, arma::fill::zeros);
-        std::size_t n_obs = 0;
-        for (std::size_t j = 0; j < J; ++j) {
-            for (std::size_t i = 0; i < N; ++i) {
-                const double y = Y(i, j);
-                if (std::isnan(y)) continue;
-                if (y != 0.0 && y != 1.0)
-                    throw std::runtime_error("Y must contain only 0, 1, or NA");
-                Y_clean(i, j) = y;
-                M_mask (i, j) = 1.0;
-                ++n_obs;
-            }
-        }
-        if (n_obs == 0) throw std::runtime_error("Y has no observed entries");
+        arma::vec Y_clean, M_mask;
+        if (const char* err = split_Y_(arma::vectorise(Y), Y_clean, M_mask))
+            ai4b::stop(std::string(err));
 
         // ---- NCR initial values ------------------------------------------
         // z_b_j = b_j / sigma_b_init (standardised initial difficulties).
         arma::vec z_b_init(J);
         for (std::size_t j = 0; j < J; ++j)
-            z_b_init[j] = b_init[j] / sigma_b_init;
+            z_b_init[j] = b0[j] / sigma_b_init;
 
         // ---- shared_data --------------------------------------------------
-        impl_->data().set("Y",       arma::vectorise(Y_clean));
-        impl_->data().set("M",       arma::vectorise(M_mask));
+        impl_->data().set("Y",       Y_clean);
+        impl_->data().set("M",       M_mask);
         impl_->data().set("N",       arma::vec{static_cast<double>(N)});
         impl_->data().set("J",       arma::vec{static_cast<double>(J)});
+        N_ = N;
+        J_ = J;
 
         // Natural parameters for output.
-        impl_->data().set("theta",   theta_init);
+        impl_->data().set("theta",   theta0);
         impl_->data().set("z_b",     z_b_init);
         impl_->data().set("sigma_b", arma::vec{sigma_b_init});
         // Derived: b = sigma_b * z_b  (kept current by a deterministic
         // refresher declared below; needed by y_rep and cross-validation).
-        impl_->data().set("b",       b_init);
+        impl_->data().set("b",       b0);
 
         // ---- Deterministic refresher: b = sigma_b * z_b ------------------
         // Runs after each joint_nuts_block update (triggered by
@@ -383,6 +389,8 @@ public:
         // b is derived from z_b + sigma_b; the joint block invalidates it.
         impl_->data().declare_invalidates(
             "theta_zb_sigma_joint", {"b"});
+        // Every set_current call that writes z_b or sigma_b recomputes b.
+        impl_->data().declare_refreshed_after_set_current({"b"});
 
         // ---- Predict DAG + y_rep stochastic refresher --------------------
         // Sub-param names for predict edges (not the block name).
@@ -404,7 +412,7 @@ public:
                    std::mt19937_64& rng) {
                 const arma::vec& theta = d.get("theta");
                 const arma::vec& b     = d.get("b");  // natural-scale b
-                std::uniform_real_distribution<double> unif(0.0, 1.0);
+                std::uniform_real_distribution<double> unif(0.0, 1.0);  // U(0, 1) on [0, 1); E[X] = 0.5
                 arma::vec y_rep(N * J);
                 // Column-major: y_rep[i + j*N] corresponds to (i, j).
                 for (std::size_t j = 0; j < J; ++j) {
@@ -430,9 +438,9 @@ public:
                 joint_nuts_sub_param{ "sigma_b", 1, joint_constraint::POSITIVE });
 
             // Concatenated initial value (NATURAL scale):
-            // [theta_init (N), z_b_init (J), sigma_b_init (1)].
+            // [theta0 (N), z_b_init (J), sigma_b_init (1)].
             arma::vec init_cat(N + J + 1);
-            for (std::size_t i = 0; i < N; ++i) init_cat[i]         = theta_init[i];
+            for (std::size_t i = 0; i < N; ++i) init_cat[i]         = theta0[i];
             for (std::size_t j = 0; j < J; ++j) init_cat[N + j]     = z_b_init[j];
             init_cat[N + J] = sigma_b_init;
             cfg.initial_cat = init_cat;
@@ -456,159 +464,155 @@ public:
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
-    // get_current() exposes natural-scale (theta, b, sigma_b) to match
-    // IRT1PL_joint's interface for cross-validation.
+    // get_current(): the joint slots theta, z_b, sigma_b (natural scale) and
+    // the derived natural-scale difficulties b = sigma_b * z_b (read-only).
     AI4BayesCode::state_map get_current() const {
         AI4BayesCode::state_map out;
         out["theta"]   = impl_->data().get("theta");
+        out["z_b"]     = impl_->data().get("z_b");
         out["b"]       = impl_->data().get("b");       // derived: sigma_b * z_b
         out["sigma_b"] = impl_->data().get("sigma_b");
         return out;
     }
 
-    // Also expose z_b for diagnostics (not part of the cross-val interface).
-    AI4BayesCode::state_map get_current_raw() const {
-        AI4BayesCode::state_map out;
-        out["theta"]   = impl_->data().get("theta");
-        out["z_b"]     = impl_->data().get("z_b");
-        out["sigma_b"] = impl_->data().get("sigma_b");
-        out["b"]       = impl_->data().get("b");
+    // get_current(TRUE) adds the DATA key Y: N x J flattened column-major,
+    // the observed 0/1 values and NaN at a missing cell (M == 0), the
+    // encoding set_current takes.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            const arma::vec& Y_clean = impl_->data().get("Y");
+            const arma::vec& M_mask  = impl_->data().get("M");
+            arma::vec Y_out(Y_clean.n_elem);
+            for (arma::uword k = 0; k < Y_clean.n_elem; ++k)
+                Y_out[k] = (M_mask[k] != 0.0) ? Y_clean[k] : arma::datum::nan;
+            out["Y"] = Y_out;
+        }
         return out;
     }
 
+    // The same keys as get_current() (z_b is part of it); kept for callers
+    // of the earlier diagnostics accessor.
+    AI4BayesCode::state_map get_current_raw() const { return get_current(); }
+
     void set_current(const AI4BayesCode::state_map& params) {
+        // A key outside this list changes nothing and gives one warning.
+        ai4b::warn_ignored_set_current_keys("IRT1PL_joint::set_current", params,
+            {"theta", "z_b", "sigma_b",   // parameters (joint slots)
+             "b",                         // read-only: b = sigma_b * z_b
+             "Y"});                       // DATA, constructor name
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
-        const std::size_t N = jblk.sub_param_dim("theta");
-        const std::size_t J = jblk.sub_param_dim("z_b");
+        const auto end   = params.end();
+        const auto it_th = params.find("theta"), it_zb = params.find("z_b"),
+                   it_sb = params.find("sigma_b"), it_Y = params.find("Y");
 
-        arma::vec cat_new = jblk.current();   // [theta (N), z_b (J), sigma_b]
-        bool touched_cat  = false;
-
-        // Accept theta directly.
-        auto it_th = params.find("theta");
-        if (it_th != params.end()) {
-            const arma::vec& theta_new = it_th->second;
-            if (theta_new.n_elem != N)
-                throw std::runtime_error("theta has wrong length");
-            for (std::size_t i = 0; i < N; ++i) cat_new[i] = theta_new[i];
-            touched_cat = true;
+        // Every key is checked before anything is written, so a call that
+        // raises changes nothing. b is read-only: whatever its value, it
+        // changes nothing (set z_b = b / sigma_b to change b).
+        if (it_th != end && it_th->second.n_elem != N_)
+            ai4b::stop("IRT1PL_joint::set_current: theta has length %d, "
+                       "expected N = %d", static_cast<int>(it_th->second.n_elem),
+                       static_cast<int>(N_));
+        if (it_zb != end && it_zb->second.n_elem != J_)
+            ai4b::stop("IRT1PL_joint::set_current: z_b has length %d, "
+                       "expected J = %d", static_cast<int>(it_zb->second.n_elem),
+                       static_cast<int>(J_));
+        if (it_sb != end && !(it_sb->second.n_elem == 1 && it_sb->second[0] > 0.0))
+            ai4b::stop("IRT1PL_joint::set_current: sigma_b must be one "
+                       "positive value (got %d value(s))",
+                       static_cast<int>(it_sb->second.n_elem));
+        arma::vec Y_clean, M_mask;
+        if (it_Y != end) {
+            if (it_Y->second.n_elem != N_ * J_)
+                ai4b::stop("IRT1PL_joint::set_current: Y has %d entries; this "
+                           "model fixes N = %d students and J = %d items at "
+                           "construction (theta has N and z_b has J entries in "
+                           "the joint block), so Y must have N * J = %d entries "
+                           "(N x J, column-major). To change N or J, construct "
+                           "a new model.", static_cast<int>(it_Y->second.n_elem),
+                           static_cast<int>(N_), static_cast<int>(J_),
+                           static_cast<int>(N_ * J_));
+            if (const char* err = split_Y_(it_Y->second, Y_clean, M_mask))
+                ai4b::stop("IRT1PL_joint::set_current: " + std::string(err));
         }
 
-        // Accept natural b (convert to z_b = b / sigma_b).
-        // sigma_b may itself be updated in the same call; handle order:
-        // read sigma_b from params first if present, else from cat_new.
-        double sigma_b_cur = cat_new[N + J];
-        auto it_sb = params.find("sigma_b");
-        if (it_sb != params.end()) {
-            if (it_sb->second.n_elem < 1)
-                throw std::runtime_error("sigma_b must have length 1");
-            const double sb_new = it_sb->second[0];
-            if (sb_new <= 0.0)
-                throw std::runtime_error("sigma_b must be > 0");
-            cat_new[N + J] = sb_new;
-            sigma_b_cur    = sb_new;
-            touched_cat    = true;
-        }
-
-        auto it_b = params.find("b");
-        if (it_b != params.end()) {
-            const arma::vec& b_new = it_b->second;
-            if (b_new.n_elem != J)
-                throw std::runtime_error("b has wrong length");
-            if (sigma_b_cur <= 0.0)
-                throw std::runtime_error("set_current: sigma_b <= 0 while setting b");
-            for (std::size_t j = 0; j < J; ++j)
-                cat_new[N + j] = b_new[j] / sigma_b_cur;  // z_b = b / sigma_b
-            touched_cat = true;
-        }
-
-        // Accept z_b directly (lower-level; takes precedence over b).
-        auto it_zb = params.find("z_b");
-        if (it_zb != params.end()) {
-            const arma::vec& zb_new = it_zb->second;
-            if (zb_new.n_elem != J)
-                throw std::runtime_error("z_b has wrong length");
-            for (std::size_t j = 0; j < J; ++j)
-                cat_new[N + j] = zb_new[j];
-            touched_cat = true;
-        }
-
-        if (touched_cat) {
+        // Write every copy step() uses: the joint block and shared_data.
+        if (it_th != end || it_zb != end || it_sb != end) {
+            arma::vec cat_new(N_ + J_ + 1);      // [theta (N), z_b (J), sigma_b]
+            cat_new.subvec(0, N_ - 1) =
+                (it_th != end ? it_th->second : impl_->data().get("theta"));
+            cat_new.subvec(N_, N_ + J_ - 1) =
+                (it_zb != end ? it_zb->second : impl_->data().get("z_b"));
+            cat_new[N_ + J_] =
+                (it_sb != end ? it_sb->second : impl_->data().get("sigma_b"))[0];
             jblk.set_current(cat_new);
-            // Sync shared_data with the new natural values.
-            impl_->data().set("theta",   cat_new.subvec(0,     N - 1));
-            impl_->data().set("z_b",     cat_new.subvec(N,     N + J - 1));
-            impl_->data().set("sigma_b", arma::vec{cat_new[N + J]});
-            // Recompute derived b.
-            const double sb = cat_new[N + J];
-            arma::vec b_new(J);
-            for (std::size_t j = 0; j < J; ++j)
-                b_new[j] = sb * cat_new[N + j];
-            impl_->data().set("b", b_new);
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : jblk.current_named_outputs()) impl_->data().set(kv.first, kv.second);
+            // b = sigma_b * z_b, by the refresher step() uses.
+            impl_->data().refresh_derived_for("theta_zb_sigma_joint");
+        }
+        // Y: the values the log-density uses (0 at a missing cell) and the
+        // observation mask M. N and J are unchanged, so nothing is resized.
+        if (it_Y != end) {
+            impl_->data().set("Y", Y_clean);
+            impl_->data().set("M", M_mask);
         }
     }
 
-    // No covariate inputs; predict_at takes an empty map and returns
-    // posterior-predictive y_rep as a 1 x (N*J) matrix (column-major
-    // vectorisation of the N x J response matrix).
-    /// Unchanged one-argument form: predict_at(new_data) means exactly what
-    /// it always did. The overload below adds the trailing switch.
+    // No covariate inputs (no declared data input): a key of new_data is
+    // ignored, with one warning, and predict_at returns the
+    // posterior-predictive y_rep as an (n_draws or 1) x (N*J) matrix
+    // (column-major vectorisation of the N x J response matrix).
+    /// One-argument form: predict_at(new_data) = predict_at(new_data, false).
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data) const {
         return predict_at(new_data, /*last_draw_only=*/false);
     }
 
-    /// last_draw_only = true takes the SINGLE-DRAW path -- the one this
-    /// function already takes when keep_history is false -- without giving up
-    /// the retained history.
+    /// keep_history = true and last_draw_only = false: one row per stored
+    /// draw d, drawn by impl_->predict_at from theta_d and b_d = sigma_b_d *
+    /// z_b_d (row d of get_history()). Otherwise one row from the current
+    /// state. Every value is drawn with predict_rng_.
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        if (!new_data.empty()) {
-            throw std::runtime_error(
-                "IRT1PL_joint has no covariate inputs.");
-        }
+        ai4b::warn_ignored_predict_keys("IRT1PL_joint::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
         if (!use_history) {
+            // The keys the history path installs per draw, at the current
+            // state.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            replaced["theta"] = impl_->data().get("theta");
+            replaced["b"]     = impl_->data().get("b");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: theta, z_b, sigma_b, b are sub-outputs of the
-        // "theta_zb_sigma_joint" joint_nuts_block. Reconstruct b per-draw
-        // and generate y_rep manually (same as IRT1PL_joint.cpp Sec.history).
-        AI4BayesCode::history_map hist = impl_->get_history();
+        // History mode: theta and b are predict-DAG sources. b is not
+        // stored (the joint block stores z_b and sigma_b), so b_d is formed
+        // with the formula of the "b" refresher, b_d = sigma_b_d * z_b_d.
+        const AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& theta_hist   = hist.at("theta");    // n_draws x N
         const arma::mat& zb_hist      = hist.at("z_b");      // n_draws x J
         const arma::mat& sigma_b_hist = hist.at("sigma_b");  // n_draws x 1
-        const std::size_t n_draws = theta_hist.n_rows;
-        const std::size_t N       = theta_hist.n_cols;
-        const std::size_t J       = zb_hist.n_cols;
-
-        arma::mat yrep(n_draws, N * J);
-        std::uniform_real_distribution<double> unif(0.0, 1.0);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double sb = sigma_b_hist(d, 0);
-            for (std::size_t j = 0; j < J; ++j) {
-                const double bj = sb * zb_hist(d, j);         // b_j = sigma_b * z_b_j
-                for (std::size_t i = 0; i < N; ++i) {
-                    const double eta = theta_hist(d, i) - bj;
-                    const double p   = 1.0 / (1.0 + std::exp(-eta));
-                    yrep(d, i + j * N) = (unif(predict_rng_) < p) ? 1.0 : 0.0;
-                }
+        const arma::uword n_draws = theta_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["theta"] = theta_hist.row(d).t();
+            replaced["b"]     = sigma_b_hist(d, 0) * zb_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-        out.emplace("y_rep", std::move(yrep));
         return out;
     }
 
@@ -637,11 +641,35 @@ public:
     }
 
 private:
+    // Y (N x J, flattened column-major) -> Y_clean (0 at a missing cell) and
+    // the observation mask M (1 = observed, 0 = NaN in Y). Returns the error
+    // message when an entry is not 0, 1 or NaN, or no entry is observed;
+    // nullptr otherwise.
+    static const char* split_Y_(const arma::vec& Y_flat, arma::vec& Y_clean,
+                                arma::vec& M_mask) {
+        Y_clean.zeros(Y_flat.n_elem);
+        M_mask.zeros(Y_flat.n_elem);
+        std::size_t n_obs = 0;
+        for (arma::uword k = 0; k < Y_flat.n_elem; ++k) {
+            const double y = Y_flat[k];
+            if (std::isnan(y)) continue;
+            if (y != 0.0 && y != 1.0) return "Y must contain only 0, 1, or NA";
+            Y_clean[k] = y;
+            M_mask[k]  = 1.0;
+            ++n_obs;
+        }
+        return n_obs == 0 ? "Y has no observed entries" : nullptr;
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_;
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
+    // N students and J items, fixed at construction by Y (the lengths of the
+    // theta and z_b slots of the joint block).
+    std::size_t                      N_ = 0;
+    std::size_t                      J_ = 0;
 };
 
 // ============================================================================
@@ -654,18 +682,36 @@ RCPP_MODULE(IRT1PL_joint_module) {
         .constructor<arma::mat, arma::vec, arma::vec, double, int>(
             "Legacy constructor; keep_history defaults to FALSE.")
         .constructor<arma::mat, arma::vec, arma::vec, double, int, bool>(
-            "NCR version: Y (N x J, NA for missing), theta_init (length N), "
-            "b_init (length J), sigma_b_init (>0), RNG seed, keep_history. "
+            "NCR version: Y (N x J, NA for missing; DATA), theta_init "
+            "(length N, default numeric(0) = zeros), b_init (length J, "
+            "default numeric(0) = zeros), sigma_b_init (>0, default 1.0), "
+            "rng_seed (default 1), keep_history (default FALSE). "
             "Joint block: (theta, z_b, sigma_b) with b = sigma_b*z_b derived.")
         .method("step", (void (IRT1PL_joint::*)())    &IRT1PL_joint::step, "Run one sweep.")
         .method("step", (void (IRT1PL_joint::*)(int)) &IRT1PL_joint::step, "Run n sweeps.")
-        .method("get_current",     &IRT1PL_joint::get_current)
-        .method("get_current_raw", &IRT1PL_joint::get_current_raw)
-        .method("set_current",     &IRT1PL_joint::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(IRT1PL_joint)
+        .method("get_current_raw", &IRT1PL_joint::get_current_raw,
+                "The same keys as get_current().")
+        .method("set_current",     &IRT1PL_joint::set_current,
+                "set_current(list(...)): any subset of the parameter keys "
+                "theta (length N), z_b (length J) and sigma_b (length 1, > 0); "
+                "the read-only key b = sigma_b * z_b, which changes nothing "
+                "(set z_b = b / sigma_b to change b); the DATA key Y: N x J "
+                "flattened column-major, 0/1 with NA at a missing cell. N and "
+                "J are fixed at construction (theta and z_b have N and J "
+                "entries): a Y with another number of entries raises; "
+                "construct a new model to change them. Any other key is "
+                "ignored, with one warning. A value of the wrong length or "
+                "support raises and changes nothing; no history row is "
+                "added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (IRT1PL_joint::*)(const AI4BayesCode::state_map&) const)
                     &IRT1PL_joint::predict_at,
-                "Predict at new_data. Unchanged.")
+                "predict_at(list()) returns list(y_rep = matrix), Y_ij ~ "
+                "Bernoulli(plogis(theta_i - b_j)) for every cell of the N x J "
+                "matrix (column-major): keep_history = TRUE, one row per "
+                "stored draw; FALSE, one row from the current state. No data "
+                "inputs: a key of new_data is ignored, with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (IRT1PL_joint::*)(const AI4BayesCode::state_map&, bool) const)
                     &IRT1PL_joint::predict_at,
@@ -685,31 +731,39 @@ PYBIND11_MODULE(IRT1PL_joint, m) {
     pybind11::class_<IRT1PL_joint>(m, "IRT1PL_joint")
         .def(pybind11::init<arma::mat, arma::vec, arma::vec, double, int, bool>(),
              pybind11::arg("Y"),
-             pybind11::arg("theta_init"),
-             pybind11::arg("b_init"),
+             pybind11::arg("theta_init")   = arma::vec(),
+             pybind11::arg("b_init")       = arma::vec(),
              pybind11::arg("sigma_b_init") = 1.0,
              pybind11::arg("rng_seed")     = 1,
              pybind11::arg("keep_history") = false,
              "NCR Rasch (1PL IRT) model: joint NUTS on (theta, z_b, sigma_b) "
-             "with b = sigma_b * z_b reconstructed.")
+             "with b = sigma_b * z_b reconstructed. theta_init and b_init "
+             "default to an empty array, which stands for zeros.")
         .def("step", (void (IRT1PL_joint::*)())    &IRT1PL_joint::step, "Run one sweep.")
         .def("step", (void (IRT1PL_joint::*)(int)) &IRT1PL_joint::step,
              pybind11::arg("n_steps"))
-        .def("get_current",     &IRT1PL_joint::get_current)
-        .def("get_current_raw", &IRT1PL_joint::get_current_raw)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(IRT1PL_joint)
+        .def("get_current_raw", &IRT1PL_joint::get_current_raw,
+             "The same keys as get_current().")
         .def("set_current",     &IRT1PL_joint::set_current,
-             pybind11::arg("params"))
+             pybind11::arg("params"),
+             "set_current(params): any subset of theta (length N), z_b "
+             "(length J), sigma_b (length 1, > 0); b is read-only (no change); "
+             "the DATA key Y: N x J flattened column-major, 0/1 with NaN at a "
+             "missing cell, N and J fixed at construction. Any other key is "
+             "ignored, with one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (IRT1PL_joint::*)(const AI4BayesCode::state_map&, bool) const)
                  &IRT1PL_joint::predict_at,
              pybind11::arg("new_data"),
-             pybind11::arg("last_draw_only") = false)
+             pybind11::arg("last_draw_only") = false,
+             "predict_at({}, last_draw_only=False) returns {'y_rep': array}, "
+             "one row per stored draw (keep_history=True) or one row from the "
+             "current state. No data inputs: a key of new_data is ignored, "
+             "with one warning.")
         .def("get_dag",         &IRT1PL_joint::get_dag)
         .def("get_history",     &IRT1PL_joint::get_history)
-        .def("readapt_NUTS", (void (IRT1PL_joint::*)(int, bool, int, double)) &IRT1PL_joint::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(IRT1PL_joint)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(IRT1PL_joint);
 }
 #endif
@@ -754,8 +808,8 @@ int main() {
     const double      sigma_b_t = 1.2;   // item-difficulty scale (truth)
 
     std::mt19937_64 sim_rng(12345);
-    std::normal_distribution<double> rnorm(0.0, 1.0);
-    std::uniform_real_distribution<double> runif(0.0, 1.0);
+    std::normal_distribution<double> rnorm(0.0, 1.0);        // N(mean 0, SD 1), SD not variance; E[X] = 0
+    std::uniform_real_distribution<double> runif(0.0, 1.0);  // U(0, 1) on [0, 1); E[X] = 0.5
 
     arma::vec theta_true(N);
     for (std::size_t i = 0; i < N; ++i) theta_true[i] = rnorm(sim_rng);

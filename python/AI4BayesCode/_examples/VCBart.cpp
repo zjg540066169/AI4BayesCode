@@ -52,29 +52,33 @@
 //  Prediction (predict_at)
 //  -----------------------
 //  Output keys mu and y_rep, in this order in the R list and the Python dict
-//  (mu first, as in 1.1.2). new_data is empty (training data) or holds both
-//  Z (N_new x q) and X (N_new x p), flattened column-major; x_i0 = 1.
+//  (mu first, as in 1.1.2), then beta_0..beta_p. new_data is empty (training
+//  data), holds both Z (N_new x q) and X (N_new x p), flattened column-major,
+//  or holds Z alone (beta_0..beta_p only); x_i0 = 1. A key other than Z and
+//  X is ignored with one warning. The wrapper evaluates the forests
+//  beta_j(Z) and installs them, with X and sigma, in the context of
+//  composite_block::predict_at, whose refreshers compute mu and y_rep.
 //    * single draw (keep_history = FALSE, or last_draw_only = TRUE), 1 x N:
 //        mu_i = sum_{j=0..p} x_ij beta_j(Z_i), each beta_j evaluated from the
-//        current forest of ensemble j at Z; y_rep_i = mu_i + sigma * eps_i
-//        with the current sigma.
+//        current forest of ensemble j at Z (the current beta_j at the
+//        training Z); y_rep_i = mu_i + sigma * eps_i with the current sigma.
 //    * keep_history = TRUE, training data, one row per stored draw d:
 //        mu_{d,i} = sum_{j=0..p} x_ij beta_{j,d}(Z_i), from the stored rows of
 //        beta_0..beta_p (get_history()).
 //    * keep_history = TRUE, new (X, Z), one row per stored draw d: beta_{j,d}
 //        is the forest of ensemble j stored at sweep d, evaluated at Z_new,
 //        plus the fmean of that sweep (bart_block::predict_history). The
-//        forests are stored only with keep_tree = TRUE; without it the one
-//        row comes from the current forests, as in 1.1.2, with a warning when
-//        more than one draw is stored.
+//        forests are stored only with keep_tree = TRUE; without it the call
+//        raises an error when more than one draw is stored.
 //    In both history modes y_rep_{d,i} = mu_{d,i} + sigma_d * eps_{d,i}, with
 //    sigma_d the sigma of sweep d (row d of get_history()$sigma). With no
 //    sweep stored since construction or clear_history(), history mode gives
 //    one row, from the current forests and the current sigma.
 //    eps are iid N(0, 1) draws from predict_rng_, a std::mt19937_64 seeded at
 //    construction (from rng_seed; from std::random_device when rng_seed = 0)
-//    and used only by predict_at. Each call advances it, so y_rep differs
-//    between calls; the MCMC draws of step() do not depend on it.
+//    and used only by predict_at; the y_rep refresher draws them row by row
+//    (d outer, i inner). Each call advances it, so y_rep differs between
+//    calls; the MCMC draws of step() do not depend on it.
 //
 //  BACKEND-NEUTRAL DUAL MODULE
 //  ---------------------------
@@ -108,7 +112,7 @@
 //   X  <- matrix(runif(N * p, 0.5, 1.5), N, p)             # predictors (bounded away from 0)
 //   b0 <- 2 * pmax(Z, 0); b1 <- Z^2; b2 <- -Z              # true coefficient functions of Z
 //   y  <- b0 + b1 * X[, 1] + b2 * X[, 2] + rnorm(N, 0, 0.3)
-//   m  <- new(VCBart, X, matrix(Z, N, 1), y, rng_seed = 1L)  # knobs defaulted
+//   m  <- new(VCBart, X, matrix(Z, N, 1), y, rng_seed = 1L, keep_tree = TRUE)  # knobs defaulted
 //   m$step(1500L); cur <- m$get_current()                 # $beta_0..$beta_2, $mu, $sigma
 //   cor(cur$beta_0, pmax(Z, 0)); cor(cur$beta_1, Z^2)      # recover the coefficient functions
 //   # ---- Posterior of mu: keep_history, plus keep_tree for new (X, Z) ----
@@ -130,7 +134,7 @@
 //   b0 = 2 * np.maximum(Z, 0); b1 = Z**2; b2 = -Z
 //   y  = b0 + b1 * X[:, 0] + b2 * X[:, 1] + rng.normal(0, 0.3, size=N)
 //   Mod = AI4BayesCode.example("VCBart")
-//   m = Mod.VCBart(X, Z.reshape(-1, 1), y, rng_seed=1)   # every tuning knob defaulted
+//   m = Mod.VCBart(X, Z.reshape(-1, 1), y, rng_seed=1, keep_tree=True)   # every tuning knob defaulted
 //   m.step(1500); cur = m.get_current()
 //   print(np.corrcoef(cur["beta_1"], Z**2)[0, 1])         # recovers beta_1(Z) = Z^2
 //   # ---- Posterior of mu: keep_history, plus keep_tree for new (X, Z) ----
@@ -168,12 +172,14 @@
 #include "AI4BayesCode/shared_data.hpp"
 #include "AI4BayesCode/composite_block.hpp"
 #include "AI4BayesCode/constraints.hpp"
+#include "AI4BayesCode/rcpp_predict_guard.hpp"
 #include "AI4BayesCode/rcpp_wrap.hpp"
 
 // BART block (Rcpp-free, transitively pulls in the GPL BART kernel)
 #include "AI4BayesCode/bart_block.hpp"
 #include "AI4BayesCode/kernel_control_mixin.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -219,9 +225,9 @@ public:
                                      ^ 0x9E3779B97F4A7C15ULL}),
           impl_(std::make_unique<composite_block>("VCBart")),
           p_(static_cast<int>(X.n_cols)),
-          Z_(Z),
           x_ncol_(static_cast<int>(X.n_cols)),
           z_ncol_(static_cast<int>(Z.n_cols)),
+          N_(y.n_elem),
           keep_history_(keep_history),
           keep_tree_(keep_tree)
     {
@@ -241,47 +247,49 @@ public:
         const std::size_t N = y.n_elem;
         const int J = p_ + 1;                 // number of ensembles (intercept + p)
 
-        // xcols_[j] is the per-observation multiplier for ensemble j:
-        //   j == 0  -> ones (the varying intercept beta_0(Z))
-        //   j >= 1  -> X.col(j-1)             (the varying coefficient beta_j(Z))
-        auto xcols = std::make_shared<std::vector<arma::vec>>();
-        xcols->reserve(J);
-        xcols->push_back(arma::ones<arma::vec>(N));
-        for (int j = 1; j < J; ++j) xcols->push_back(X.col(j - 1));
-        xcols_ = xcols;
-
+        // The per-observation multiplier of ensemble j is x_i0 = 1 for j == 0
+        // (the varying intercept beta_0(Z)) and X(i, j-1) for j >= 1 (the
+        // varying coefficient beta_j(Z)). The refreshers obtain X, Z and y
+        // from the shared data (d.get), where set_current writes them.
         impl_->data().set("y", y);
+        impl_->data().set("X", arma::vec(arma::vectorise(X)));   // N x p, column-major
+        impl_->data().set("Z", arma::vec(arma::vectorise(Z)));   // N x q, column-major
 
         // ---- One bart_block per coefficient function -------------------------
         for (int j = 0; j < J; ++j) {
             const std::string bj  = beta_key(j);
             const std::string wrj = wr_key(j);
             const std::string wj  = w_key(j);
+            const arma::vec xcol_j = (j == 0) ? arma::vec(arma::ones<arma::vec>(N))
+                                              : arma::vec(X.col(j - 1));
 
             // Initial working response (all other betas = 0): ytilde = y / xcol_j.
-            arma::vec wr0 = y / (*xcols)[j];
+            arma::vec wr0 = y / xcol_j;
             // Per-observation weight w_i = 1/|x_ij|  (=> per-obs sd w_i*sigma).
-            arma::vec w   = 1.0 / arma::abs((*xcols)[j]);
+            arma::vec w   = 1.0 / arma::abs(xcol_j);
 
             impl_->data().set(bj,  arma::zeros<arma::vec>(N));  // beta_j(Z_i)
             impl_->data().set(wrj, wr0);                        // working response
-            impl_->data().set(wj,  w);                          // constant weights
+            impl_->data().set(wj,  w);                          // weights (from X)
 
             // wr_j refresher: partial residual (y - sum_{k!=j} x_ik beta_k) / x_ij.
             impl_->data().register_refresher(
                 wrj,
-                [xcols, J, j](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                [J, j](const AI4BayesCode::shared_data_t& d) -> arma::vec {
                     const arma::vec& yv = d.get("y");
+                    const arma::vec& Xf = d.get("X");             // N x p, column-major
+                    const std::size_t n = yv.n_elem;
+                    auto x = [&Xf, n](int kk, std::size_t i) {
+                        return kk == 0 ? 1.0 : Xf[i + static_cast<std::size_t>(kk - 1) * n];
+                    };
                     arma::vec wr = yv;
                     for (int kk = 0; kk < J; ++kk) {
                         if (kk == j) continue;
                         const arma::vec& bk = d.get(VCBart::beta_key(kk));
-                        const arma::vec& xk = (*xcols)[kk];
-                        for (std::size_t i = 0; i < wr.n_elem; ++i)
-                            wr[i] -= xk[i] * bk[i];
+                        for (std::size_t i = 0; i < n; ++i)
+                            wr[i] -= x(kk, i) * bk[i];
                     }
-                    const arma::vec& xj = (*xcols)[j];
-                    for (std::size_t i = 0; i < wr.n_elem; ++i) wr[i] /= xj[i];
+                    for (std::size_t i = 0; i < n; ++i) wr[i] /= x(j, i);
                     return wr;
                 });
 
@@ -323,17 +331,35 @@ public:
         }
 
         // ---- Full mean mu = sum_j x_ij beta_j(Z_i) (refresher) ---------------
+        // Parents beta_0..beta_p and X; N is the length of beta_0, so the same
+        // refresher computes mu at N_new points in predict_at.
         impl_->data().set("mu", arma::zeros<arma::vec>(N));
         impl_->data().register_refresher(
             "mu",
-            [xcols, J](const AI4BayesCode::shared_data_t& d) -> arma::vec {
-                arma::vec mu = arma::zeros<arma::vec>(d.get("y").n_elem);
+            [J](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                const arma::vec& Xf = d.get("X");                 // n x p, column-major
+                const std::size_t n = d.get(VCBart::beta_key(0)).n_elem;
+                arma::vec mu = arma::zeros<arma::vec>(n);
                 for (int kk = 0; kk < J; ++kk) {
                     const arma::vec& bk = d.get(VCBart::beta_key(kk));
-                    const arma::vec& xk = (*xcols)[kk];
-                    for (std::size_t i = 0; i < mu.n_elem; ++i) mu[i] += xk[i] * bk[i];
+                    for (std::size_t i = 0; i < n; ++i)
+                        mu[i] += (kk == 0 ? 1.0 : Xf[i + static_cast<std::size_t>(kk - 1) * n])
+                                 * bk[i];
                 }
                 return mu;
+            });
+
+        // ---- Posterior predictive y_rep ~ N(mu, sigma^2) (predict_at only) ----
+        impl_->data().set("y_rep", arma::zeros<arma::vec>(N));
+        impl_->data().register_stochastic_refresher(
+            "y_rep",
+            [](const AI4BayesCode::shared_data_t& d, std::mt19937_64& rng) {
+                const arma::vec& mu = d.get("mu");
+                const double s      = d.get("sigma")[0];
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
+                arma::vec y_rep(mu.n_elem);
+                for (std::size_t i = 0; i < mu.n_elem; ++i) y_rep[i] = mu[i] + s * norm(rng);
+                return y_rep;
             });
 
         // ---- Shared sigma is OWNED by beta_0 (child 0) ----------------------
@@ -354,21 +380,29 @@ public:
 
         // Prime all derived keys (wr_j, mu) before the first sweep.
         impl_->data().refresh_all();
+        // set_current recomputes the working responses and mu after every
+        // write of X, Z or y.
+        {
+            std::vector<std::string> refreshed;
+            for (int j = 0; j < J; ++j) refreshed.push_back(wr_key(j));
+            refreshed.push_back("mu");
+            impl_->data().declare_refreshed_after_set_current(refreshed);
+        }
 
         // sigma is drawn by beta_0 (child 0) via BART's internal conjugate
         // Inv-Chi^2 -- there is NO separate sigma block (see the ensemble loop).
 
         // ---- predict DAG (generative direction) ------------------------------
         // X and Z index the same observations: declared as one data-input
-        // group, so get_dag()$data_input_groups states it. This wrapper's
-        // predict_at never routes through composite_block::predict_at,
-        // because the varying coefficients beta_j(Z) are BART forests that
-        // have to be RE-EVALUATED at the new Z (the current forests, or the
-        // forest stored at each sweep in history mode) rather than refreshed
-        // from shared_data; the co-indexing is enforced by predict_at's own
-        // check: mu combines beta_j(Z_i) with X_ij, so with only one of the
-        // two supplied mu and y_rep are not predictable, and the call raises
-        // an error that names the missing input.
+        // group, so get_dag()$data_input_groups states it. The varying
+        // coefficients beta_j(Z) are BART forests (no refresher): predict_at
+        // evaluates them at the new Z (the current forests, or the forest
+        // stored at each sweep in history mode) and installs them per draw,
+        // with X and sigma, in the context of composite_block::predict_at,
+        // whose "mu" refresher and "y_rep" stochastic refresher compute the
+        // rest. With Z alone, X is withheld (mu and y_rep are not computed);
+        // with X alone nothing is computable, and the call raises an error
+        // that names Z.
         impl_->data().declare_data_input_group({"Z", "X"});
         for (int j = 0; j < J; ++j) {
             impl_->data().declare_predict_edges("Z", {beta_key(j)});
@@ -408,29 +442,112 @@ public:
         return out;
     }
 
-    // Update from an outer sampler. Supported keys:
-    //   sigma : scalar, equal to the current sigma (sigma is drawn inside
-    //           the BART kernel of beta_0, which has no loader for it, so
-    //           another value is rejected).
-    //   y     : length-N response; refreshes every working response + mu.
-    // Both keys are checked before anything is written.
+    // include_data = true adds the DATA keys under their constructor names,
+    // in set_current's encoding: X (N x p) and Z (N x q), each flattened
+    // column-major, and y.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["Z"] = impl_->data().get("Z");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
+    // Update from an outer sampler. Accepted keys (any subset):
+    //   X : N x p predictors (DATA), flattened column-major; every entry
+    //       finite and nonzero (x_ij divides the working response of
+    //       ensemble j, whose per-observation weight is 1/|x_ij|).
+    //   Z : N x q effect modifiers (DATA), flattened column-major; loaded
+    //       into every ensemble (bart_block::set_X; the cutpoints are kept).
+    //   y : length-N response (DATA).
+    //   beta_0..beta_p, mu, sigma : read-only, accepted and unchanged. The
+    //       beta_j are the fits of the forests at the training Z (set_tree()
+    //       restores the forests), mu is computed from them, and sigma is
+    //       drawn inside the BART kernel of beta_0, which has no loader for
+    //       it.
+    // A key outside this list is ignored, with one warning that names it and
+    // lists the accepted keys. N rule (fixed): X, Z and y keep the N of
+    // construction, because each ensemble holds Z and its working response
+    // with that N (bart_block::set_X keeps N); another N raises, and a new N
+    // needs a new model (p and q are fixed as well). Every key is checked
+    // before anything is written; a value equal to the current one is not
+    // written again; a write of X, Z or y recomputes the working responses
+    // wr_j and mu; no history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
-        auto it_s = params.find("sigma");
-        if (it_s != params.end() &&
-            (it_s->second.n_elem != 1 ||
-             it_s->second[0] != impl_->data().get("sigma")[0]))
-            ai4b::stop("VCBart::set_current: sigma is drawn inside the BART "
-                       "kernel of beta_0 and cannot be loaded; only its "
-                       "current value is accepted");
-        auto it_y = params.find("y");
-        if (it_y != params.end() &&
-            it_y->second.n_elem != impl_->data().get("y").n_elem)
-            ai4b::stop("VCBart::set_current: y has length %d but N = %d",
-                       (int)it_y->second.n_elem,
-                       (int)impl_->data().get("y").n_elem);
-        if (it_y != params.end()) {
-            impl_->data().set("y", it_y->second);
-            impl_->data().refresh_all();   // wr_j and mu depend on y
+        ai4b::warn_ignored_set_current_keys("VCBart::set_current", params,
+                                            accepted_keys_());
+        const auto end  = params.end();
+        const auto it_X = params.find("X");
+        const auto it_Z = params.find("Z");
+        const auto it_y = params.find("y");
+
+        // Every key is checked before anything is written, so a call that
+        // throws leaves the state unchanged.
+        auto check_matrix = [this](const char* key, const arma::vec& v, int ncol) {
+            const std::size_t nc = static_cast<std::size_t>(ncol);
+            if (nc == 0 ? v.n_elem != 0 : (v.n_elem == 0 || v.n_elem % nc != 0))
+                ai4b::stop("VCBart::set_current: %s has %d elements, not a positive "
+                           "multiple of its %d columns (%s is N x %d, flattened "
+                           "column-major); construct a new model to change the "
+                           "number of columns", key, (int)v.n_elem, ncol, key, ncol);
+            if (nc > 0 && v.n_elem / nc != N_)
+                ai4b::stop("VCBart::set_current: %s has %d rows, but this model "
+                           "fixes N = %d at construction because each BART "
+                           "ensemble holds Z and its working response with that "
+                           "N; to change N, construct a new model",
+                           key, (int)(v.n_elem / nc), (int)N_);
+            if (!v.is_finite())
+                ai4b::stop("VCBart::set_current: %s must be finite", key);
+        };
+        if (it_X != end) {
+            check_matrix("X", it_X->second, x_ncol_);
+            for (std::size_t i = 0; i < it_X->second.n_elem; ++i)
+                if (it_X->second[i] == 0.0)
+                    ai4b::stop("VCBart::set_current: X has a zero at element %d; "
+                               "x_ij divides the working response of ensemble j, "
+                               "so every entry must be nonzero", (int)i + 1);
+        }
+        if (it_Z != end) check_matrix("Z", it_Z->second, z_ncol_);
+        if (it_y != end) {
+            if (it_y->second.n_elem != N_)
+                ai4b::stop("VCBart::set_current: y has length %d, but this model "
+                           "fixes N = %d at construction because each BART "
+                           "ensemble holds Z and its working response with that "
+                           "N; to change N, construct a new model",
+                           (int)it_y->second.n_elem, (int)N_);
+            if (!it_y->second.is_finite())
+                ai4b::stop("VCBart::set_current: y must be finite");
+        }
+
+        // Writes: every copy step() uses.
+        const bool X_changed = it_X != end && !same_values_(it_X->second, impl_->data().get("X"));
+        const bool Z_changed = it_Z != end && !same_values_(it_Z->second, impl_->data().get("Z"));
+        const bool y_changed = it_y != end && !same_values_(it_y->second, impl_->data().get("y"));
+        if (X_changed) {
+            impl_->data().set("X", it_X->second);
+            for (int j = 1; j <= p_; ++j)               // w_ij = 1/|x_ij|
+                impl_->data().set(w_key(j), arma::vec(1.0 / arma::abs(it_X->second.subvec(
+                    static_cast<arma::uword>(j - 1) * N_,
+                    static_cast<arma::uword>(j) * N_ - 1))));
+        }
+        if (y_changed) impl_->data().set("y", it_y->second);
+        if (Z_changed) {
+            const arma::mat Zm = arma::reshape(it_Z->second, N_,
+                                               static_cast<arma::uword>(z_ncol_));
+            for (int j = 0; j <= p_; ++j) {
+                auto& bj = dynamic_cast<bart_block&>(impl_->child(j));
+                no_history_row_ load(bj);
+                bj.set_X(Zm);
+            }
+            impl_->data().set("Z", it_Z->second);
+            // beta_j = the fit of forest j at the new Z.
+            for (int j = 0; j <= p_; ++j) impl_->sync_child(static_cast<std::size_t>(j));
+        }
+        if (X_changed || Z_changed || y_changed) {
+            for (int j = 0; j <= p_; ++j) impl_->data().refresh_key(wr_key(j));
+            impl_->data().refresh_key("mu");
         }
     }
 
@@ -438,26 +555,28 @@ public:
     // data (empty map). new_data: Z (N_new x q) and X (N_new x p), each
     // flattened column-major (Rcpp flattens an R matrix that way), or Z
     // alone (beta_0..beta_p only: mu and y_rep need X at the same points), or
-    // an empty map for the training Z and X. Output keys beta_0..beta_p, mu
-    // and y_rep, with x_i0 = 1:
+    // an empty map for the training Z and X; any other key is ignored with
+    // one warning. Output keys beta_0..beta_p, mu and y_rep, with x_i0 = 1:
     //   * keep_history = FALSE, or last_draw_only = TRUE: 1 x N_new,
-    //       beta_j = the current forest of ensemble j at Z,
-    //       mu_i = sum_{j=0..p} x_ij beta_j(Z_i); y_rep_i = mu_i + sigma * eps_i
-    //       with the current sigma.
+    //       beta_j = the current forest of ensemble j at Z (the current
+    //       beta_j at the training Z), mu_i = sum_{j=0..p} x_ij beta_j(Z_i);
+    //       y_rep_i = mu_i + sigma * eps_i with the current sigma.
     //   * keep_history = TRUE, empty map: n_draws x N; row d of beta_j is row d
     //       of the stored beta_j (get_history()), and row d of mu is computed
     //       from them.
     //   * keep_history = TRUE, Z (and X) given: n_draws x N_new; row d of
     //       beta_j, and of mu, is computed from the forests stored at sweep d
     //       (bart_block::predict_history: stored forest d at Z_new plus the
-    //       fmean of sweep d). Without keep_tree = TRUE one row from the
-    //       current forests, with a warning when more than one draw is stored.
+    //       fmean of sweep d). Without keep_tree = TRUE the call raises an
+    //       error when more than one draw is stored.
     //   In both history modes y_rep_{d,i} = mu_{d,i} + sigma_d * eps_{d,i},
     //   with sigma_d = row d of the stored sigma (get_history()["sigma"]); with
     //   no sweep stored, the one row is computed with the current sigma.
-    // eps_{d,i} are iid N(0, 1), drawn from predict_rng_ row by row (d outer,
-    // i inner). The MCMC state and the MCMC random streams (rng_, the BART
-    // kernel stream) are not changed.
+    // Per draw, beta_0..beta_p, Z, X and sigma are installed in the context of
+    // composite_block::predict_at; its "mu" refresher and "y_rep" stochastic
+    // refresher compute mu and y_rep. eps_{d,i} are iid N(0, 1), drawn from
+    // predict_rng_ row by row (d outer, i inner). The MCMC state and the MCMC
+    // random streams (rng_, the BART kernel stream) are not changed.
     /// const and returning history_map per the core-six contract
     /// (interface.md): predict_at never mutates MCMC state, and its outputs
     /// are matrices so the stateful and history modes share one shape.
@@ -471,10 +590,11 @@ public:
     /// keep_history = false output) and leaves the stored draws unchanged.
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
                                          bool last_draw_only) const {
-        bool use_history = keep_history_ && !last_draw_only;
-        for (const auto& kv : new_data)
-            if (kv.first != "Z" && kv.first != "X")
-                ai4b::stop("VCBart::predict_at: unknown key '%s'", kv.first.c_str());
+        const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input (Z, X) is ignored, with one
+        // warning that names it and the declared data inputs.
+        ai4b::warn_ignored_predict_keys("VCBart::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         auto it_z = new_data.find("Z");
         auto it_x = new_data.find("X");
         // X and Z are one co-indexed group (get_dag()$data_input_groups): Z
@@ -486,137 +606,121 @@ public:
                        "supply Z as well (Z alone gives beta_0..beta_p).");
         const bool has_new = it_z != new_data.end();
         const bool z_only  = has_new && it_x == new_data.end();
-        // Without keep_tree only the current forests exist. At new (X, Z) with
-        // more than one stored draw the prediction then uses the current
-        // forests (one row), as in 1.1.2, and a warning names keep_tree = TRUE.
-        if (use_history && has_new && !keep_tree_ && sigma_hist_.size() > 1) {
-            ai4b::warning("VCBart::predict_at: keep_tree = FALSE, so the forests "
-                          "of the %d stored draws are not stored; the prediction "
-                          "at new Z uses the current forests (one row). "
-                          "Construct with keep_tree = TRUE for one row per "
-                          "stored draw.", (int)sigma_hist_.size());
-            use_history = false;
-        }
         const std::size_t J = static_cast<std::size_t>(p_) + 1;   // ensembles
 
-        arma::mat Z_new, X_new;
+        // Z and X of the call: the supplied values, else the training values.
+        arma::vec z_flat, x_flat;
+        arma::mat Z_new;
         if (!has_new) {                               // training data
-            Z_new = Z_;
-            X_new.set_size(Z_.n_rows, static_cast<arma::uword>(x_ncol_));
-            // xcols_[0] is the intercept column; X.col(j) is xcols_[j + 1].
-            for (int j = 0; j < x_ncol_; ++j) X_new.col(j) = (*xcols_)[j + 1];
+            z_flat = impl_->data().get("Z");
+            x_flat = impl_->data().get("X");
         } else {
             const std::size_t q = static_cast<std::size_t>(z_ncol_);
             const std::size_t p = static_cast<std::size_t>(x_ncol_);
-            if (it_z->second.n_elem % q != 0)
-                ai4b::stop("VCBart::predict_at: Z has %d elements, not a multiple "
-                           "of q = %d (Z is N_new x q, flattened column-major)",
-                           (int)it_z->second.n_elem, (int)q);
+            if (q == 0 || it_z->second.n_elem == 0 || it_z->second.n_elem % q != 0)
+                ai4b::stop("VCBart::predict_at: Z has %d elements, not a positive "
+                           "multiple of q = %d (Z is N_new x q, flattened "
+                           "column-major)", (int)it_z->second.n_elem, (int)q);
             const std::size_t n_in = it_z->second.n_elem / q;
             if (!z_only && it_x->second.n_elem != n_in * p)
                 ai4b::stop("VCBart::predict_at: X has %d elements; Z gives "
                            "N_new = %d and p = %d (X is N_new x p, flattened "
                            "column-major)",
                            (int)it_x->second.n_elem, (int)n_in, (int)p);
-            Z_new = arma::reshape(it_z->second, n_in, q);
-            if (!z_only) X_new = arma::reshape(it_x->second, n_in, p);
+            z_flat = it_z->second;
+            if (!z_only) x_flat = it_x->second;
+            Z_new = arma::reshape(z_flat, n_in, q);
         }
-        const std::size_t n_new = Z_new.n_rows;
-        // x_ij: the multiplier of ensemble j at point i (x_i0 = 1).
-        auto x_of = [&X_new](std::size_t j, std::size_t i) {
-            return (j == 0) ? 1.0 : X_new(i, j - 1);
+        // The context of composite_block::predict_at: the data inputs of the
+        // call (X left out with Z alone, which withholds mu and y_rep), the
+        // values of beta_0..beta_p and the sigma.
+        auto context = [&](const std::vector<arma::vec>& beta, double sigma) {
+            block_context replaced;
+            replaced["Z"] = z_flat;
+            if (!z_only) replaced["X"] = x_flat;
+            for (std::size_t j = 0; j < J; ++j)
+                replaced[beta_key(static_cast<int>(j))] = beta[j];
+            replaced["sigma"] = arma::vec{sigma};
+            return replaced;
         };
 
         AI4BayesCode::history_map out;
-        std::normal_distribution<double> norm01(0.0, 1.0);   // eps of y_rep
         if (!use_history) {
             // ---- Single draw: the current forest of each ensemble --------
-            arma::mat mu(1, n_new, arma::fill::zeros);
+            // beta_j at the new Z from the current forest, or the current
+            // beta_j at the training Z; mu and y_rep from the refreshers.
+            // The beta_j are added to the output, since
+            // composite_block::predict_at returns no key of the context.
+            std::vector<arma::vec> beta(J);
             for (std::size_t j = 0; j < J; ++j) {
-                auto& bj = dynamic_cast<bart_block&>(impl_->child(j));
-                const arma::vec beta_j = bj.predict(Z_new);       // beta_j(Z_new)
-                out.emplace(beta_key(static_cast<int>(j)), arma::mat(beta_j.t()));
-                if (z_only) continue;
-                for (std::size_t i = 0; i < n_new; ++i) mu(0, i) += x_of(j, i) * beta_j[i];
+                beta[j] = has_new
+                    ? dynamic_cast<bart_block&>(impl_->child(j)).predict(Z_new)
+                    : arma::vec(impl_->data().get(beta_key(static_cast<int>(j))));
+                out.emplace(beta_key(static_cast<int>(j)), arma::mat(beta[j].t()));
             }
-            if (z_only) return out;
-            // y_rep_i = mu_i + sigma * eps_i, sigma the current sigma.
-            const double sigma = impl_->data().get("sigma")[0];
-            arma::mat y_rep(1, n_new);
-            for (std::size_t i = 0; i < n_new; ++i)
-                y_rep(0, i) = mu(0, i) + sigma * norm01(predict_rng_);
-            // The R list and the Python dict are built in the order mu, y_rep,
-            // beta_0..beta_p (predict_at_r / predict_at_py), so mu is the
-            // first element, as in 1.1.2, where mu was the only key.
-            out.emplace("y_rep", std::move(y_rep));
-            out.emplace("mu", std::move(mu));
+            const block_context replaced = context(beta, impl_->data().get("sigma")[0]);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
         // ---- History mode: one row per stored draw ------------------------
-        // B[j] (n_draws x n_new): beta_j of each stored draw at the points.
+        // B[j] (n_draws x n_new): beta_j of each stored draw at the points:
+        // the stored rows of beta_j at the training Z, or the forest stored
+        // at sweep d at the new Z (forest d at Z_new + fmean of sweep d).
+        const AI4BayesCode::history_map h = get_history();
+        const std::size_t n_draws = h.at(beta_key(0)).n_rows;
+        if (has_new && !keep_tree_ && n_draws > 1)
+            ai4b::stop("VCBart::predict_at: prediction at new Z with keep_history "
+                       "= TRUE and %d stored draws requires keep_tree = TRUE at "
+                       "construction (the forests of the stored draws are stored "
+                       "only then). Construct with keep_tree = TRUE, or pass "
+                       "last_draw_only = TRUE to predict from the current forests.",
+                       (int)n_draws);
         std::vector<arma::mat> B(J);
-        if (!has_new) {
-            // Training data: the stored rows of beta_0..beta_p.
-            const AI4BayesCode::history_map h = impl_->get_history();
-            for (std::size_t j = 0; j < J; ++j) B[j] = h.at(beta_key(static_cast<int>(j)));
-        } else {
-            for (std::size_t j = 0; j < J; ++j) {
-                auto& bj = dynamic_cast<bart_block&>(impl_->child(j));
-                B[j] = bj.predict_history(Z_new);   // forest d at Z_new + fmean of sweep d
-            }
-        }
-        const std::size_t n_draws = B[0].n_rows;
         for (std::size_t j = 0; j < J; ++j)
-            if (B[j].n_rows != n_draws || B[j].n_cols != n_new)
+            B[j] = has_new
+                ? dynamic_cast<bart_block&>(impl_->child(j)).predict_history(Z_new)
+                : h.at(beta_key(static_cast<int>(j)));
+        const arma::mat& S = h.at("sigma");           // n_draws x 1
+        for (std::size_t j = 0; j < J; ++j)
+            if (B[j].n_rows != n_draws || B[j].n_cols != B[0].n_cols)
                 ai4b::stop("VCBart::predict_at: beta_%d has %d x %d stored values "
                            "and beta_0 has %d x %d",
                            (int)j, (int)B[j].n_rows, (int)B[j].n_cols,
                            (int)n_draws, (int)B[0].n_cols);
-        for (std::size_t j = 0; j < J; ++j)
-            out.emplace(beta_key(static_cast<int>(j)), B[j]);
-        if (z_only) return out;
-        // sigma_d: row d of the stored sigma, one per stored sweep. With no
-        // sweep stored, B holds one row from the current forests, and the
-        // y_rep of that row is computed with the current sigma.
-        const bool none_stored = sigma_hist_.empty();
-        if (none_stored ? n_draws != 1 : sigma_hist_.size() != n_draws) {
+        if (S.n_rows != n_draws)
             ai4b::stop("VCBart::predict_at: %d stored draws of the betas and "
-                       "%d of sigma", (int)n_draws, (int)sigma_hist_.size());
-        }
-        // mu_{d,i} = sum_{j=0..p} x_ij beta_{j,d}(Z_i), summed over j in the
-        // order of the "mu" refresher.
-        arma::mat mu(n_draws, n_new, arma::fill::zeros);
-        for (std::size_t j = 0; j < J; ++j)
-            for (std::size_t i = 0; i < n_new; ++i) {
-                const double xij = x_of(j, i);
-                for (std::size_t d = 0; d < n_draws; ++d) mu(d, i) += xij * B[j](d, i);
-            }
-        // y_rep_{d,i} = mu_{d,i} + sigma_d * eps_{d,i}.
-        const double sigma_now = impl_->data().get("sigma")[0];
-        arma::mat y_rep(n_draws, n_new);
+                       "%d of sigma", (int)n_draws, (int)S.n_rows);
+        // Row d: the values of draw d installed in the context, mu and y_rep
+        // from the refreshers.
+        std::vector<arma::vec> beta(J);
         for (std::size_t d = 0; d < n_draws; ++d) {
-            const double sigma_d = none_stored ? sigma_now : sigma_hist_[d];
-            for (std::size_t i = 0; i < n_new; ++i)
-                y_rep(d, i) = mu(d, i) + sigma_d * norm01(predict_rng_);
+            for (std::size_t j = 0; j < J; ++j) beta[j] = B[j].row(d).t();
+            const block_context replaced = context(beta, S(d, 0));
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
-        // The R list and the Python dict put mu first (see the single-draw
-        // branch).
-        out.emplace("y_rep", std::move(y_rep));
-        out.emplace("mu", std::move(mu));
+        for (std::size_t j = 0; j < J; ++j)
+            out.emplace(beta_key(static_cast<int>(j)), std::move(B[j]));
         return out;
     }
 
 #ifdef AI4BAYESCODE_RCPP_MODULE
-    // R-facing predict_at: the R list in the order mu, y_rep, beta_0..beta_p
-    // (history_map is an unordered_map, whose iteration order is not
-    // defined), so mu is the first element, as in 1.1.2.
-    Rcpp::List predict_at_r(const AI4BayesCode::state_map& new_data) const {
-        return ordered_r_(predict_at(new_data));
+    // R-facing predict_at: the column counts of a matrix Z (q) and a matrix X
+    // (p) are checked while the SEXP still has them (rcpp_predict_guard.hpp),
+    // and the R list is in the order mu, y_rep, beta_0..beta_p (history_map
+    // is an unordered_map, whose iteration order is not defined), so mu is
+    // the first element, as in 1.1.2.
+    Rcpp::List predict_at_r(Rcpp::List new_data) const {
+        return ordered_r_(predict_at(r_input_(new_data)));
     }
-    Rcpp::List predict_at_r(const AI4BayesCode::state_map& new_data,
-                            bool last_draw_only) const {
-        return ordered_r_(predict_at(new_data, last_draw_only));
+    Rcpp::List predict_at_r(Rcpp::List new_data, bool last_draw_only) const {
+        return ordered_r_(predict_at(r_input_(new_data), last_draw_only));
     }
     // m$predict_at() == m$predict_at(list()), in the same order. Bound
     // before AI4BAYESCODE_BIND_KERNEL_CONTROL, whose no-argument form is
@@ -624,13 +728,22 @@ public:
     Rcpp::List predict_at_r0_() const {
         return ordered_r_(predict_at(AI4BayesCode::state_map{}));
     }
+    AI4BayesCode::state_map r_input_(const Rcpp::List& new_data) const {
+        ai4b::predict_input(new_data, "Z", static_cast<std::size_t>(z_ncol_));
+        return ai4b::predict_input(new_data, "X", static_cast<std::size_t>(x_ncol_));
+    }
 #endif
 #ifdef AI4BAYESCODE_PYBIND_MODULE
-    // Python-facing predict_at: the dict in the order mu, y_rep,
-    // beta_0..beta_p, as the R list.
-    pybind11::dict predict_at_py(const AI4BayesCode::state_map& new_data,
+    // Python-facing predict_at: the column counts of a 2-D Z (q) and a 2-D X
+    // (p) are checked before they are flattened column-major, as
+    // predict_at_r does for R matrices, and the dict is in the order mu,
+    // y_rep, beta_0..beta_p, as the R list.
+    pybind11::dict predict_at_py(const AI4BayesCode::py_new_data& new_data,
                                  bool last_draw_only) const {
-        const AI4BayesCode::history_map h = predict_at(new_data, last_draw_only);
+        ai4b::predict_input(new_data, "Z", static_cast<std::size_t>(z_ncol_));
+        const AI4BayesCode::history_map h = predict_at(
+            ai4b::predict_input(new_data, "X", static_cast<std::size_t>(x_ncol_)),
+            last_draw_only);
         pybind11::dict out;
         for (const std::string& k : output_order_()) {
             auto it = h.find(k);
@@ -641,14 +754,96 @@ public:
 #endif
 
     AI4BayesCode::dag_info    get_dag()     const { return impl_->get_dag(); }
+    // The composite's history (beta_0..beta_p) plus sigma, which is a
+    // refresher-derived key recorded by step(); with no sweep stored, sigma
+    // has one row (the current sigma), as the blocks report their current
+    // value.
     AI4BayesCode::history_map get_history() const {
         AI4BayesCode::history_map h = impl_->get_history();
-        if (!sigma_hist_.empty()) {
-            arma::mat sm(sigma_hist_.size(), 1);
+        arma::mat sm;
+        if (sigma_hist_.empty()) {
+            sm.set_size(1, 1);
+            sm(0, 0) = impl_->data().get("sigma")[0];
+        } else {
+            sm.set_size(sigma_hist_.size(), 1);
             for (std::size_t i = 0; i < sigma_hist_.size(); ++i) sm(i, 0) = sigma_hist_[i];
-            h["sigma"] = sm;
         }
+        h["sigma"] = sm;
         return h;
+    }
+
+    // Serialized forests of beta_0..beta_p, joined in child order by the
+    // separator line kTreeSep (round-trips through set_tree()).
+    std::string get_tree() const {
+        std::string out;
+        for (int j = 0; j <= p_; ++j) {
+            if (j > 0) out += kTreeSep;
+            out += dynamic_cast<bart_block&>(impl_->child(j)).get_tree();
+        }
+        return out;
+    }
+
+    // Restore the p + 1 forests from a snapshot obtained from get_tree(): each
+    // forest is loaded with history recording off, then beta_0..beta_p are
+    // the fits of the loaded forests and the working responses and mu are
+    // recomputed. If a forest of the snapshot is rejected, every forest
+    // replaced so far, and the rejected one, gets its previous trees back
+    // before ai4b::stop raises the error.
+    void set_tree(const std::string& tree_s) {
+        std::vector<std::string> parts;
+        const std::string sep = kTreeSep;
+        std::size_t pos = 0;
+        while (true) {
+            const std::size_t nxt = tree_s.find(sep, pos);
+            if (nxt == std::string::npos) { parts.push_back(tree_s.substr(pos)); break; }
+            parts.push_back(tree_s.substr(pos, nxt - pos));
+            pos = nxt + sep.size();
+        }
+        const std::size_t J = static_cast<std::size_t>(p_) + 1;
+        if (parts.size() != J)
+            ai4b::stop("VCBart::set_tree: the snapshot holds %d forests but p + 1 = %d",
+                       (int)parts.size(), (int)J);
+        std::vector<std::string> old(J);
+        for (std::size_t j = 0; j < J; ++j)
+            old[j] = dynamic_cast<bart_block&>(impl_->child(j)).get_tree();
+        std::size_t j = 0;
+        bool rejected = false;
+        std::string reason;
+        try {
+            for (; j < J; ++j) {
+                auto& bj = dynamic_cast<bart_block&>(impl_->child(j));
+                no_history_row_ load(bj);
+                bj.set_tree(parts[j]);
+            }
+        } catch (const std::exception& e) {
+            rejected = true;
+            reason   = e.what();
+        }
+        if (rejected) {
+            for (std::size_t k = 0; k <= j && k < J; ++k) {
+                auto& bk = dynamic_cast<bart_block&>(impl_->child(k));
+                no_history_row_ load(bk);
+                bk.set_tree(old[k]);
+            }
+            sync_all_();
+            ai4b::stop("VCBart::set_tree: forest " + std::to_string(j + 1) +
+                       " of the snapshot was rejected; the forests are unchanged. " +
+                       reason);
+        }
+        sync_all_();
+    }
+
+    // Per-draw serialized forests, child by child: the stored forests of
+    // beta_0, then of beta_1, ... ((p + 1) x stored draws elements with
+    // keep_tree = TRUE; else the p + 1 current forests).
+    std::vector<std::string> get_tree_history() const {
+        std::vector<std::string> out;
+        for (int j = 0; j <= p_; ++j) {
+            const std::vector<std::string> hj =
+                dynamic_cast<bart_block&>(impl_->child(j)).get_tree_history();
+            out.insert(out.end(), hj.begin(), hj.end());
+        }
+        return out;
     }
 
     // Called by clear_history() after impl_ is cleared: empties sigma_hist_.
@@ -676,6 +871,46 @@ public:
     static std::string w_key(int j)    { return "w_"    + std::to_string(j); }
 
 private:
+    // The separator line between two forests in get_tree() / set_tree().
+    static constexpr const char* kTreeSep = "\n===VCBART-ENSEMBLE===\n";
+
+    // The bart_block loaders (set_X, set_tree) add a row to the block's
+    // history when keep_history is on. A load is not a sweep, so they run
+    // with keep_history off: the beta_j histories have one row per sweep,
+    // like the sigma history.
+    struct no_history_row_ {
+        AI4BayesCode::block_sampler& blk;
+        const bool keep;
+        explicit no_history_row_(AI4BayesCode::block_sampler& b)
+            : blk(b), keep(b.keep_history()) { blk.set_keep_history(false); }
+        ~no_history_row_() { blk.set_keep_history(keep); }
+        no_history_row_(const no_history_row_&) = delete;
+        no_history_row_& operator=(const no_history_row_&) = delete;
+    };
+
+    // Same length and same values: set_current does not write such data
+    // again, so the derived keys stay bit-identical.
+    static bool same_values_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem && std::equal(a.begin(), a.end(), b.begin());
+    }
+
+    // The keys set_current accepts: the read-only keys of get_current()
+    // (beta_0..beta_p, mu, sigma) and the DATA keys X, Z, y.
+    std::vector<std::string> accepted_keys_() const {
+        std::vector<std::string> keys;
+        for (int j = 0; j <= p_; ++j) keys.push_back(beta_key(j));
+        for (const char* k : {"mu", "sigma", "X", "Z", "y"}) keys.push_back(k);
+        return keys;
+    }
+
+    // beta_0..beta_p = the fits of the current forests, then the working
+    // responses and mu from them (after a forest or Z was loaded).
+    void sync_all_() {
+        for (int j = 0; j <= p_; ++j) impl_->sync_child(static_cast<std::size_t>(j));
+        for (int j = 0; j <= p_; ++j) impl_->data().refresh_key(wr_key(j));
+        impl_->data().refresh_key("mu");
+    }
+
     std::mt19937_64 rng_;
     // eps of y_rep. mutable: predict_at() const advances it. Seeded at
     // construction and used by nothing else, so the MCMC draws do not depend
@@ -683,12 +918,11 @@ private:
     mutable std::mt19937_64 predict_rng_;
     std::unique_ptr<composite_block> impl_;
     int  p_;
-    arma::mat Z_;
     int  x_ncol_;
     int  z_ncol_;
+    std::size_t N_;                    // N, fixed at construction
     bool keep_history_;
     bool keep_tree_;
-    std::shared_ptr<std::vector<arma::vec>> xcols_;
     std::vector<double> sigma_hist_;   // per-sweep sigma (recorded when keep_history_)
 };
 
@@ -707,7 +941,7 @@ RCPP_MODULE(VCBart_module) {
             "y (length N), ntrees, k (leaf prior scale, default 2), power "
             "(tree depth penalty, default 2), base (tree depth base, default "
             "0.95), nu (sigma prior df, default 3), numcut (cutpoints per var, "
-            "default 100), seed (RNG seed, 0 = random), keep_history (record "
+            "default 100), rng_seed (RNG seed, 0 = random), keep_history (record "
             "per-step buffers; cheap; default FALSE); keep_tree defaults FALSE.")
         .constructor<arma::mat, arma::mat, arma::vec,
                      int, double, double, double, double, int, int, bool, bool>(
@@ -717,25 +951,38 @@ RCPP_MODULE(VCBart_module) {
             "default FALSE).")
         .method("step", (void (VCBart::*)())    &VCBart::step, "Run one Gibbs backfitting sweep.")
         .method("step", (void (VCBart::*)(int)) &VCBart::step, "Run n Gibbs backfitting sweeps.")
-        .method("get_current",  &VCBart::get_current,
-                "Named list: $beta_0..$beta_p (coefficient functions at the "
-                "training Z), $mu (full mean), $sigma.")
+        AI4BAYESCODE_BIND_GET_CURRENT(VCBart)
         .method("set_current",  &VCBart::set_current,
-                "Overwrite sigma and/or y (named list). y refreshes every "
-                "working response + the full mean.")
+                "Overwrite data from a named list (any subset). DATA: X (N x p "
+                "predictors, flattened column-major; entries finite and "
+                "nonzero), Z (N x q effect modifiers, flattened column-major) "
+                "and y (length N). N rule: fixed -- X, Z and y keep the N of "
+                "construction (each BART ensemble holds Z and its working "
+                "response with that N); another N raises; construct a new "
+                "model to change N (p and q are fixed too). A write of X, Z or "
+                "y recomputes every working response and the full mean mu. "
+                "Parameters: none can be loaded. Read-only: beta_0..beta_p "
+                "(the forests' fits at the training Z; restored by "
+                "set_tree()), mu (computed from them) and sigma (drawn inside "
+                "the BART kernel of beta_0, which has no loader for it), "
+                "accepted and unchanged. STRUCTURE arguments: none. Any other "
+                "key is ignored with one warning. Every key is checked before "
+                "anything is written; no history row is added.")
         .method("predict_at",
-                (Rcpp::List (VCBart::*)(const AI4BayesCode::state_map&) const)
+                (Rcpp::List (VCBart::*)(Rcpp::List) const)
                     &VCBart::predict_at_r,
                 "Predict mu, y_rep (mu plus sigma times N(0, 1) noise) and "
                 "beta_0..beta_p, in that order. Pass list(Z = Z_new, X = X_new) "
-                "(matrices, or their column-major vectors), list(Z = Z_new) "
-                "for beta_0..beta_p only, or list() for the training data. "
-                "keep_history = TRUE: one row per stored draw, y_rep with "
-                "the sigma of that draw (at new Z this needs keep_tree = "
-                "TRUE; without it one row from the current forests, with a "
-                "warning); else one row from the current forests and sigma.")
+                "(matrices with q and p columns, or their column-major "
+                "vectors), list(Z = Z_new) for beta_0..beta_p only, or list() "
+                "for the training data; another key is ignored with one "
+                "warning. keep_history = TRUE: one row per stored draw, y_rep "
+                "with the sigma of that draw (at new Z this needs keep_tree = "
+                "TRUE; without it the call raises an error when more than one "
+                "draw is stored); else one row from the current forests and "
+                "sigma.")
         .method("predict_at",
-                (Rcpp::List (VCBart::*)(const AI4BayesCode::state_map&, bool) const)
+                (Rcpp::List (VCBart::*)(Rcpp::List, bool) const)
                     &VCBart::predict_at_r,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
                 "single-draw path without discarding the history.")
@@ -743,7 +990,19 @@ RCPP_MODULE(VCBart_module) {
                 (Rcpp::List (VCBart::*)() const) &VCBart::predict_at_r0_,
                 "No-argument form: predict_at() == predict_at(list()).")
         .method("get_dag",      &VCBart::get_dag,     "Predict DAG as edge list.")
-        .method("get_history",  &VCBart::get_history, "History as named matrices.")
+        .method("get_history",  &VCBart::get_history,
+                "History as named matrices: beta_0..beta_p [n_draws x N], "
+                "sigma [n_draws x 1].")
+        .method("get_tree",     &VCBart::get_tree,
+                "The p + 1 serialized forests in one string (round-trips "
+                "through set_tree()).")
+        .method("set_tree",     &VCBart::set_tree,
+                "Restore the p + 1 forests from a string obtained from "
+                "get_tree().")
+        .method("get_tree_history", &VCBart::get_tree_history,
+                "Per-draw serialized forests, ensemble by ensemble ((p + 1) x "
+                "stored draws with keep_tree = TRUE; else the p + 1 current "
+                "forests).")
         AI4BAYESCODE_BIND_KERNEL_CONTROL(VCBart);
 }
 #endif
@@ -772,21 +1031,26 @@ PYBIND11_MODULE(VCBart, m) {
              pybind11::arg("keep_tree")    = false)
         .def("step", (void (VCBart::*)())    &VCBart::step, "Run one Gibbs backfitting sweep.")
         .def("step", (void (VCBart::*)(int)) &VCBart::step, pybind11::arg("n_steps"))
-        .def("get_current",  &VCBart::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(VCBart)
         .def("set_current",  &VCBart::set_current, pybind11::arg("params"))
         .def("predict_at", &VCBart::predict_at_py,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
              "Predict mu, y_rep (mu plus sigma times N(0, 1) noise) and "
              "beta_0..beta_p, in that order. new_data: {'Z': Z_new, 'X': X_new} "
-             "(each flattened column-major), {'Z': Z_new} for beta_0..beta_p "
-             "only, or {} for the training data. keep_history=True: "
-             "one row per stored draw, y_rep with the sigma of that draw "
-             "(new (X, Z) with more than one stored draw requires "
-             "keep_tree=True); last_draw_only=True or "
-             "keep_history=False: one row from the current forests and sigma.")
+             "(2-D arrays with q and p columns, or flattened column-major), "
+             "{'Z': Z_new} for beta_0..beta_p only, or {} for the training "
+             "data; another key is ignored with one warning. "
+             "keep_history=True: one row per stored draw, y_rep with the "
+             "sigma of that draw (new (X, Z) with more than one stored draw "
+             "requires keep_tree=True, else the call raises an error); "
+             "last_draw_only=True or keep_history=False: one row from the "
+             "current forests and sigma.")
         .def("get_dag",      &VCBart::get_dag)
         .def("get_history",  &VCBart::get_history)
+        .def("get_tree",         &VCBart::get_tree)
+        .def("set_tree",         &VCBart::set_tree, pybind11::arg("tree_s"))
+        .def("get_tree_history", &VCBart::get_tree_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(VCBart);
 }
 #endif
@@ -801,8 +1065,9 @@ int main() {
     const std::size_t N = 600;
     const int p = 2;
     std::mt19937_64 g(1);
-    std::uniform_real_distribution<double> uZ(-1.0, 1.0), uX(0.5, 1.5);
-    std::normal_distribution<double> eps(0.0, 0.3);
+    std::uniform_real_distribution<double> uZ(-1.0, 1.0),   // Uniform(a = -1, b = 1); E[X] = 0
+                                           uX(0.5, 1.5);    // Uniform(a = 0.5, b = 1.5); E[X] = 1
+    std::normal_distribution<double> eps(0.0, 0.3);         // N(mean 0, SD 0.3), SD not variance; E[X] = 0
 
     arma::mat X(N, p), Z(N, 1);
     arma::vec y(N), b0t(N), b1t(N), b2t(N);

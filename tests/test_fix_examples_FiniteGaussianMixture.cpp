@@ -19,8 +19,8 @@
 //        loaded values;
 //    C4  set_current(get_current()) leaves get_current() unchanged;
 //    C5  set_current(pi) with a pi that does not sum to 1, or with an entry
-//        <= 0, throws std::invalid_argument, the exception of
-//        dirichlet_gibbs_block::set_current;
+//        <= 0, throws std::runtime_error naming pi (ai4b::stop, the
+//        conditions of dirichlet_gibbs_block::set_current);
 //    C6  set_current with an empty alpha_dir throws and leaves every shared
 //        value and every block's current value unchanged.
 // ============================================================================
@@ -179,15 +179,17 @@ int main() {
     {
         FiniteGaussianMixture mp(Y, static_cast<int>(K), 23, false);
         mp.step(2);
-        int n_invalid_argument = 0;
+        int n_thrown = 0;
         for (const arma::vec& pi_bad : {arma::vec{0.5, 0.3, 0.3}, arma::vec{1.2, -0.1, -0.1}}) {
             AI4BayesCode::state_map sp;
             sp["pi"] = pi_bad;
             try { mp.set_current(sp); }
-            catch (const std::invalid_argument&) { ++n_invalid_argument; }
+            catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("pi") != std::string::npos) ++n_thrown;
+            }
             catch (const std::exception&) {}
         }
-        check(n_invalid_argument == 2, "C5 an invalid pi throws std::invalid_argument");
+        check(n_thrown == 2, "C5 an invalid pi raises ai4b::stop (std::runtime_error) naming pi");
     }
 
     {

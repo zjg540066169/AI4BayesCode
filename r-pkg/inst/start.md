@@ -77,6 +77,15 @@ layers run STRICTLY in order -- L1, then L2, then L3 -- in one pass by an
 independent validator subagent (`skills/validator.md` Sec.0). **No L3
 step runs before L2 is complete with no FAIL; any failure stops the run.**
 
+**The delivery reply shows the validation results.** The reply that
+delivers the code contains, as reply text ("Shown = reply text" below), a
+table of the validator's results for the delivered file: L1 compile; L2
+(checks PASS / N/A, every FAIL with its fix); L3 R1 (checks passed); R2
+(max rank R-hat, min bulk ESS, chains x draws); R3 (each posterior
+predictive p-value named by its test statistic, e.g. "p-value of the
+sample mean of y: 0.52", and the Pareto-k range). It also states how many
+validator attempts the file needed and what each failed attempt changed.
+
 Every **design question** to the user MUST be a structured prompt
 with explicit, labeled options. Use whatever your environment's
 user-prompt mechanism is (a structured-question tool, a chat
@@ -102,6 +111,12 @@ prompt, etc.) -- the key invariants are independent of the tool:
   **bold**, easy to read), then keep the options SHORT (`Use it (default) / Refine -- tell me
   the change / Other`). Cramming a paragraph-long draft into an option's small grey
   description is unreadable.
+- **Shown = reply text.** Review content counts as shown only when it is written as visible
+  reply text (the chat BODY) above the question. Text in reasoning / thinking, inside a tool
+  call's input (question, option descriptions, preview) or in a tool result is not shown to
+  the user. Before calling the question tool, check that the reply text contains every part
+  the gate lists, and write any missing part first. After a "show it again" answer, the reply
+  starts with the full content, then the question.
 
 ### Concrete mechanism per environment
 
@@ -179,7 +194,7 @@ run automatically without asking.
 | Methodology forks (paper variant A vs B, sampler choice, augmentation strategy) | YES |
 | Block-selection disambiguation (NUTS vs joint NUTS vs specialised) | YES |
 | Model confirmation / DAG sign-off after presenting the inline DAG + table | YES |
-| Ship-ready confirmation ("save final files and finish?") | YES |
+| R-hat gray-zone question after PASS (Sec.0 below) | YES |
 | **Procedural workflow steps** | NO -- run automatically |
 | Dispatch the validator subagent: L1 compile -> the full L2 semantic suite incl. the AD-twin -> L3 R1 smoke -> R2 two-chain -> R3 posterior check, strictly in that order, stopping at the first failure (`validator.md` Sec.0) | NO |
 | Render the prediction DAG inline (Mermaid / edge list) for the Sec.3 step | NO |
@@ -207,8 +222,8 @@ dispatch a new validator; R-hat fail after the validator's own 20k+20k re-run ->
 re-tune metric / try non-centered reparam / try a joint block; etc.
 
 **N defaults to 5.** The user may override by specifying a different
-budget -- either upfront ("retry up to 3 times" / "retry up to 10
-times") or mid-session at any point before validation starts. If
+budget -- either upfront ("at most 3 attempts" / "at most 10
+attempts") or mid-session at any point before validation starts. If
 the user answers the upfront question with nothing, use N = 5. The question
 itself is never skipped -- every upfront question must be asked.
 
@@ -222,7 +237,9 @@ they want.
 
 After validation completes (either on the first attempt or after the
 auto-retry brought R-hat back under 1.05), check whether R-hat lies
-in the gray zone (1.01, 1.05]. If yes, do NOT auto-retry, but DO
+in the gray zone (1.01, 1.05]. If yes, do NOT auto-retry -- apart from
+the Check #18 dense-metric escalation that `validator.md` Sec.0.5 step 3
+lists, which runs first as a new attempt -- but DO
 surface a structured question asking whether to keep tightening
 toward the strict Vehtari (2021) rank-normalized threshold of 1.01.
 Use the mechanism appropriate to your environment (AskUserQuestion /
@@ -337,7 +354,8 @@ the RETURNED SPEC: treat it EXACTLY like a user-typed model
 description and run the initial model-confirmation gate (Phase 3) --
 show the extracted model back to the user BEFORE any codegen
 (extraction can misread, so this gate matters MORE here), then run
-the remaining phases below.
+the remaining phases below. The returned spec is a tool result: write it
+out as reply text at that gate (Sec.0 "Shown = reply text").
 
 **Multiple models in one paper -> one class per model, one spec per
 model (SAME single subagent).** Papers routinely define several models
@@ -354,7 +372,8 @@ the paper defines several models it must return:
   things in different models of one paper. Shared data preprocessing
   may be described once and referenced from each spec.
 Show the inventory to the user and confirm which models to generate
-(default: ALL of them, one class each). Each confirmed spec then runs
+(default: ALL of them, one class each). The inventory is a tool result: write
+it out as reply text above that question (Sec.0 "Shown = reply text"). Each confirmed spec then runs
 the normal per-model gates (Phase-3 confirmation, priors, generation,
 validation) and produces its own `<ClassName>.cpp`.
 Distinguish MODELS from VARIANTS: alternative parametrizations of the
@@ -366,16 +385,18 @@ class), not separate classes.
 |---|---|---|
 | 0. Entry | session start | `start.md` (this file) -- already in progress |
 | 1. Upfront questions | after reading this file | `skills/codegen.md` Sec.1 |
-| 2. Prior elicitation | when a user prior is missing / ambiguous | `skills/codegen_priors.md` |
+| 2. Prior elicitation + block selection | before the Phase 3 summary (block plan), and when a prior is missing / ambiguous | `skills/codegen_priors.md` |
 | 3. Model confirmation | before writing any code | `skills/codegen.md` Sec.3 (inline DAG + summary table) |
-| 4. C++ emission | when starting to write `.cpp` | `skills/codegen_cpp.md` -- **and, if the sampler will contain a `joint_nuts_block`, `skills/joint_nuts_failure.md` Modes 1-3 as well, BEFORE the block is written** |
+| 4. C++ emission | when starting to write `.cpp` | `skills/codegen_cpp.md` + `skills/stateful_interface.md` (the contract for the wrapper's constructor and member functions; read it immediately before writing the wrapper class) -- **and, if the sampler will contain a `joint_nuts_block`, `skills/joint_nuts_failure.md` Modes 1-3 as well, BEFORE the block is written** |
 | 5. R / Python runner emission | after the `.cpp` is written | `skills/codegen_r_runner.md` (R backend) / `skills/codegen_python_runner.md` (Python backend; load whichever the chosen backend needs; C++-only backend: a throwaway R runner). Write it, never run it |
 | 6. Validation: L1 -> L2 -> L3 | after the `.cpp` and the runner are written | Dispatch ONE validator subagent (`skills/validator.md` Sec.0): L1 compile -> L2 checklist + AD-twin (Check #12) -> L3 (R1 smoke -> R2 two-chain -> R3), strictly in that order, stopping at the first failure; PRINT the report it returns. On FAIL the generator fixes and a new validator runs again from L1 |
 
 **SKILL TEXT NEVER LEAKS INTO DELIVERED FILES.** The skill corpus
 (this file + everything under `skills/`) is YOUR operating manual,
 not documentation for the user. NEVER transcribe skill prose into the
-comments of any generated file or into user-facing chat: no check
+comments of any generated file or into user-facing chat (the validator
+report printed per `validator.md` Sec.0.5 and the attempt-cap report of
+codegen.md Sec.1 #8 are exempt): no check
 numbers ("Check #11", "Check #18"), no validator vocabulary (PSIS-LOO,
 BPV, Layer-3, R2, semantic-bug surface), no trade-off discussions
 (diagonal vs dense metric, joint vs modular), no threshold tables, no
@@ -455,6 +476,12 @@ runtime -- it decides the compile call AND whether to even ask for a library pat
 - R:      `requireNamespace("AI4BayesCode", quietly = TRUE)`
 - Python: `importlib.util.find_spec("AI4BayesCode") is not None`
 
+Validation (L3 R1) runs in R for every backend: R with `Rcpp`, `RcppArmadillo` and the
+AI4BayesCode R package is required before the first sampler can be validated, also for
+the Python backend (`AI_AGENT_INSTALL.md` Sec.1). If the R check is FALSE, tell the user
+this before the upfront questions: the R checkout mode below compiles without the package,
+but validation requires it.
+
 **On Windows** (Claude Code runs shell commands in Git Bash or PowerShell, Codex in
 PowerShell):
 
@@ -481,7 +508,8 @@ PowerShell):
 
 **If the package IS installed (the recommended setup):**
 
-- Use the installed-package API everywhere, with a **RELATIVE** path:
+- Use the installed-package API everywhere, with a **RELATIVE** path, resolved against
+  the output folder (the working directory of the runner and of the example):
   - R:      `ai4bayescode_source("<ClassName>.cpp")`
   - Python: `Mod = AI4BayesCode.source("<ClassName>.cpp")`
 - **SKIP the "Path to AI4BayesCode folder?" upfront question** -- it is not needed.
@@ -505,7 +533,8 @@ PowerShell):
   `ai4bayescode_source()`: it needs `AI4BayesCode_path=` because there is no
   installed package to take headers from, and it carries a distinct name so
   that sourcing this file can never shadow the packaged API for someone who
-  has both. Ask the user for the checkout path once and reuse it.
+  has both. When running as the installed skill, the skill root is the
+  checkout path (SKILL.md); otherwise ask the user once and reuse it.
 - Everything after the compile is IDENTICAL to the installed branch:
   `ai4bayescode_run_chains` / `ai4bayescode_rhat_summary` /
   `ai4bayescode_diagnose` / `predict` / `ai4bayescode_close_models` are all
@@ -556,11 +585,11 @@ direction), not a Gibbs / dependency DAG. Edges mean "A produces B
 in the data-generating story", not "block B reads A during MCMC
 sampling". See `codegen.md` Sec.3(b) MANDATORY note.
 
-## 3b. Math: DISPLAY-block LaTeX for equations; ASCII for inline symbols (NEVER raw Unicode)
+## 3b. Math: DISPLAY-block LaTeX for equations; plain text for inline symbols (NEVER inline `$...$`)
 
-**Hard rule: NO raw Unicode characters anywhere** -- not in chat prose, not in
-table cells, not in generated code (identifiers, comments, strings). Write math
-in plain ASCII (`sigma^2`, `beta`, `x_i^T beta`, `sum_i`, `tau`, `mu`, `>=`,
+**Hard rule: plain ASCII in model-input examples, identifiers and string literals**
+(codegen.md Sec.0b). Elsewhere write math
+in plain ASCII or the Greek form (`sigma^2`, `beta`, `x_i^T beta`, `sum_i`, `tau`, `mu`, `>=`,
 `<=`, `in`, `R^p`, `n x p`, `theta_j := mu + tau * eta_j`). The only place math
 "renders" is a `$$ ... $$` display block (whose LaTeX source is itself ASCII).
 
@@ -585,18 +614,18 @@ This chat client renders **display / block math** but does NOT render **inline
 - **PREFER display blocks for ALL real math** -- a `$$ ... $$` block renders and reads
   best, so when in doubt lift the formula into one. A multi-line `\begin{aligned}` block
   is the default for any model / likelihood / prior set.
-- **A lone symbol mid-sentence** -> plain ASCII (`beta`, `sigma`, `sigma^2`, `r_i`,
-  `x_i^T beta`), NEVER raw Unicode and NEVER inline `$...$`. Lift any real expression into
+- **A lone symbol mid-sentence** -> plain ASCII or the Greek form (`beta`, `sigma`, `sigma^2`, `r_i`,
+  `x_i^T beta`), NEVER inline `$...$`. Lift any real expression into
   a `$$ ... $$` block instead of writing it out.
 - **NEVER** inline `$...$` for anything you want rendered -- it shows the raw source here.
 - **Tables are the trap** (the most common slip). A markdown cell CANNOT hold a `$$...$$`
-  block and inline `$...$` shows raw -- so **inside any table cell use plain ASCII ONLY**:
+  block and inline `$...$` shows raw -- so **inside any table cell use plain text ONLY**:
   `X`, `y`, `beta`, `sigma`, `sigma^2`, `mu`, `Sigma`, `grad`, `R^p`, `n x p`, `X^T`,
   `r_i`, `>0`, `>=`, `<=`. If a cell's math is too complex for clean ASCII, lift it into a
   `$$...$$` block ABOVE the table and keep the cell to a short ASCII label.
 - **Inline expressions in prose**: a whole expression (e.g. `grad_beta log p = X^T W r`)
-  goes in a `$$...$$` block; a lone symbol stays inline as plain ASCII. Never Unicode,
-  never inline `$...$`.
+  goes in a `$$...$$` block; a lone symbol stays inline as plain text. Never inline
+  `$...$`.
 
 (DAGs stay inline per Sec.3 above.)
 
@@ -612,16 +641,19 @@ report it returns (codegen.md Sec.11 Step 2). The most
 commonly missed checks this skill set has caught:
 
 - **Check #6 (DAG consistency).** Every key read inside a
-  `register_stochastic_refresher` lambda must either be a
-  `declare_data_input` OR have a `declare_predict_edges` path to the
-  refreshed output. Missing this is the silent-broken-
+  `register_stochastic_refresher` lambda must be a direct predict-DAG
+  parent of the refreshed output (`declare_predict_edges("K", {<output>})`);
+  replaceable data is also a `declare_data_input`. Missing this is the silent-broken-
   `predict_at(list(X = X_new))` bug.
 - **Check #6 sibling (predict_at wrapper forwarding).** If the class
   declares any `declare_data_input`, the Rcpp wrapper
   `predict_at(state_map)` MUST forward to
   `impl_->predict_at(replaced, predict_rng_)` -- NOT hard-reject
   non-empty `new_data` with `ai4b::stop`. The hard-reject pattern
-  compiles + R-hat-passes but silently breaks predictions.
+  compiles + R-hat-passes but silently breaks predictions. A key that is
+  not a declared data input is ignored with ONE warning
+  (`ai4b::warn_ignored_predict_keys`), never an error
+  (`skills/stateful_interface.md` Sec.5.2).
 - **Prediction goes as far as the graph allows, and stops.** `predict_at`
   recomputes exactly the nodes whose predict-DAG parents are all available,
   and returns those; a node it cannot reach is absent from the result, not an
@@ -634,9 +666,9 @@ commonly missed checks this skill set has caught:
   through the composite must not hand-write a data guard on top of the graph
   -- that overrides it and refuses predictions the model can actually make.
   A wrapper that does NOT route through it, because its outputs have to be
-  re-evaluated rather than refreshed, owns its own validation instead; there
-  a guard is right, and when nothing at all is predictable an explicit
-  message beats an empty result.
+  re-evaluated rather than refreshed, still returns exactly what its declared
+  graph makes reachable and raises only when nothing is reachable, with a
+  message that names a withheld input (`skills/stateful_interface.md` Sec.5.3).
 
 ---
 
@@ -652,7 +684,8 @@ full list but the critical ones:
   in which case the comparison means nothing.
 - **DEFAULT EVERYTHING BUT DATA.** Every constructor argument that is not
   data carries a default -- every prior hyperparameter, every tuning knob --
-  and the minimal call is data + seed. The default is the value
+  and the minimal call is the DATA and STRUCTURE arguments by name (the seed
+  has a default too; `skills/stateful_interface.md` Sec.1). The default is the value
   pre-generation validation settled on: whatever the confirmed spec fixes
   that hyperparameter to, falling back to the library block config or the
   source paper. Give a default even when it was elicited from the user; the
@@ -660,12 +693,14 @@ full list but the critical ones:
   to know what a tree-depth penalty, a cutpoint count or a candidate-set size
   should be, and a positional list of numbers they do not understand is also a
   list they can silently transpose. An argument stays mandatory ONLY when it
-  is a modelling choice with no canonical default -- the model would be a
-  DIFFERENT model under a different value, and guessing would silently pick
-  one for the user -- or when the user explicitly asked for no default.
-  Write every default ONCE, in the C++ constructor signature: that is the
-  single source both frontends read. pybind11 mirrors it as an arg default;
-  R recovers it through the named-argument constructor, which parses the
+  is a STRUCTURE argument, a modelling choice with no canonical default --
+  e.g. a number of groups, components, states or topics, a graph, lattice or
+  interval partition, a cardinality, OrderMCMCBN's `structure_prior`; never a
+  prior hyperparameter, flag or tuning knob -- where guessing would silently
+  pick one for the user.
+  Write every default in the C++ constructor signature and repeat the same
+  value as `pybind11::arg("x") = v` (pybind11 takes no defaults from the C++
+  signature); R recovers it through the named-argument constructor, which parses the
   signature and fills in whatever the caller omitted. Do NOT add a short
   delegating constructor to work around Rcpp -- Rcpp dispatches on ARITY
   ALONE, so a second constructor sharing an arity shadows the first, and a
@@ -760,7 +795,7 @@ You should now:
    (b) MCMC for all parameters
    (c) Variational inference
 
-   How many times should I retry if a check fails?
+   How many attempts in total (the first generation counts as 1) before I stop and report?
    (a) 5 (default)
    (b) 10
    (c) 20

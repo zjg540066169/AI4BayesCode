@@ -164,11 +164,13 @@ test_that("every example that walks history takes the last_draw_only switch", {
     files <- list.files(dir, pattern = "\\.cpp$", full.names = TRUE)
     skip_if(!length(files), "bundled examples not found")
 
-    # The body of predict_at, by brace matching -- a fixed-width slice runs
-    # past the end of the function and picks up the constructor's own
-    # keep_history_.
+    # The body of predict_at(new_data, last_draw_only), else of the first
+    # predict_at, by brace matching -- a fixed-width slice runs past the end
+    # of the function and picks up the constructor's own keep_history_.
     predict_at_body <- function(src) {
-        m <- regexpr("history_map[ \t\n]+predict_at[ \t\n]*\\(", src, perl = TRUE)
+        m <- regexpr("history_map[ \t\n]+predict_at[ \t\n]*\\([^)]*\\bbool[ \t\n]+last_draw_only[ \t\n]*\\)",
+                     src, perl = TRUE)
+        if (m < 0) m <- regexpr("history_map[ \t\n]+predict_at[ \t\n]*\\(", src, perl = TRUE)
         if (m < 0) return("")
         ch <- strsplit(substring(src, m), "")[[1]]
         open_at <- which(ch == "{")[1L]
@@ -187,7 +189,7 @@ test_that("every example that walks history takes the last_draw_only switch", {
     offenders <- character(0)
     for (f in files) {
         src <- paste(readLines(f, warn = FALSE), collapse = "\n")
-        if (!grepl("kernel_control_mixin", src, fixed = TRUE)) next   # ARDLasso
+        if (!grepl("kernel_control_mixin", src, fixed = TRUE)) next
         body <- predict_at_body(src)
         if (!nzchar(body)) next
         if (!grepl("keep_history_", body, fixed = TRUE)) next         # no history branch

@@ -35,6 +35,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <stdexcept>
 #include "../likelihood_interface.h"
 
 namespace genbart { namespace lik {
@@ -54,6 +55,16 @@ public:
 
   // Clamp phi lower-bound on access to avoid div-by-zero in extreme chains.
   double phi() const { return std::max(phi_, 1e-6); }
+
+  // Set phi (finite and > 0), e.g. to restore a checkpoint; the next
+  // update_nuisance() replaces it with 1/tau, tau drawn from tau | rest. A
+  // value below 1e-6 is stored as 1e-6, the floor of the constructor,
+  // update_nuisance() and phi().
+  void set_phi(double phi_new) {
+    if (!(std::isfinite(phi_new) && phi_new > 0.0))
+      throw std::invalid_argument("heteroscedastic: phi must be finite and > 0");
+    phi_ = std::max(phi_new, 1e-6);
+  }
 
   double log_f(double y, double lam, std::size_t /*obs_i*/) const override {
     const double m = safe_exp_het(lam);

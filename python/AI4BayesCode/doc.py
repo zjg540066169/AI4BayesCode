@@ -142,6 +142,8 @@ _MACRO_METHODS = {
     "AI4BAYESCODE_BIND_KERNEL_CONTROL":   ("freeze", "unfreeze", "get_frozen", "clear_history"),
     "AI4BAYESCODE_PYBIND_READAPT_NUTS":   ("readapt_NUTS",),
     "AI4BAYESCODE_BIND_READAPT_NUTS":     ("readapt_NUTS",),
+    "AI4BAYESCODE_PYBIND_GET_CURRENT":    ("get_current",),
+    "AI4BAYESCODE_BIND_GET_CURRENT":      ("get_current",),
 }
 
 
@@ -193,9 +195,9 @@ def _parse_example(src: str, lang: str = "python"):
 
 _CANONICAL = {
     "step":         "step(n_steps)            advance the sampler n_steps iterations",
-    "get_current":  "get_current()            current draw of each parameter -> dict",
-    "set_current":  "set_current(params)      set the current draw (dict)",
-    "predict_at":   "predict_at(new_data)     posterior prediction at new_data",
+    "get_current":  "get_current()            current draw of each parameter -> dict; get_current(include_data=True) also returns the data keys",
+    "set_current":  "set_current(params)      set the current draw (dict); a key it does not accept is ignored with a warning",
+    "predict_at":   "predict_at(new_data)     posterior prediction at new_data; an undeclared key is ignored with a warning",
     "get_dag":      "get_dag()                model DAG (feed to plot_dag)",
     "get_history":  "get_history()            draws since construction or the last clear_history() (needs keep_history=True)",
     "clear_history": "clear_history()          discard the stored draws; the current state and tuning are kept",

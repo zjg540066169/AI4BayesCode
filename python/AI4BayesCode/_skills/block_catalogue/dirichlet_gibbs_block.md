@@ -3,7 +3,7 @@
 **Reference example:** `examples/FiniteGaussianMixture.cpp` (shipped
 2026-05-03) uses `dirichlet_gibbs_block` for the symmetric Dirichlet
 posterior on the K-mixing-weight vector pi. The DirichletSimplex
-example uses `nuts_block` + `constraints::simplex::wrap` instead -- that
+example uses a `joint_nuts_block` SIMPLEX slice instead -- that
 is the more general option for non-conjugate factors on the simplex.
 `dirichlet_gibbs_block` is also the right choice for the "A rows / pi"
 of a full-Bayesian HMM (mentioned in `HMMGaussian2State.cpp`'s header
@@ -26,20 +26,20 @@ cfg.alpha_post_fn  = [](const block_context& ctx) -> arma::vec {
 ```
 
 **Do NOT use** when theta has non-conjugate factors. Fall back to
-`nuts_block` + `constraints::simplex::wrap`.
+a `joint_nuts_block` SIMPLEX slice.
 
 ### R-hat caveat on near-zero simplex components
 
 `dirichlet_gibbs_block` is exact, so R-hat on each theta component is
-clean regardless of posterior mass. But for **`nuts_block` +
-`constraints::simplex::wrap`** (e.g. the Linero / sparse-Dirichlet
+clean regardless of posterior mass. But for **a `joint_nuts_block`
+SIMPLEX slice** (e.g. the Linero / sparse-Dirichlet
 pattern in `DirichletSparse`), any component with near-zero posterior
-mean is susceptible to a well-known R-hat artifact: the sampler
+mean is susceptible to non-mixing: the sampler
 explores the flat/unidentified tail of the unconstrained stick-
 breaking coordinate, and on the natural scale both chains produce
 "effectively zero" values (e.g. 1e-6 in one chain, 1e-10 in another)
-that give a legitimate R-hat of 2+ because *between-chain variance /
-within-chain variance is numerically large* -- even though both chains
-agree the component is 0. Always report per-component R-hat, not just
-the max; the max is dominated by unidentified / data-less components
-in sparse-Dirichlet settings.
+that give R-hat of 2+, an R2 FAIL (the gate takes the max over
+components, validator.md R2). When the simplex conditional is Dirichlet
+(DirichletSparse: s | y, theta ~ Dirichlet(y + theta/P)), sample the
+concentration theta from its Dirichlet-multinomial marginal
+(`univariate_slice_sampling_block` on log theta), then s with this block.

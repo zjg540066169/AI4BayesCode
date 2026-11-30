@@ -5,36 +5,37 @@
 //
 //  The derived keys of examples/HierarchicalLM_MultivariateRE.cpp right
 //  after construction, before any sweep:
-//    C1  "mu_fixed" equals X beta, "tau" equals exp(log_tau), "sigma" equals
-//        exp(log_sigma) and "u" equals diag(tau) L z, all at the initial
-//        state;
+//    C1  "mu_fixed" equals X beta, "tau" and "sigma" equal the POSITIVE
+//        slices of the joint block and "u" equals diag(tau) L z, all at the
+//        initial state;
 //    C2  y_rep from predict_at({}) is centred on mu_fixed + Z u[g]: the mean
 //        of (y_rep - mu_fixed - Z u[g]) / sigma lies within 5 / sqrt(N) of 0.
 //  The values are recomputed with loops in this test (relative tolerance
 //  1e-12).
-//  set_current (beta, z, tau, L and sigma are sub-parameters of the joint
-//  block, tau and sigma through log_tau and log_sigma):
+//  set_current (beta, z, tau, sigma and L are the sub-parameters of the
+//  joint block; tau and sigma are POSITIVE slices):
 //    C3  after one sweep, set_current of beta, z, tau, L and sigma: get_current
 //        reports beta and z bit for bit and tau, sigma and L within 1e-12,
 //        and mu_fixed = X beta, u = diag(tau) L z at the loaded values;
 //    C4  the next two sweeps equal those of a twin loaded through
-//        composite_block::set_current with [beta, z, log tau, log sigma, L];
+//        composite_block::set_current with [beta, z, tau, sigma, L];
 //    C5  a valid beta with an L whose rows do not have unit length, with an
 //        L that has a non-zero entry above the diagonal, or with tau = -1
 //        throws and leaves every shared value and the block's current value
 //        unchanged (bit for bit);
 //    C6  set_current(get_current()) leaves get_current() unchanged up to
 //        rounding (1e-12).
-//  predict_at(new_data) with group_idx (1-based):
+//  predict_at(new_data) with group (1-based):
 //    C7  an entry < 1, a non-integer or NaN entry, a length other than the
-//        rows of X, or (without X) other than N throws; group_idx of length
+//        rows of X, or (without X) other than N throws; group of length
 //        N without X, and labels > J with X, are accepted;
 //    C8  history mode with labels > J: y_rep of draw d equals
 //        X beta_d + Z u + sigma_d * e bit for bit, where u = u_d[:, g] for a
 //        training group and, for a label > J, u = diag(tau_d) L_d z with
 //        z ~ N(0, I_2) drawn at the first row of that label in draw d and
 //        reused for its later rows; z and e come from an engine seeded as
-//        predict_rng_, in row order.
+//        predict_rng_, in row order, through one N(0, 1) distribution object
+//        per draw (the y_rep refresher of one impl_->predict_at call).
 // ============================================================================
 #include <armadillo>
 #include <array>
@@ -133,10 +134,11 @@ int main() {
         for (std::size_t k = 0; k < p; ++k) s += X(i, k) * beta[k];
         mu[i] = s;
     }
-    const arma::vec tau = arma::exp(d.get("log_tau"));
-    const double sigma = std::exp(d.get("log_sigma")[0]);
-    const arma::mat L(d.get("R_chol").memptr(), D, D);
-    const arma::mat Zm(d.get("z_flat").memptr(), D, J);
+    const arma::vec blk = impl(m).child(0).current();   // [beta, z, tau, sigma, L]
+    const arma::vec tau = blk.subvec(p + D * J, p + D * J + D - 1);
+    const double sigma = blk[p + D * J + D];
+    const arma::mat L(d.get("L").memptr(), D, D);
+    const arma::mat Zm(d.get("z").memptr(), D, J);
     arma::mat Um = L * Zm;
     for (std::size_t k = 0; k < D; ++k) Um.row(k) *= tau[k];
     const arma::vec u = arma::vectorise(Um);
@@ -182,8 +184,8 @@ int main() {
     const auto g3 = m3.get_current();
     const auto& d3 = impl(m3).data();
     const arma::vec mu3 = X * b3;
-    const arma::mat Lm3(d3.get("R_chol").memptr(), D, D);
-    const arma::mat Zm3(d3.get("z_flat").memptr(), D, J);
+    const arma::mat Lm3(d3.get("L").memptr(), D, D);
+    const arma::mat Zm3(d3.get("z").memptr(), D, J);
     arma::mat Um3 = Lm3 * Zm3;
     for (std::size_t k = 0; k < D; ++k) Um3.row(k) *= d3.get("tau")[k];
     const double e_t = rel_err(g3.at("tau"), t3), e_s = rel_err(g3.at("sigma"), arma::vec{s3v}),
@@ -199,8 +201,8 @@ int main() {
     arma::vec cat4(p + D * J + D + 1 + D * D);
     cat4.subvec(0, p - 1) = b3;
     cat4.subvec(p, p + D * J - 1) = z3;
-    for (std::size_t k = 0; k < D; ++k) cat4[p + D * J + k] = std::log(t3[k]);
-    cat4[p + D * J + D] = std::log(s3v);
+    for (std::size_t k = 0; k < D; ++k) cat4[p + D * J + k] = t3[k];
+    cat4[p + D * J + D] = s3v;
     cat4.subvec(p + D * J + D + 1, cat4.n_elem - 1) = L3;
     impl(m4).set_current(cat4);
     m3.step(2);
@@ -239,7 +241,7 @@ int main() {
     const arma::vec g5{1.0, Jd + 1.0, Jd + 2.0, Jd + 1.0, 2.0};
     AI4BayesCode::state_map nd5;
     nd5["X"] = arma::vectorise(X5);
-    nd5["group_idx"] = g5;
+    nd5["group"] = g5;
 
     // C7
     {
@@ -254,12 +256,12 @@ int main() {
         auto with_X = [&](const arma::vec& g) {
             AI4BayesCode::state_map nd;
             nd["X"] = arma::vectorise(X.rows(0, 2));
-            nd["group_idx"] = g;
+            nd["group"] = g;
             return nd;
         };
         AI4BayesCode::state_map short_no_X, full_no_X;
-        short_no_X["group_idx"] = arma::vec{1.0, 2.0, 3.0};
-        full_no_X["group_idx"] = group;
+        short_no_X["group"] = arma::vec{1.0, 2.0, 3.0};
+        full_no_X["group"] = group;
         const bool rejects = throws(with_X(arma::vec{1.0, 0.0, 2.0})) &&
                              throws(with_X(arma::vec{1.0, -1.0, 2.0})) &&
                              throws(with_X(arma::vec{1.0, 1.5, 2.0})) &&
@@ -267,7 +269,7 @@ int main() {
                              throws(with_X(arma::vec{1.0, 2.0})) && throws(short_no_X);
         const bool accepts = !throws(full_no_X) && !throws(nd5);
         check(rejects && accepts,
-              "C7 group_idx: < 1, non-integer, NaN and wrong lengths throw; N entries "
+              "C7 group: < 1, non-integer, NaN and wrong lengths throw; N entries "
               "without X and labels > J are accepted");
     }
 
@@ -278,19 +280,19 @@ int main() {
         const auto H = mh.get_history();
         const auto P = mh.predict_at(nd5);
         const arma::mat& B = H.at("beta");
-        const arma::mat& Zf = H.at("z_flat");
-        const arma::mat& LT = H.at("log_tau");
-        const arma::mat& LS = H.at("log_sigma");
-        const arma::mat& RC = H.at("R_chol");
+        const arma::mat& Zf = H.at("z");
+        const arma::mat& LT = H.at("tau");
+        const arma::mat& LS = H.at("sigma");
+        const arma::mat& RC = H.at("L");
         const arma::mat& YR = P.at("y_rep");
         bool bits = YR.n_rows == B.n_rows && YR.n_cols == 5 && B.n_rows == 6;
         std::mt19937_64 r(static_cast<std::uint64_t>(33) ^ pred_xor);
-        std::normal_distribution<double> z01(0.0, 1.0);
         std::unordered_map<std::size_t, std::array<double, D>> u_new;
         for (std::size_t d = 0; bits && d < B.n_rows; ++d) {
+            std::normal_distribution<double> z01(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
             arma::vec tau_d(D);
-            for (std::size_t k = 0; k < D; ++k) tau_d[k] = std::exp(LT(d, k));
-            const double sigma_d = std::exp(LS(d, 0));
+            for (std::size_t k = 0; k < D; ++k) tau_d[k] = LT(d, k);
+            const double sigma_d = LS(d, 0);
             arma::vec L_flat = RC.row(d).t();
             arma::vec z_d = Zf.row(d).t();
             arma::mat L_d(L_flat.memptr(), D, D, false, true);
@@ -299,11 +301,14 @@ int main() {
             for (std::size_t k = 0; k < D; ++k) u_mat.row(k) *= tau_d[k];
             u_new.clear();
             for (std::size_t i = 0; i < 5; ++i) {
+                // The y_rep refresher's arithmetic: mu_fixed = X beta, then
+                // y_rep = mu_fixed + (Z u) + sigma * e.
                 double mu = 0.0;
                 for (std::size_t k = 0; k < p; ++k) mu += X5(i, k) * B(d, k);
+                double re = 0.0;
                 const std::size_t g = static_cast<std::size_t>(g5[i]) - 1u;
                 if (g < J) {
-                    for (std::size_t k = 0; k < D; ++k) mu += X5(i, k) * u_mat(k, g);
+                    for (std::size_t k = 0; k < D; ++k) re += X5(i, k) * u_mat(k, g);
                 } else {
                     auto it = u_new.find(g);
                     if (it == u_new.end()) {
@@ -314,14 +319,14 @@ int main() {
                         for (std::size_t k = 0; k < D; ++k) ua[k] = tau_d[k] * ug[k];
                         it = u_new.emplace(g, ua).first;
                     }
-                    for (std::size_t k = 0; k < D; ++k) mu += X5(i, k) * it->second[k];
+                    for (std::size_t k = 0; k < D; ++k) re += X5(i, k) * it->second[k];
                 }
-                const double yr = mu + sigma_d * z01(r);
+                const double yr = mu + re + sigma_d * z01(r);
                 const double out = YR(d, i);
                 bits = bits && std::memcmp(&yr, &out, sizeof(double)) == 0;
             }
         }
-        std::printf("C8 history predict_at with group_idx = {1, J+1, J+2, J+1, 2}: %u x %u, "
+        std::printf("C8 history predict_at with group = {1, J+1, J+2, J+1, 2}: %u x %u, "
                     "replay %s\n", static_cast<unsigned>(YR.n_rows),
                     static_cast<unsigned>(YR.n_cols), bits ? "bit-identical" : "DIFFERS");
         check(bits, "C8 history mode draws u ~ N(0, diag(tau_d) L_d L_d' diag(tau_d)) once per "

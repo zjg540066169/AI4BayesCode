@@ -27,8 +27,8 @@
 //  ----------
 //      x        latent field (length L_x * L_y) -- sampled by
 //               gmrf_precision_block
-//      kappa    precision scale (scalar, > 0) -- fixed at construction
-//               by default; can be overwritten via set_current("kappa")
+//      kappa    precision scale (scalar, > 0; default 2.0) -- set at
+//               construction; can be overwritten via set_current("kappa")
 //
 //  No observation likelihood -- pure prior demo. predict_at returns an
 //  empty history_map. Documented exception per system_design.md Sec.5.
@@ -52,19 +52,20 @@
 //   # so each step is an exact i.i.d. prior draw (no observation likelihood).
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(GMRFPrior, 4L, 4L, 2.0, FALSE, FALSE, seed, TRUE),
+//       function(seed) new(GMRFPrior, L_x = 4L, L_y = 4L, kappa = 2.0, periodic = FALSE,
+//                          eight_nn = FALSE, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   # ---- Advanced: stateful single-chain control ----
 //   m <- new(GMRFPrior,
-//            4L,     # L_x : lattice width
-//            4L,     # L_y : lattice height (N = L_x*L_y = 16 latent nodes)
-//            2.0,    # kappa : precision scale (> 0), fixed at construction
-//            FALSE,  # periodic : open boundary (no edge wrap)
-//            FALSE,  # eight_nn : 4-nearest-neighbour adjacency
-//            7L,     # rng_seed
-//            TRUE)   # keep_history
+//            L_x = 4L,          # lattice width
+//            L_y = 4L,          # lattice height (N = L_x*L_y = 16 latent nodes)
+//            kappa = 2.0,       # precision scale (> 0)
+//            periodic = FALSE,  # open boundary (no edge wrap)
+//            eight_nn = FALSE,  # 4-nearest-neighbour adjacency
+//            rng_seed = 7L,
+//            keep_history = TRUE)
 //   m$step(2500); str(m$get_current())  # x is mean ~0, sum(x) ~ 0 (constraint)
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -73,13 +74,14 @@
 //   Mod = AI4BayesCode.example("GMRFPrior")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GMRFPrior(4, 4, 2.0, False, False, seed, True),
+//       lambda seed: Mod.GMRFPrior(L_x=4, L_y=4, kappa=2.0, periodic=False, eight_nn=False,
+//                                  rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GMRFPrior(4, 4, 2.0, False, False, 7, True)
-//   #             (L_x, L_y, kappa, periodic, eight_nn, rng_seed, keep_history)
+//   m = Mod.GMRFPrior(L_x=4, L_y=4, kappa=2.0, periodic=False, eight_nn=False,
+//                     rng_seed=7, keep_history=True)
 //   m.step(2500)
 //   cur = m.get_current()
 //   x = np.asarray(cur["x"]).ravel()
@@ -146,7 +148,7 @@ build_graph_laplacian(std::size_t n, const arma::umat& edges) {
 class GMRFPrior : public AI4BayesCode::kernel_control_mixin<GMRFPrior> {
     friend class AI4BayesCode::kernel_control_mixin<GMRFPrior>;
 public:
-    GMRFPrior(int L_x, int L_y, double kappa,
+    GMRFPrior(int L_x, int L_y, double kappa = 2.0,
               bool periodic = false, bool eight_nn = false,
               int rng_seed = 1,
               bool keep_history = false)
@@ -218,9 +220,20 @@ public:
         return out;
     }
 
+    // get_current(include_data): the model has no DATA argument, so TRUE
+    // and FALSE both return get_current().
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        static_cast<void>(include_data);
+        return get_current();
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
+        // A key outside this list (a typo, the STRUCTURE arguments L_x and
+        // L_y, a SETTINGS argument) changes nothing and gives one warning.
+        ai4b::warn_ignored_set_current_keys("GMRFPrior::set_current", params,
+                                            {"x", "kappa"});
         // x and kappa are checked before anything is written, so a call
-        // that throws leaves the state unchanged.
+        // that raises leaves the state unchanged.
         auto it_x = params.find("x");
         auto* x_blk = dynamic_cast<gmrf_precision_block*>(&impl_->child(0));
         if (it_x != params.end()) {
@@ -229,17 +242,20 @@ public:
             }
             const arma::vec& x_new = it_x->second;
             if (x_new.n_elem != N_) {
-                ai4b::stop("set_current: x length must equal L_x * L_y");
+                ai4b::stop("GMRFPrior::set_current: x has length %d, expected "
+                           "L_x * L_y = %d", static_cast<int>(x_new.n_elem),
+                           static_cast<int>(N_));
             }
         }
         auto it_kappa = params.find("kappa");
         if (it_kappa != params.end()) {
             const arma::vec& kappa_new = it_kappa->second;
             if (kappa_new.n_elem != 1) {
-                ai4b::stop("set_current: kappa must be a length-1 vector");
+                ai4b::stop("GMRFPrior::set_current: kappa has length %d, "
+                           "expected 1", static_cast<int>(kappa_new.n_elem));
             }
             if (!(kappa_new[0] > 0.0)) {
-                ai4b::stop("set_current: kappa must be > 0");
+                ai4b::stop("GMRFPrior::set_current: kappa must be > 0");
             }
         }
         if (it_x != params.end()) {
@@ -250,16 +266,48 @@ public:
             impl_->data().set("kappa", it_kappa->second);
     }
 
-    // GMRFPrior has no observation model -- no y_rep, no data inputs.
-    // predict_at always returns an empty history_map (documented exception
-    // per system_design.md Sec.5). Non-empty input is rejected.
+    // GMRFPrior has no observation model -- no y_rep, no data inputs, no
+    // predict-DAG node. predict_at therefore returns an empty history_map
+    // (documented exception per system_design.md Sec.5). A key of new_data
+    // is not a declared data input: it is ignored, with one warning.
+    /// One-argument form: predict_at(new_data, false).
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data) const {
-        if (!new_data.empty()) {
-            ai4b::stop("GMRFPrior::predict_at: no valid keys to replace "
-                       "(no observation model); pass an empty map/list.");
+        return predict_at(new_data, /*last_draw_only=*/false);
+    }
+
+    /// keep_history = true and last_draw_only = false: impl_->predict_at once
+    /// per stored draw of x; otherwise once at the current state. Both paths
+    /// return the keys the predict DAG computes, here none.
+    AI4BayesCode::history_map predict_at(
+            const AI4BayesCode::state_map& new_data,
+            bool last_draw_only) const {
+        const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("GMRFPrior::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
+        AI4BayesCode::history_map out;
+        if (!use_history) {
+            block_context replaced;
+            replaced["x"] = impl_->data().get("x");   // the sampled key
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
+            return out;
         }
-        return AI4BayesCode::history_map();
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& x_hist = hist.at("x");     // n_draws x N
+        const arma::uword n_draws = x_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["x"] = x_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
+        }
+        return out;
     }
 
     AI4BayesCode::dag_info     get_dag()     const { return impl_->get_dag();     }
@@ -281,20 +329,34 @@ RCPP_MODULE(GMRFPrior_module) {
             "Legacy constructor; keep_history defaults to FALSE. Args: "
             "L_x, L_y, kappa, periodic, eight_nn, rng_seed.")
         .constructor<int, int, double, bool, bool, int, bool>(
-            "Construct with L_x, L_y (lattice dims), kappa (precision "
-            "scale, > 0), periodic (bool, wrap edges), eight_nn (bool, "
-            "include diagonals), rng_seed, keep_history. Pure-prior 2D "
-            "ICAR via gmrf_precision_block sparse-Cholesky direct "
-            "sampling (Rue 2001). Sum-to-zero constraint enforced.")
+            "Construct with L_x, L_y (lattice dims, STRUCTURE), kappa "
+            "(precision scale, > 0, default 2.0), periodic (bool, wrap "
+            "edges, default FALSE), eight_nn (bool, include diagonals, "
+            "default FALSE), rng_seed (default 1), keep_history (default "
+            "FALSE). Pure-prior 2D ICAR via gmrf_precision_block "
+            "sparse-Cholesky direct sampling (Rue 2001). Sum-to-zero "
+            "constraint enforced.")
         .method("step", (void (GMRFPrior::*)())    &GMRFPrior::step, "Run one sweep.")
         .method("step", (void (GMRFPrior::*)(int)) &GMRFPrior::step, "Run n sweeps.")
-        .method("get_current", &GMRFPrior::get_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(GMRFPrior)
         .method("set_current", &GMRFPrior::set_current,
-                "Overwrite x (length L_x*L_y) and/or kappa (length-1, > 0) "
-                "from a named list. Unknown keys are silently ignored.")
-        .method("predict_at",  &GMRFPrior::predict_at,
-                "Returns empty list — GMRFPrior has no observation model. "
-                "Pass an empty list; non-empty input is rejected.")
+                "set_current(list(...)): any subset of the parameter keys "
+                "x (length L_x*L_y, the field) and kappa (length 1, > 0, the "
+                "precision scale). No DATA keys and no read-only keys. "
+                "L_x, L_y, periodic and eight_nn are fixed at construction. "
+                "Any other key is ignored, with one warning; a value of the "
+                "wrong length or sign raises and changes nothing.")
+        .method("predict_at",
+                (AI4BayesCode::history_map (GMRFPrior::*)(const AI4BayesCode::state_map&) const)
+                    &GMRFPrior::predict_at,
+                "predict_at(list()) returns an empty list: GMRFPrior has no "
+                "observation model and no data inputs. A key of new_data is "
+                "ignored, with one warning.")
+        .method("predict_at",
+                (AI4BayesCode::history_map (GMRFPrior::*)(const AI4BayesCode::state_map&, bool) const)
+                    &GMRFPrior::predict_at,
+                "predict_at(new_data, last_draw_only): the same empty list on "
+                "the single-draw path (TRUE) and the history path (FALSE).")
         .method("get_dag",     &GMRFPrior::get_dag)
         .method("get_history", &GMRFPrior::get_history)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(GMRFPrior);
@@ -309,16 +371,26 @@ PYBIND11_MODULE(GMRFPrior, m) {
         .def(pybind11::init<int, int, double, bool, bool, int, bool>(),
              pybind11::arg("L_x"),
              pybind11::arg("L_y"),
-             pybind11::arg("kappa"),
+             pybind11::arg("kappa") = 2.0,
              pybind11::arg("periodic") = false,
              pybind11::arg("eight_nn") = false,
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false)
         .def("step", (void (GMRFPrior::*)())    &GMRFPrior::step, "Run one sweep.")
         .def("step", (void (GMRFPrior::*)(int)) &GMRFPrior::step, pybind11::arg("n_steps"))
-        .def("get_current", &GMRFPrior::get_current)
-        .def("set_current", &GMRFPrior::set_current, pybind11::arg("params"))
-        .def("predict_at",  &GMRFPrior::predict_at,  pybind11::arg("new_data"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GMRFPrior)
+        .def("set_current", &GMRFPrior::set_current, pybind11::arg("params"),
+             "set_current(params): any subset of the parameter keys x "
+             "(length L_x*L_y) and kappa (length 1, > 0). L_x, L_y, periodic "
+             "and eight_nn are fixed at construction. Any other key is "
+             "ignored, with one warning.")
+        .def("predict_at",
+             (AI4BayesCode::history_map (GMRFPrior::*)(const AI4BayesCode::state_map&, bool) const)
+                 &GMRFPrior::predict_at,
+             pybind11::arg("new_data"), pybind11::arg("last_draw_only") = false,
+             "predict_at({}, last_draw_only=False) returns an empty dict: no "
+             "observation model and no data inputs. A key of new_data is "
+             "ignored, with one warning.")
         .def("get_dag",     &GMRFPrior::get_dag)
         .def("get_history", &GMRFPrior::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GMRFPrior);

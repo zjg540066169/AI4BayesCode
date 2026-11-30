@@ -80,10 +80,10 @@ check(length(h$sigma_b) == 50,                   "$sigma_b length 50")
 cat("\n=== set_current ===\n")
 new_theta <- rnorm(N, 0, 0.5)
 new_b     <- rnorm(J, 0, 0.5)
-m$set_current(list(theta = new_theta, b = new_b, sigma_b = 0.7))
+m$set_current(list(theta = new_theta, z_b = new_b / 0.7, sigma_b = 0.7))
 dnow <- m$get_current()
 check(max(abs(dnow$theta - new_theta)) < 1e-12, "set_current $theta round-trip")
-check(max(abs(dnow$b     - new_b))     < 1e-12, "set_current $b round-trip")
+check(max(abs(dnow$b     - new_b))     < 1e-12, "set_current $b = sigma_b * z_b")
 check(abs(dnow$sigma_b - 0.7)          < 1e-12, "set_current $sigma_b round-trip")
 
 # --- Posterior recovery (small chain, loose bounds) ----------------------

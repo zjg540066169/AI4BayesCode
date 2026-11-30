@@ -67,7 +67,9 @@ Create `include/AI4BayesCode/gp_block.hpp`:
 
 Write `examples/GPGaussian.cpp`:
 - Constructor takes `X`, `y`, any hyperparams + `rng_seed`,
-  `keep_history`.
+  `keep_history`; the DATA (`X`, `y`) and STRUCTURE arguments may be
+  required, every other argument has a literal default in the C++
+  signature (validator R1 constructor checks).
 - Owns a `composite_block impl_`.
 - Adds `gp_block` + any sibling blocks (e.g. a sigma `nuts_block`).
 - Implements the **core-6 state contract** (`step / get_current /
@@ -77,6 +79,8 @@ Write `examples/GPGaussian.cpp`:
   setters. The class body is compiled by BOTH the Rcpp and the pybind11
   module, so the signature must be backend-neutral -- never `Rcpp::List`
   (see `dataflow.md` Sec.7).
+- Member-function contract: `skills/stateful_interface.md` (checked by
+  validator R1).
 - Inherits `AI4BayesCode::kernel_control_mixin<GPGaussian>` (CRTP)
   so it automatically exposes the **kernel-control category**
   (`freeze / unfreeze / get_frozen / clear_history`) via the
@@ -101,9 +105,9 @@ Write `examples/GPGaussian.cpp`:
   has a hand-written gradient. Delete after PASS.
 - An R-level test under `tests_autodiff/` that exercises
   `set_current(list(X=..., y=...))` for the new block:
-  round-trip, untouched-key preservation, rejected-key errors,
-  multi-iteration loop. Model after
-  `tests_autodiff/test_bart_setcurrent.R`.
+  round-trip, untouched-key preservation, one warning for an ignored
+  key (never an error), read-only keys inert, multi-iteration loop.
+  Model after `tests_autodiff/test_bart_setcurrent.R`.
 - Extend `tests_autodiff/audit_compile_smoke.R` with the new
   example.
 - Extend `tests_autodiff/audit_predict_at.R` with the new example.
@@ -155,11 +159,16 @@ first commit.
 
 **Tier A:** extended `BartNoise::set_current(state_map)` to route
 X / y / sigma keys into Tier B setters, atomically handle
-combinations (`list(X, y, sigma)`), reject `f_bart`, silently ignore
-unknown keys, and update shared_data (`bart_target`, `X`) in sync.
+combinations (`list(X, y, sigma)`), accept `f_bart` as a read-only
+key with no effect, ignore unknown keys with one warning, and update
+shared_data (`bart_target`, `X`) in sync.
 The 4 `GBart*` wrappers (2026-04-24) follow the same dispatcher
-template: route `X` / `y` / `offset` into `genbart_block` setters,
-reject `r` (or `r_j` for multinomial), silently ignore unknown keys.
+template: route `X` / `y` into `genbart_block` setters (GBartMultinomial
+also writes its parameter `log_phi_aug`, GBartHeteroscedastic its
+parameter `phi`), accept the
+read-only keys of `get_current()` (`r` plus `p`, `rate`, `probs`, or
+`mean`) with no effect, ignore unknown keys with one warning
+(`skills/stateful_interface.md` Sec.4.2-4.3).
 
 ### Invariants preserved
 
@@ -190,16 +199,23 @@ one, and retrofitting is painful.
 
 Before any PR touching Tier A / B / C lands:
 
-- [ ] **Unified-interface grep.** `grep -n '\.method(' examples/*.cpp`:
-      for every wrapper class, the set of method names must match the
+Every R-level item below follows `skills/stateful_interface.md`;
+validator R1 runs the same checks at generation.
+
+- [ ] **Unified-interface grep.** `grep -n -e '\.method(' -e 'AI4BAYESCODE_BIND_' examples/*.cpp`:
+      for every wrapper class, the set of `.method(` names plus the
+      methods the binding macros emit (`AI4BAYESCODE_BIND_GET_CURRENT` ->
+      `get_current`, `AI4BAYESCODE_BIND_READAPT_NUTS` -> `readapt_NUTS`,
+      `AI4BAYESCODE_BIND_KERNEL_CONTROL` -> the four kernel-control
+      methods) must match the
       interface.md Sec.1 formula: core-6 + kernel-control
       (`freeze`/`unfreeze`/`get_frozen`/`clear_history`) + `readapt_NUTS` iff NUTS-family
       child + BART tree-serialization carve-out (`get_tree`/`set_tree`/
       `get_tree_history`) iff BART-family child. No extras outside this
       formula; no renames.
-- [ ] **R-level names check.** Construct the wrapper in R, run
-      `names(m)`. Should show only reference-class internals
-      (`.self`, `.module`, etc.) -- no extra methods leaked.
+- [ ] **R-level names check.** In R,
+      `setdiff(names(<Class>@methods), <formula>)` is empty (validator
+      R1 sweep (1)) -- no extra methods leaked.
 - [ ] **Tier B public setters not leaked to R.** Grep:
       `grep -rn '\.method("set_X"\|\.method("set_Y"\|\.method("set_data"\|\.method("set_uv"' .` -- should return zero.
 - [ ] **shared_data sync after set_current.** For every key your new
@@ -213,14 +229,20 @@ Before any PR touching Tier A / B / C lands:
 - [ ] **Dimension / type validation.** Every setter does
       `ai4b::stop` on mismatch with a precise error message (never
       `Rcpp::stop` -- the class body is compiled by the pybind11 module too).
-- [ ] **Unknown key tolerance.**
-      `m$set_current(list(random_key = rnorm(5)))` does NOT error.
-- [ ] **Impossible keys rejected.** Where applicable
-      (`f_bart`, `log_f`, refresher outputs), a clear `ai4b::stop`
-      fires.
+- [ ] **Unknown key ignored with one warning.**
+      `m$set_current(list(random_key = rnorm(5)))` does NOT error,
+      changes nothing and emits ONE warning that names `random_key`
+      and lists the accepted keys.
+- [ ] **Read-only keys inert.** `f_bart`, `log_f`, refresher outputs
+      and every other read-only key `get_current()` returns are
+      accepted with no state change and no warning.
 - [ ] **Round-trip property.**
-      `s <- m$get_current(); m$set_current(s)` does not crash and
-      leaves state unchanged.
+      `s <- m$get_current(); m$set_current(s)` does not crash, emits
+      no warning and leaves state unchanged.
+- [ ] **Data keys (validator R1 set_current (1)-(3)).** Every DATA
+      constructor argument is accepted by `set_current`, returned by
+      `get_current(TRUE)` under its constructor name, and still equal
+      after `m$step(1L)`.
 - [ ] **predict_at state preservation.** Snapshot `get_current()`
       before and after a predict_at call -- identical.
 - [ ] **Layer 2 Check #5 -- no hand-written Jacobian** in any new
@@ -229,8 +251,8 @@ Before any PR touching Tier A / B / C lands:
       hand-written grad).** Generate, run, PASS, delete.
 - [ ] **Check #15 -- Gibbs-block parity test.** If the example uses any
       `*_gibbs_block`: if a parity test for that block exists under
-      `tests_autodiff/block_tests/`, run it; only six blocks have one, so for
-      the rest the check means WRITE the parity test. If the `params_fn` is non-textbook (uses
+      `tests_autodiff/block_tests/`, run it; for a block without one,
+      the check means WRITE the parity test. If the `params_fn` is non-textbook (uses
       conditional logic, active-subset indexing, or any derivation
       beyond plug-in counts), ALSO verify
       `tests_autodiff/test_<model>_<...>_gibbs_parity.cpp` per-usage
@@ -247,10 +269,10 @@ Before any PR touching Tier A / B / C lands:
       on `examples/*.cpp`: any hit must be inside the whitelist
       (`rjmcmc_block::propose_sample`, `continuous_update`,
       `register_stochastic_refresher`).
-- [ ] **Variance prior discipline (Sec.11.6).** Any new example with a
-      scale parameter uses Jeffreys `p(sigma) prop.to 1/sigma` by default
+- [ ] **Variance prior discipline (Sec.11.6).** Any new example with an
+      observation-noise scale uses Jeffreys `p(sigma) prop.to 1/sigma` by default
       (NUTS on log-transformed) with inline k=0 half-Normal(0, 1)
-      fallback pattern; for genuinely-sparse-info cases, use
+      fallback pattern; for a group-level scale or genuinely-sparse-info cases, use
       half-Normal(0, A) proper weakly-informative. No
       `InverseGamma(epsilon, epsilon)` as "noninformative" (Gelman 2006 critique).
 - [ ] **R-level functional test.** A test script under
@@ -272,22 +294,25 @@ Before any PR touching Tier A / B / C lands:
       sub-points (validator.md Sec.21): inheritance from `vi_block`,
       `engine_kind() == VI` override, composite writes
       `current_sample(rng)` (NOT `current()` / q-mean) to
-      shared_data after each VI step, and `get_history()` returns
-      `list(elbo, mu, log_sd, gamma, epoch, final_khat)` per child
-      (NEVER posterior-draw matrices). See Sec.18.3 and Sec.18.4.
+      shared_data after each VI step, and `get_history()` holds two
+      matrices per VI child, `<name>__vi_history` (columns `[elbo,
+      gamma, epoch, <q parameters>, final_khat]`) and `<name>` (the
+      per-sweep q-draws), with the row count of every other key
+      (validator R1). See Sec.18.3 and Sec.18.4.
 - [ ] **VI Check #22 (optimizer = RAABBVI by default).** Any new VI
-      block uses `vi_optimizer::raabbvi` (avgAdam + Polyak-Ruppert
-      averaging + R-hat convergence + SKL termination). Plain SGD,
+      block uses `vi_optimizer::raabbvi_config` + `avgAdam_step` +
+      `skl_terminate` (avgAdam + Polyak-Ruppert averaging +
+      fixed-length gamma epochs + RSKL termination). Plain SGD,
       Adam-with-defaults, and Kucukelbir 2017's ELBO-window
       schedule are all explicitly rejected as defaults. See Sec.18.7
       and `validator.md Sec.22`.
 - [ ] **Check #23 (readapt_NUTS state-preservation + RNG separation).**
       If the change adds or modifies the `readapt_NUTS` kernel-control method on
       any wrapper (i.e., wrapper containing NUTS-family child): verify
-      (a) snapshot-before / restore-after pattern present in
-      `readapt_NUTS` body, (b) only `readapt_rng_` consumed inside
+      (a) `readapt_NUTS` body forwards to
+      `impl_->readapt_NUTS(..., readapt_rng_, ...)`, (b) only `readapt_rng_` consumed inside
       (NOT `rng_` or `predict_rng_`), (c) R-level round-trip test
-      `identical(get_current(), { readapt_NUTS(N); get_current() })`
+      `identical(get_current(), { readapt_NUTS(N, FALSE, -1L); get_current() })`
       passes bitwise. See Sec.13 NUTS-family + `validator.md Sec.23`.
 - [ ] **Check #26 (a) -- kernel-control methods bound.** RCPP_MODULE
       contains `.method("freeze", ...)`, `.method("unfreeze", ...)`,
@@ -302,7 +327,7 @@ Before any PR touching Tier A / B / C lands:
       `m$freeze("unknown_block_name")` -> error; `m$freeze(character(0))`
       -> error; `m$freeze()` (no arg) -> error. If composite contains
       any blacklist-family block (`bart_block` / `genbart_block` /
-      `hmm_block` / `vi_block`): `m$freeze("<blacklist_name>")` -> error
+      `softbart_block` / `hmm_block` / `vi_block`): `m$freeze("<blacklist_name>")` -> error
       with reason string mentioning "not supported".
 - [ ] **Check #26 (c) -- state preservation across freeze + step.**
       R-level test on any WHITELIST block: `m$set_current(list(<name> = v))`
@@ -375,9 +400,11 @@ Before any PR touching Tier A / B / C lands:
 - Applying exclusive KL or PSIS reweighting "selectively". Both
   are v1 defaults applied uniformly; cherry-picking based on a
   specific model's empirics is over-tuning.
-- VI block returning posterior draws from `get_history()` instead
-  of the (elbo, mu, log sigma, gamma, epoch) trajectory. Draws over the
-  optimization path are NOT posterior samples (q is changing);
+- VI block returning its (elbo, mu, log sigma, gamma, epoch)
+  trajectory under the bare `<name>` key of `get_history()`, or as a
+  list, instead of the `<name>__vi_history` matrix (`<name>` holds the
+  per-sweep q-draws). Iterates over the optimization path are NOT
+  posterior samples (q is changing);
   use `predict_at` + `current_sample` for posterior expectations.
 
 ---

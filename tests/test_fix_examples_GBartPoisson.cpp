@@ -36,6 +36,9 @@
 //    C8  a model with clear_history() after K1 sweeps and K2 more sweeps
 //        gives K2 rows of r and rate, equal to the last K2 rows of a model
 //        built and stepped with the same seed without the call, bit for bit.
+//  set_current with every key of get_current(true):
+//    C9  X and y at their stored values (a value equal to the stored one is
+//        not written) leave r and rate bit-identical and add no history row.
 //  The forest's fit is the block's own current value; rate is compared with
 //  exp(fit) computed in this test (relative tolerance 1e-12).
 // ============================================================================
@@ -283,6 +286,16 @@ int main() {
     std::printf("C8 clear_history(): rows %d (model without the call: %d)\n",
                 (int)RA.n_rows, (int)RB.n_rows);
     check(tail8, "C8 after clear_history() the rows are the draws of the later sweeps");
+
+    // C9
+    const auto c9_before = mA.get_current();
+    const arma::uword c9_rows = mA.get_history().at("r").n_rows;
+    mA.set_current(mA.get_current(true));
+    const auto c9_after = mA.get_current();
+    check(same_bits(c9_before.at("r"), c9_after.at("r")) &&
+          same_bits(c9_before.at("rate"), c9_after.at("rate")) &&
+          mA.get_history().at("r").n_rows == c9_rows,
+          "C9 set_current(get_current(true)) leaves r and rate bit-identical, no history row");
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

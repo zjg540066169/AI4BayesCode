@@ -29,7 +29,7 @@ library test** at L3 and runs the **FULL** by-mechanism sweep at L2.
 |---|---|---|
 | **L1 Syntactic** | does it compile | Sec.3 -- compile the staged block + test (exact recipe) |
 | **L2 Semantic** | code-level checks for silent bugs | Sec.2 -- the by-mechanism `validator.md` checks #1-#26 the block triggers, **including the mandatory Check #12 AD-twin** for any hand-written gradient (the FULL sweep, not codegen's subset) |
-| **L3 Runtime** | codegen: R1 smoke * R2 2-chain R-hat * R3 BPV/LOO | Sec.1 -- the **ground-truth library-test ladder T0-T4** (run via Sec.3); SUBSUMES codegen's L3 and ADDS the primitive extra: **T0** sanity * **T1a** parity / **T1b** FD-gradient * **T2** recovery-from-known-truth * **T3** cross-chain R-hat **< 1.01** (stricter than codegen's 1.05) * **T4** stress/funnel |
+| **L3 Runtime** | codegen: R1 smoke * R2 2-chain R-hat * R3 BPV/LOO | Sec.1 -- the **ground-truth library-test ladder T0-T4** (run via Sec.3); SUBSUMES codegen's R2/R3 and ADDS the primitive extra: **T0** sanity * **T1a** parity / **T1b** FD-gradient * **T2** recovery-from-known-truth * **T3** cross-chain R-hat **< 1.01** (stricter than codegen's 1.05) * **T4** stress/funnel; a shipped EXAMPLE wrapper also passes R1's member-function sweep (`skills/stateful_interface.md`; run in the EXAMPLE phase, `example.md`) |
 
 The block-design EXTRA = everything codegen skips because its inputs are pre-audited: the
 ground-truth regimes (T0/T1a/T1b/T2/T4) and the full #1-#26 sweep. That extra is the point -- a
@@ -41,7 +41,8 @@ test-design-first (Sec.1 ladder, Sec.2 checks, Sec.3 compile+run); RUN them L1 -
 
 **Cheapest correctness check FIRST -- the AD-twin before the runtime ladder.** Within L2, the
 **AD-twin (Check #12)** -- the autodiff-vs-hand-written gradient comparison (compile+run the tiny
-`verify_<Block>.cpp`, 5-20 random-theta compare, delete on PASS) -- is the cheapest meaningful
+`verify_<Block>.cpp`, 5-20 random-theta gradient and log-density-difference compare, delete on
+PASS) -- is the cheapest meaningful
 correctness check. **Run it right after compile and BEFORE the L3 T0-T4 ladder**, NOT bundled
 with or after it. A wrong gradient caught by the twin (a handful of gradient evals) saves running
 the expensive T2/T3 chains on broken code -- and a chain on a wrong gradient can even *look* like
@@ -68,8 +69,8 @@ which of T1's two forms applies is **decided by the block's mechanism** (Stage 2
 | **T1a -- closed-form / dense-inverse parity** | empirical sample cov/mean from many `step()` draws matches the **dense analytic** posterior (e.g. `inv(Q)`, `Q^-1b`, projected `P(Q+epsilonI)^-1P^T`) within MC SE | **Gibbs / ESS / direct-draw** blocks (a conjugate or Gaussian-conditional draw HAS a closed form to match) |
 | **T1b -- FD-gradient check** | for **any hand-written gradient**, a finite-difference `(logp(theta+h*e_j)-logp(theta-h*e_j))/(2h)` matches the analytic `grad[j]` at several random theta, to the Sec.5 default tolerance | **any block with a hand-written gradient** (NUTS-gradient blocks). This is the single highest-signal correctness test for a hand-derived gradient -- see Sec.2 Check #12 |
 | **T2 -- recovery-from-synthetic-truth** | simulate data from KNOWN parameters, sample, and the posterior mean/CI covers truth (parameter recovery, not just internal consistency). For a model with a `bart_block` or `genbart_block`, the DGP must not contain `sin`, `cos` or `tan` (`codegen_cpp.md` Sec.5 "Header `@example` block") | every block (catches a self-consistent-but-wrong target T1 can miss) |
-| **T3 -- cross-chain R-hat** | run **TWO chains with DIFFERENT SEEDS** from **deliberately over-dispersed inits** (e.g. +/-5) on a non-trivial dim; compute the **cross-chain (between-chain) rank-normalized R-hat** -- Vehtari 2021 rank-normalization + classical between-chain R-hat, **NOT split-R-hat** -- across the marginals; it stays **< 1.01** (MANDATORY for a library block; NOT the looser exploratory 1.05; NOT user-selectable). Two over-dispersed INDEPENDENT seeds agreeing is the direct test of the reducibility / multimodality failure mode (a within-chain split cannot detect a mode the chain never visited) | every block (mixing failure / reducibility) |
-| **T4 -- stress / funnel-resolution** | the block's known hard regime: large dim, near-singular / stiff `Q`, an exact constraint held to machine precision (`max|sum(x)|<1e-10`), or -- for a funnel-resolving block -- that the non-centered form mixes where centered freezes. **For the funnel case, TUNE the contrast to be DECISIVE**: pick a deep-enough funnel (many groups J, small tau, few obs/group) so the CENTERED R-hat is unambiguously broken (e.g. > 1.3, not a borderline 1.05) while NCR stays < 1.01 -- a too-easy funnel passes the assertion while demonstrating nothing (the same "make the baseline visibly fail" principle as the EXAMPLE phase). | every block; the regime is **block-specific** (elicit it from the Stage-0 spec) |
+| **T3 -- cross-chain R-hat** | run **TWO chains with DIFFERENT SEEDS** from **deliberately over-dispersed inits** (e.g. +/-5) on a non-trivial dim; compute the **cross-chain (between-chain) rank-normalized R-hat** -- Vehtari 2021 rank-normalization + classical between-chain R-hat, **NOT split-R-hat** -- across the marginals (for a `LabelSwitching: true` block, on label-invariant statistics, the rule of `validator.md` R2: before the R-hat each draw of an `EXCHANGEABLE_KEYS` key -- the exchangeable component slots -- is replaced by its sorted values, and the `UNGATED_KEYS` -- per-observation allocations and label-swap accept counters -- are left out); it stays **< 1.01** (MANDATORY for a library block; NOT the looser exploratory 1.05; NOT user-selectable). Two over-dispersed INDEPENDENT seeds agreeing is the direct test of the reducibility / multimodality failure mode (a within-chain split cannot detect a mode the chain never visited) | every block (mixing failure / reducibility) |
+| **T4 -- stress / funnel-resolution** | the block's known hard regime: large dim, near-singular / stiff `Q`, an exact constraint held to machine precision (`max\|sum(x)\|<1e-10`), or -- for a funnel-resolving block -- that the non-centered form mixes where centered freezes. **For the funnel case, TUNE the contrast to be DECISIVE**: pick a deep-enough funnel (many groups J, small tau, few obs/group) so the CENTERED R-hat is unambiguously broken (e.g. > 1.3, not a borderline 1.05) while NCR stays < 1.01 -- a too-easy funnel passes the assertion while demonstrating nothing (the same "make the baseline visibly fail" principle as the EXAMPLE phase). | every block; the regime is **block-specific** (elicit it from the Stage-0 spec) |
 
 Notes that keep T1 honest:
 - **T1a needs a real closed form -- and each engine has its own honest surrogate.** Do NOT
@@ -154,14 +155,15 @@ Run ONLY the checks the block's mechanism actually triggers. Each points to `val
 
 | Block mechanism (from Stages 1-2) | Triggered check -> `validator.md` |
 |---|---|
-| **hand-written gradient** (NUTS-gradient block) | **Check #12** (gradient verification via autodiff -- a semantic check that runs a throwaway compile at generation) -- recipe in `jacobian.md` Sec.10.1 (paste the natural-scale functions, add `autodiff::var` twins, compare 5-20 random-theta < 1e-8, delete on PASS). For a LIBRARY block, for ANY hand-written gradient, **BOTH are MANDATORY and NOT asked**: **T1b (FD)** as the runnable in-test check AND the **AD-twin (Check #12)** as the exact verify. The AD-twin is mandatory **regardless of how strong the FD looks** -- correctness is the highest goal, the twin is a cheap throwaway compile, and a reused primitive's gradient is verified two INDEPENDENT ways (analytic-vs-FD AND analytic-vs-autodiff). A wrong gradient is the silent-bug class a library primitive must NEVER ship -- so just run the throwaway twin (deleted on PASS), never offer it as optional. |
+| **hand-written gradient** (NUTS-gradient block) | **Check #12** (gradient verification via autodiff -- a semantic check that runs a throwaway compile at generation) -- recipe in `jacobian.md` Sec.10.1 (paste the natural-scale functions, add an `autodiff::var` log-density written from the confirmed model, compare gradients and log-density differences at 5-20 random theta < 1e-8, or < 1e-5 by FD for `lgamma` / `digamma`, delete on PASS). For a LIBRARY block, for ANY hand-written gradient, **BOTH are MANDATORY and NOT asked**: **T1b (FD)** as the runnable in-test check AND the **AD-twin (Check #12)** as the exact verify. The AD-twin is mandatory **regardless of how strong the FD looks** -- correctness is the highest goal, the twin is a cheap throwaway compile, and a reused primitive's gradient is verified two INDEPENDENT ways (analytic-vs-FD AND analytic-vs-autodiff). A wrong gradient is the silent-bug class a library primitive must NEVER ship -- so just run the throwaway twin (deleted on PASS), never offer it as optional. |
 | **natural-scale-only log-density, no hand Jacobian** | **Check #5** (Jacobian handling): the user log-density stays natural-scale; the block adds `log\|Jacobian\|` via `constraints::<kind>::wrap` -- a hand-written `+ log(scale)` is a FAIL even when "it looks right". |
 | **BLAS-vectorized gradient** | **Check #19** (vectorized gradient / BLAS compliance, Sec.6.1): a hand-unrolled loop where a matrix op belongs is a silent perf+correctness risk. |
 | **dense mass metric** used by the block | **Check #18** (dense metric justification + pilot scaling): dense is **diagnostic-driven escalation** -- start diagonal, MEASURE, escalate on evidence; it is NOT a dimension threshold. Requires a plain-language `// Sampling note: ...` in the block/example plus the measured evidence recorded in the L2 verdict table (check numbers and diagnostics never ship in a delivered file). |
 | **wraps `nuts_block` / exposes `n_warmup_per_step`** | **Check #20** (`n_warmup_per_step` must stay 0): any nonzero re-enables the 2026-04-12 chain-corruption mechanism (R-hat~=2.2, ESS~=NA, walltime deceptively short). |
-| **hierarchical funnel** -- a positive scale (tau,sigma) governs raw-effect spread | **Check #24(a)** (joint-NUTS funnel NCR pre-flight): a **centered** scale-governed effect is a **hard FAIL** -- NCR (non-centered: standardized `eta_j` + deterministic `theta_j := loc + scale*eta_j`) is **mandatory**. There is **no centered+dense escape hatch.** Also #24(b) constraint-kind consistency, #24(c) lambda completeness. |
+| **hierarchical funnel** -- a positive scale (tau,sigma) governs raw-effect spread | **Check #24(a)** (joint-NUTS funnel NCR pre-flight): a **centered** or partially non-centered scale-governed effect is a **FAIL** unless the 20 lines above the code that declares that level contain a `// Sampling note: <reason>` line stating the data property (e.g. many observations per group) -- NCR (non-centered: standardized `eta_j` + deterministic `theta_j := loc + scale*eta_j`) is the **default**. There is **no centered+dense escape hatch** (a dense metric is never the substitute). Also #24(b) constraint-kind consistency, #24(c) lambda completeness. |
 | **constructs / behaves like `joint_nuts_block`** | **Check #24** full (a/b/c) as above. |
-| **trans-dimensional / RJ block** (composes `rjmcmc_block`) | **Check #14** (trans-dim proposal Jacobian is library-owned: identity-coordinate `|det J|=1`, library 1-D transforms, or runtime-AD on a templated forward + analytic inverse -- `jacobian.md` Sec.10.2; `rjmcmc_block_config` has NO `jacobian_fn`). Verify the proposal is Jacobian-free by construction; for a conjugate-marginalized model with a constant `propose_logq`, check `birth_logR == -death_logR` on a fixed pair. |
+| **trans-dimensional / RJ block** (composes `rjmcmc_block`) | **Check #25** + **Check #14** (only with `templated_bijection_1d`) (trans-dim proposal Jacobian is library-owned: identity-coordinate `\|det J\|=1`, library 1-D transforms, or runtime-AD on a templated forward + analytic inverse -- `jacobian.md` Sec.10.2; `rjmcmc_block_config` has NO `jacobian_fn`). Verify the proposal is Jacobian-free by construction; for a conjugate-marginalized model with a constant `propose_logq`, check `birth_logR == -death_logR` on a fixed pair. |
+| **VI block** (derives `vi_block`) | **Check #21** (a-d) + **Check #22** (RAABBVI, or a closed-form update justified in the block header -- Sec.22 permitted exception) |
 | **vendors an external KERNEL / library** (INTAKE Step 5; manifest `KernelTier: vendored`) | **Vendored-kernel STATEFUL-compatibility check** (Sec.1, additional to the vendored-correctness regime): external code is NOT written for the stateful-block contract -- verify NO hidden global / `static` mutable state (cross-instance leakage), determinism under the block's `rng` (same seed -> same output), correct cache rebuild on `set_context`, and instance-isolated state. Runnable two-instance + same-seed + refresh regime in `test_<Block>.cpp` + a static grep of the used vendored headers. |
 
 **Family-silence notes -- for the INTERNAL L2 verdict table, NOT for the user.** Record
@@ -211,11 +213,12 @@ runtime AS YOU START (a heads-up, NOT a gate -- especially for a minutes-long NU
 user is not surprised and can interrupt if they want).
 
 What to surface as you start (a heads-up, NOT a gate):
-- **the exact compile command.** Verified-working recipe (run from the repo root):
+- **the exact compile command.** Verified-working recipe (run from the project root; `<include>` is
+ the absolute path of the skill root's `include/`, `SKILL.md`):
  ```
  c++ -std=c++17 -O2 -Wno-unused-parameter \
- -I include -I include/mcmclib \
- -I include/mcmclib/BaseMatrixOps/include -I include/eigen \
+ -I <include> -I <include>/mcmclib \
+ -I <include>/mcmclib/BaseMatrixOps/include -I <include>/eigen \
  -I /Library/Frameworks/R.framework/Versions/Current/Resources/library/RcppArmadillo/include \
  -I ./.block_design_staging/<Block> \
  -DMCMC_ENABLE_ARMA_WRAPPERS -DARMA_DONT_USE_WRAPPER \
@@ -229,7 +232,7 @@ What to surface as you start (a heads-up, NOT a gate):
  `#include "AI4BayesCode/block_sampler.hpp"`; the test `#include "<Block>.hpp"`.
  On Windows there is no `c++`, no `/Library/...` and no `-framework`, and in PowerShell
  `-o /tmp/...` means `\tmp` on the current drive. Use the Windows recipe in `codegen_cpp.md`
- "The validator runs it", run from the repo root with `include` as `<include>`,
+ "The validator runs it", run from the project root with the same `<include>`,
  `./.block_design_staging/<Block>/test_<Block>.cpp` as the source, `-I ./.block_design_staging/<Block>`
  added, and the `.exe` written to your scratch directory.
  Two portability cautions: (a) the RcppArmadillo include path above is the macOS
@@ -286,8 +289,9 @@ number** -- that is friction with no decision value.
  over-dispersed inits; the **cross-chain (between-chain) rank-normalized R-hat** (Vehtari 2021
  rank-normalization + classical between-chain R-hat, **NOT split-R-hat**) across the marginals. Strict
  publication-grade: NOT the looser exploratory `1.05`, NOT user-selectable. (A rank-R-hat failure
- is a real mixing failure -- "multimodal" is NEVER a valid excuse.) If it can't reach `< 1.01`
- at budget, that is a FAIL to FIX (reparam / metric / longer chains, per the auto-retry policy),
+ is a real mixing failure -- "multimodal" is NEVER a valid excuse, except label switching handled as
+ in the T3 row: `EXCHANGEABLE_KEYS` sorted per draw, `UNGATED_KEYS` left out.) If it can't reach
+ `< 1.01` at budget, that is a FAIL to FIX (reparam / metric / longer chains, per the auto-retry policy),
  never a bar to loosen.
 
 **ASK only** when a genuinely model-specific value-pair is BOTH scientifically defensible AND

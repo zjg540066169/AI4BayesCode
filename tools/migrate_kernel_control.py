@@ -4,8 +4,6 @@ Migrate examples/*.cpp to inherit AI4BayesCode::kernel_control_mixin<Derived>
 and bind the freeze/unfreeze/get_frozen category via macros.
 
 DRY-RUN by default. Pass --apply to write.
-
-Skips ARDLasso.cpp (hand-Gibbs, no composite_block impl_; manual migration).
 """
 import argparse
 import re
@@ -13,7 +11,7 @@ import sys
 from pathlib import Path
 
 EX = Path(__file__).resolve().parents[1] / "examples"
-SKIP = {"ARDLasso.cpp"}
+SKIP: set[str] = set()
 
 INCLUDE_LINE = '#include "AI4BayesCode/kernel_control_mixin.hpp"\n'
 INC_RE = re.compile(r'^#include "AI4BayesCode/[^"]+\.hpp"\s*$')

@@ -36,17 +36,17 @@
 //   theta_true <- c(0.50, 0.25, 0.15, 0.10)     # known simplex point
 //   cats  <- sample.int(K, N, replace = TRUE, prob = theta_true)
 //   y     <- tabulate(cats, nbins = K)          # category counts (length K)
-//   alpha <- rep(1, K)                          # flat Dirichlet prior
+//   alpha <- rep(1, K)                          # flat Dirichlet prior (the default)
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(DirichletSimplex, y, alpha, seed, TRUE),
+//       function(seed) new(DirichletSimplex, y, alpha = alpha, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(DirichletSimplex, y, alpha, 7L, TRUE)  # y_counts, alpha, seed, keep_history
+//   m <- new(DirichletSimplex, y, alpha = alpha, rng_seed = 7L, keep_history = TRUE)  # y = y_counts
 //   m$step(2500); str(m$get_current())
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -55,18 +55,18 @@
 //   theta_true = np.array([0.50, 0.25, 0.15, 0.10])
 //   cats = rng.choice(K, size=N, p=theta_true)
 //   y = np.bincount(cats, minlength=K).astype(float)   # category counts
-//   alpha = np.ones(K)                                  # flat Dirichlet prior
+//   alpha = np.ones(K)                                  # flat Dirichlet prior (the default)
 //   Mod = AI4BayesCode.example("DirichletSimplex")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.DirichletSimplex(y, alpha, seed, True),
+//       lambda seed: Mod.DirichletSimplex(y, alpha=alpha, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.DirichletSimplex(y, alpha, 7, True)         # y_counts, alpha, seed, keep_history
+//   m = Mod.DirichletSimplex(y, alpha=alpha, rng_seed=7, keep_history=True)  # y = y_counts
 //   m.step(2500); print(m.get_current())
 // @example:end
 
@@ -96,6 +96,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -159,7 +160,7 @@ class DirichletSimplex : public AI4BayesCode::kernel_control_mixin<DirichletSimp
     friend class AI4BayesCode::kernel_control_mixin<DirichletSimplex>;
 public:
     DirichletSimplex(const arma::vec& y_counts,
-                       const arma::vec& alpha,
+                       const arma::vec& alpha = arma::vec(),  // empty: flat prior alpha_k = 1
                        int    rng_seed = 1,
                        bool   keep_history = false)
         : rng_(rng_seed == 0
@@ -176,21 +177,24 @@ public:
           impl_(std::make_unique<composite_block>("DirichletSimplex")),
           keep_history_(keep_history)
     {
-        if (y_counts.n_elem != alpha.n_elem) {
-            throw std::runtime_error("y_counts and alpha must have the same length K");
+        // alpha empty (the default): the flat prior alpha_k = 1, k = 1..K.
+        const arma::vec alpha_use = alpha.n_elem == 0
+            ? arma::vec(y_counts.n_elem, arma::fill::ones) : alpha;
+        if (y_counts.n_elem != alpha_use.n_elem) {
+            ai4b::stop("y_counts and alpha must have the same length K");
         }
         if (y_counts.n_elem < 2) {
-            throw std::runtime_error("simplex requires K >= 2 categories");
+            ai4b::stop("simplex requires K >= 2 categories");
         }
 
         const std::size_t K = y_counts.n_elem;
 
         // ---- Install fixed data and initial theta --------------------------
-        impl_->data().set("y",     y_counts);
-        impl_->data().set("alpha", alpha);
+        impl_->data().set("y",     y_counts);   // DATA y_counts (shared key "y")
+        impl_->data().set("alpha", alpha_use);
 
         // Start at the prior mean (= uniform when alpha is flat).
-        const arma::vec theta_init = alpha / arma::sum(alpha);
+        const arma::vec theta_init = alpha_use / arma::sum(alpha_use);
         impl_->data().set("theta", theta_init);
 
         // ---- Declare the dependency DAG ------------------------------------
@@ -209,13 +213,17 @@ public:
         impl_->data().declare_context_edges("alpha", {"theta"});
 
         impl_->data().set("y_rep", arma::vec(K, arma::fill::zeros));
-        const int N_total = static_cast<int>(arma::sum(y_counts));
+        // The number of trials N = sum(y_counts) of the current counts,
+        // computed on every call (never captured): after set_current writes
+        // y_counts, y_rep has the new N.
         impl_->data().register_stochastic_refresher(
             "y_rep",
-            [N_total](const AI4BayesCode::shared_data_t& d,
-                      std::mt19937_64& rng) {
+            [](const AI4BayesCode::shared_data_t& d,
+               std::mt19937_64& rng) {
                 const arma::vec& th = d.get("theta");
+                const int N_total = static_cast<int>(arma::accu(d.get("y")));
                 const std::size_t Kk = th.n_elem;
+                // Categorical(th_k / sum(th)) on 0..Kk-1; E[1{X = k}] = th_k / sum(th)
                 std::discrete_distribution<int> cat(th.begin(), th.end());
                 arma::vec counts(Kk, arma::fill::zeros);
                 for (int n = 0; n < N_total; ++n)
@@ -237,6 +245,11 @@ public:
             cfg.n_warmup_first_call = 800;
             impl_->add_child(std::make_unique<joint_nuts_block>(std::move(cfg)));
         }
+        // Shared theta = the block's natural-scale value (theta_init mapped to
+        // the unconstrained scale and back), so a slot frozen before the first
+        // step() has after step() the value get_current() reported before it,
+        // bit for bit.
+        impl_->sync_child(0);
 
         if (keep_history_) impl_->set_keep_history(true);
     }
@@ -252,21 +265,70 @@ public:
         return out;
     }
 
-    void set_current(const AI4BayesCode::state_map& params) {
-        auto it = params.find("theta");
-        if (it != params.end()) {
-            const arma::vec& theta_new = it->second;
-            if (theta_new.n_elem != impl_->data().get("theta").n_elem) {
-                throw std::runtime_error("theta has wrong length");
-            }
-            auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
-            jblk.set_current(theta_new);
-            impl_->data().set("theta", theta_new);
-        }
+    /// get_current(true): get_current() plus the DATA key y_counts (the counts
+    /// last passed to the constructor or to set_current).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) out["y_counts"] = impl_->data().get("y");   // DATA, constructor name
+        return out;
     }
 
-    // Posterior-predictive: y_rep ~ Multinomial(sum(y_counts_train), theta).
-    // Non-history -> 1 x K arma::mat; history -> n_draws x K arma::mat.
+    /// Keys: theta (parameter) and y_counts (DATA). A key outside
+    /// {theta, y_counts} is ignored with one warning. Every key is validated
+    /// before anything is written.
+    void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("DirichletSimplex::set_current", params,
+                                            {"theta",       // parameter
+                                             "y_counts"});  // DATA, constructor name
+        auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
+        const std::size_t K = jblk.sub_param_dim("theta");
+        const auto end  = params.end();
+        const auto it_t = params.find("theta");
+        const auto it_y = params.find("y_counts");
+
+        // Validate every key; nothing is written before this block ends.
+        if (it_t != end) {
+            const arma::vec& th = it_t->second;
+            if (th.n_elem != K)
+                ai4b::stop("DirichletSimplex::set_current: theta has length %d, expected K = %d",
+                           static_cast<int>(th.n_elem), static_cast<int>(K));
+            for (arma::uword k = 0; k < K; ++k)
+                if (!(th[k] > 0.0 && std::isfinite(th[k])))
+                    ai4b::stop("DirichletSimplex::set_current: theta[%d] = %g, expected a finite value > 0",
+                               static_cast<int>(k) + 1, th[k]);
+            if (std::abs(arma::accu(th) - 1.0) > 1e-6)
+                ai4b::stop("DirichletSimplex::set_current: theta sums to %g, expected 1",
+                           arma::accu(th));
+        }
+        if (it_y != end) {
+            const arma::vec& yc = it_y->second;
+            if (yc.n_elem != K)
+                ai4b::stop("DirichletSimplex::set_current: y_counts has length %d; the number of "
+                           "categories K = %d is fixed by theta, construct a new model to change it",
+                           static_cast<int>(yc.n_elem), static_cast<int>(K));
+            for (arma::uword k = 0; k < K; ++k)
+                if (!(yc[k] >= 0.0 && std::isfinite(yc[k])))
+                    ai4b::stop("DirichletSimplex::set_current: y_counts[%d] = %g, expected a finite count >= 0",
+                               static_cast<int>(k) + 1, yc[k]);
+        }
+
+        // Write every copy step() uses.
+        if (it_t != end) {
+            // An unchanged value is not reloaded, so set_current(get_current())
+            // leaves the block's unconstrained state bit-identical. sync_child
+            // writes the block's natural-scale theta to the shared key.
+            if (!same_bits_(it_t->second, jblk.current())) jblk.set_current(it_t->second);
+            impl_->sync_child(0);
+        }
+        // y_counts: the shared key "y" is the context of theta_joint and the
+        // source of N = sum(y_counts) in the y_rep refresher.
+        if (it_y != end) impl_->data().set("y", it_y->second);
+    }
+
+    // Posterior-predictive: y_rep ~ Multinomial(sum(y_counts), theta), with the
+    // current y_counts. No data inputs are declared: every key of new_data is
+    // ignored, with one warning. Single-draw path -> 1 x K arma::mat; history
+    // path -> n_draws x K arma::mat.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -280,51 +342,35 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        if (!new_data.empty()) {
-            throw std::runtime_error(
-                "DirichletSimplex has no covariate inputs. "
-                "predict_at() takes an empty map/list.");
-        }
+        ai4b::warn_ignored_predict_keys("DirichletSimplex::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
         if (!use_history) {
+            // One row from the current state; theta is installed as the
+            // history path installs it per draw.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            replaced["theta"] = impl_->data().get("theta");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: theta is a joint sub-output keyed by sub-param name "theta".
-        AI4BayesCode::history_map hist = impl_->get_history();
+        // History path: theta is a joint sub-output keyed by sub-param name
+        // "theta", a declared predict-DAG source; draw d's theta goes in a
+        // fresh replaced context.
+        const AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& th_hist  = hist.at("theta");
-        const std::size_t n_draws = th_hist.n_rows;
-        const std::size_t K       = th_hist.n_cols;
-
-        std::unordered_map<std::string, std::vector<arma::vec>> collected;
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            arma::vec th(K);
-            for (std::size_t j = 0; j < K; ++j) th[j] = th_hist(d, j);
+        const arma::uword n_draws = th_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
             block_context replaced;
-            replaced["theta"] = th;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result)
-                collected[kv.first].push_back(kv.second);
-        }
-
-        for (const auto& kv : collected) {
-            if (kv.second.empty()) continue;
-            const std::size_t dim = kv.second[0].n_elem;
-            arma::mat m(n_draws, dim);
-            for (std::size_t i = 0; i < n_draws; ++i)
-                for (std::size_t j = 0; j < dim; ++j)
-                    m(i, j) = kv.second[i][j];
-            out.emplace(kv.first, std::move(m));
+            replaced["theta"] = th_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
         return out;
     }
@@ -355,6 +401,13 @@ public:
     }
 
 private:
+    // Same length and the same bits in every element.
+    static bool same_bits_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem &&
+               (a.n_elem == 0 ||
+                std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_;
@@ -374,16 +427,18 @@ RCPP_MODULE(DirichletSimplex_module) {
         .constructor<arma::vec, arma::vec, int, bool>(
             "Joint-NUTS DirichletSimplex: theta on K-simplex in one "
             "joint_nuts_block. Construct with category counts y_counts (length K), "
-            "Dirichlet prior alpha (length K), RNG seed (0 = random), "
+            "Dirichlet prior alpha (length K; default empty = flat prior, alpha_k = 1), "
+            "RNG seed (0 = random), "
             "and keep_history (record every draw; default FALSE).")
         .method("step", (void (DirichletSimplex::*)())    &DirichletSimplex::step, "Run one sweep.")
         .method("step", (void (DirichletSimplex::*)(int)) &DirichletSimplex::step, "Run n sweeps.")
-        .method("get_current",  &DirichletSimplex::get_current)
-        .method("set_current",  &DirichletSimplex::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(DirichletSimplex)
+        .method("set_current",  &DirichletSimplex::set_current,
+                "set_current(params), params a named list of any subset of: theta (parameter; length K, entries > 0 summing to 1); y_counts (DATA; length-K category counts, entries >= 0; K is fixed by theta, so another length raises; the total sum(y_counts) may change and is the number of trials of y_rep). A key outside {theta, y_counts} is ignored with one warning. No read-only keys; no STRUCTURE arguments (alpha is a setting fixed at construction). set_current does not re-tune NUTS; call readapt_NUTS(n, FALSE, -1L) after a y_counts write to re-tune the step size for the new data.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DirichletSimplex::*)(const AI4BayesCode::state_map&) const)
                     &DirichletSimplex::predict_at,
-                "Predict at new_data. Unchanged.")
+                "predict_at(new_data): y_rep ~ Multinomial(sum(y_counts), theta), one row per stored draw (keep_history = TRUE) or one row from the current theta. No data inputs: every key of new_data is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DirichletSimplex::*)(const AI4BayesCode::state_map&, bool) const)
                     &DirichletSimplex::predict_at,
@@ -402,14 +457,15 @@ PYBIND11_MODULE(DirichletSimplex, m) {
     AI4BayesCode::register_ai4bayescode_types(m);
     pybind11::class_<DirichletSimplex>(m, "DirichletSimplex")
         .def(pybind11::init<arma::vec, arma::vec, int, bool>(),
-             pybind11::arg("y_counts"), pybind11::arg("alpha"),
+             pybind11::arg("y_counts"), pybind11::arg("alpha") = arma::vec(),
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false,
              "Joint-NUTS Dirichlet(alpha) prior on the simplex with multinomial "
-             "likelihood. Uses joint_nuts_block on stick-breaking unconstraining.")
+             "likelihood. Uses joint_nuts_block on stick-breaking unconstraining. "
+             "alpha empty (the default): flat prior, alpha_k = 1.")
         .def("step", (void (DirichletSimplex::*)())    &DirichletSimplex::step, "Run one sweep.")
         .def("step", (void (DirichletSimplex::*)(int)) &DirichletSimplex::step,        pybind11::arg("n_steps"))
-        .def("get_current",  &DirichletSimplex::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(DirichletSimplex)
         .def("set_current",  &DirichletSimplex::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (DirichletSimplex::*)(const AI4BayesCode::state_map&, bool) const)
@@ -418,10 +474,7 @@ PYBIND11_MODULE(DirichletSimplex, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",      &DirichletSimplex::get_dag)
         .def("get_history",  &DirichletSimplex::get_history)
-        .def("readapt_NUTS", (void (DirichletSimplex::*)(int, bool, int, double)) &DirichletSimplex::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(DirichletSimplex)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(DirichletSimplex);
 }
 #endif
@@ -450,6 +503,7 @@ int main() {
 
     // Simulate category counts y ~ Multinomial(N, theta_true).
     std::mt19937_64 sim_rng(123);
+    // Categorical(theta_true_k / sum(theta_true)) on 0..K-1; E[1{X = k}] = theta_true_k
     std::discrete_distribution<int> cat(theta_true.begin(), theta_true.end());
     arma::vec y_counts(K, arma::fill::zeros);
     for (int n = 0; n < N; ++n)

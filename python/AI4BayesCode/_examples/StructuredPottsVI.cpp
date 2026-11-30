@@ -25,7 +25,8 @@
 //  integer indices, n columns). With keep_history = TRUE its rows are the
 //  stored per-sweep q-draws, one per kept sweep;
 //  predict_at(list(n_draws=N), last_draw_only = TRUE), or predict_at with
-//  keep_history = FALSE, returns N new samples from the current q.
+//  keep_history = FALSE, returns N new samples from the current q (N = 1
+//  without n_draws).
 //
 //  Validation
 //  ----------
@@ -61,16 +62,19 @@
 //      "clique_nodes_offsets" (both 1-based / start-offsets). The
 //      n × K per-node marginal matrix is flattened COLUMN-MAJOR under
 //      "marginals" (reshape to (n, K) column-major). Scalars elbo /
-//      converged / epoch are length-1 vectors.
-//    - set_current(const state_map&) reads "clique_phi" (flat, length
-//      total_S) and/or "z" (length n) via .find().
+//      converged / epoch are length-1 vectors; before the first step()
+//      elbo is the ELBO of the current q in closed form.
+//    - set_current(const state_map&) sets "clique_phi" (flat, length
+//      total_S) and/or "z" (length n); the other keys of get_current() are
+//      read-only (accepted, no effect), and any other key, the constructor
+//      arguments included, is ignored with one warning.
 //    - predict_at(const state_map& new_data, bool last_draw_only = false)
 //      returns history_map{"z_samples"}, a matrix of integer state indices
 //      with n columns. keep_history = TRUE and last_draw_only = FALSE: the
-//      stored q-draws, n_kept × n, and new_data must be empty. Otherwise it
-//      reads the optional control key "n_draws" (length 1, not a data
-//      input) and returns n_draws × n samples
-//      from the current q.
+//      stored q-draws, n_kept × n (no data input: every key of new_data is
+//      ignored with one warning). Otherwise it uses the optional control key
+//      "n_draws" (length 1, default 1, not a data input) and returns
+//      n_draws × n samples from the current q.
 // ============================================================================
 
 // @example:R
@@ -81,8 +85,8 @@
 //   beta  <- c(1.5,1.5,1.5, 1.5,1.5,1.5, 0.2)                           # per-edge coupling
 //   h     <- rbind(c(0,0.6),c(0,0.4),c(0,0.2), c(0,-0.3),c(0,-0.5),c(0,-0.7))  # 6 x K field
 //   cliques <- list(c(1L,2L,3L), c(4L,5L,6L))                           # clique partition = triangles
-//   m <- new(StructuredPottsVI, 6L, 2L, edges, beta, h, cliques, TRUE, 7L, TRUE)
-//   #            n_nodes, K, edges, edge_strengths, h, clique_list, exact_enum, seed, keep_history
+//   m <- new(StructuredPottsVI, n_nodes = 6L, K = 2L, edges = edges, clique_list = cliques,
+//            edge_strengths = beta, h = h, exact_enumeration = TRUE, rng_seed = 7L, keep_history = TRUE)
 //   m$step(5000L)  # one step = one avgAdam iter; block self-terminates at convergence (<= 25 epochs x 200)
 //   cur <- m$get_current(); str(cur[c("marginals","elbo","converged","epoch")])
 // @example:python
@@ -93,8 +97,8 @@
 //   h     = np.array([[0,0.6],[0,0.4],[0,0.2], [0,-0.3],[0,-0.5],[0,-0.7]])  # 6 x K field
 //   cliques = [[1,2,3], [4,5,6]]   # clique partition = triangles (1-based)
 //   Mod = AI4BayesCode.example("StructuredPottsVI")
-//   m = Mod.StructuredPottsVI(6, 2, edges, beta, h, cliques, True, 7, True)
-//   #            n_nodes, K, edges, edge_strengths, h, clique_list, exact_enum, seed, keep_history
+//   m = Mod.StructuredPottsVI(n_nodes=6, K=2, edges=edges, clique_list=cliques, edge_strengths=beta,
+//                             h=h, exact_enumeration=True, rng_seed=7, keep_history=True)
 //   m.step(5000)
 //   cur = m.get_current()
 //   print("elbo", float(np.asarray(cur["elbo"]).ravel()[0]),
@@ -144,19 +148,24 @@ using AI4BayesCode::structured_categorical_vi_block_config;
 //  Constructor argument types are backend-neutral (arma + std::vector), so the
 //  SAME class definition serves both the RCPP_MODULE and PYBIND11_MODULE.
 //    - edges        : arma::mat,   n_edges × 2, 1-based (u, v) integers
-//    - edge_strengths: arma::vec,   length n_edges
-//    - h             : arma::mat,   n_nodes × K external field
 //    - clique_list      : std::vector<std::vector<int>>, 1-based node indices
+//    - edge_strengths: arma::vec,   length n_edges; empty (the default) =
+//                      1.0 on every edge
+//    - h             : arma::mat,   n_nodes × K external field; empty (the
+//                      default) = 0 (no external field)
+//  n_nodes, K, edges and clique_list are STRUCTURE (fixed at construction);
+//  the other arguments are SETTINGS. clique_list precedes edge_strengths: in
+//  C++ every parameter after a defaulted one has a default.
 // ============================================================================
 class StructuredPottsVI : public AI4BayesCode::kernel_control_mixin<StructuredPottsVI> {
     friend class AI4BayesCode::kernel_control_mixin<StructuredPottsVI>;
 public:
     StructuredPottsVI(int n_nodes, int K,
                        const arma::mat& edges,
-                       const arma::vec& edge_strengths,
-                       const arma::mat& h,
                        const std::vector<std::vector<int>>& clique_list,
-                       bool exact_enumeration,
+                       const arma::vec& edge_strengths = arma::vec(),
+                       const arma::mat& h = arma::mat(),
+                       bool exact_enumeration = true,
                        int rng_seed = 1,
                        bool keep_history = false)
         : rng_(rng_seed == 0
@@ -177,7 +186,7 @@ public:
         // ---- Edges (1-based in R/Python -> 0-based internal) --------
         if (edges.n_cols != 2) ai4b::stop("edges must be a (n_edges × 2) matrix");
         const std::size_t E = edges.n_rows;
-        if (edge_strengths.n_elem != E)
+        if (!edge_strengths.is_empty() && edge_strengths.n_elem != E)
             ai4b::stop("edge_strengths length must equal nrow(edges)");
         edges_.resize(E);
         edge_strengths_.resize(E);
@@ -192,13 +201,17 @@ public:
             if (u >= n_ || v >= n_)
                 ai4b::stop("edge index out of range");
             edges_[e] = {u, v};
-            edge_strengths_[e] = edge_strengths[e];
+            edge_strengths_[e] = edge_strengths.is_empty() ? 1.0 : edge_strengths[e];
         }
 
-        // ---- External field h (n × K matrix) -----------------------
-        if (h.n_rows != n_ || h.n_cols != K_)
-            ai4b::stop("h must be (n_nodes × K) matrix");
-        h_ = h;
+        // ---- External field h (n × K matrix; empty = 0) ------------
+        if (h.is_empty()) {
+            h_.zeros(n_, K_);
+        } else {
+            if (h.n_rows != n_ || h.n_cols != K_)
+                ai4b::stop("h must be (n_nodes × K) matrix");
+            h_ = h;
+        }
 
         // ---- Clique partition (list of integer vectors, 1-based) ---
         if (clique_list.empty())
@@ -255,7 +268,7 @@ public:
         impl_->data().set("h", arma::vectorise(h_));
 
         arma::vec z_init(n_);
-        std::uniform_int_distribution<std::size_t> Ud(0, K_ - 1);
+        std::uniform_int_distribution<std::size_t> Ud(0, K_ - 1);  // discrete Uniform{0, ..., K-1}; E[X] = (K - 1) / 2
         for (std::size_t i = 0; i < n_; ++i)
             z_init[i] = static_cast<double>(Ud(rng_));
         impl_->data().set("z", z_init);
@@ -333,30 +346,52 @@ public:
                                             static_cast<double>(K_) };
 
         out["z"]         = impl_->data().get("z");
-        out["elbo"]      = arma::vec{ vi->current_elbo() };
+        // Before the first step() the block's ELBO is NaN, and elbo is the
+        // ELBO of the current q in closed form (elbo_of_q_).
+        const double elbo_blk = vi->current_elbo();
+        out["elbo"]      = arma::vec{ std::isfinite(elbo_blk) ? elbo_blk : elbo_of_q_(*vi) };
         out["converged"] = arma::vec{ vi->converged() ? 1.0 : 0.0 };
         out["epoch"]     = arma::vec{ static_cast<double>(vi->epoch()) };
         return out;
     }
 
-    // set_current(): reads "clique_phi" (flat, length total_S) and/or "z".
+    // The model has no DATA argument, so get_current(true) equals
+    // get_current().
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        (void)include_data;
+        return get_current();
+    }
+
+    // set_current(): sets "clique_phi" (flat, length total_S) and/or "z".
     void set_current(const AI4BayesCode::state_map& params) {
+        // Keys outside this list (the constructor arguments among them) are
+        // ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("StructuredPottsVI::set_current", params,
+            {"clique_phi", "z",                                     // parameters
+             "clique_state_counts", "clique_nodes_flat",            // read-only keys
+             "clique_nodes_offsets", "marginals", "marginals_shape",
+             "elbo", "converged", "epoch"});
         auto* vi = dynamic_cast<structured_categorical_vi_block*>(
             &impl_->child(0));
         if (!vi) ai4b::stop("internal: child 0 not structured_categorical_vi_block");
 
-        // z is checked before clique_phi is loaded, and the VI block checks
-        // clique_phi before it writes, so a call that throws leaves the
-        // state unchanged.
+        // The read-only keys (the clique layout, the marginals derived from
+        // clique_phi, and elbo / converged / epoch set by step()) change
+        // nothing, whatever their values. z and clique_phi are checked
+        // before anything is written, so a call that throws leaves the state
+        // unchanged.
         auto it_z = params.find("z");
         if (it_z != params.end()) {
             const arma::vec& z_new = it_z->second;
-            if (z_new.n_elem != n_) ai4b::stop("z must have length n");
+            if (z_new.n_elem != n_)
+                ai4b::stop("StructuredPottsVI::set_current: z has length %d, expected "
+                           "n_nodes = %d", (int)z_new.n_elem, (int)n_);
             for (std::size_t i = 0; i < n_; ++i) {
                 const double zi = z_new[i];
                 if (zi < 0.0 || zi >= static_cast<double>(K_) ||
                     std::floor(zi) != zi) {
-                    ai4b::stop("z entries must be integers in 0..K-1");
+                    ai4b::stop("StructuredPottsVI::set_current: z[%d] = %g, expected "
+                               "an integer in 0..K-1 = 0..%d", (int)i + 1, zi, (int)K_ - 1);
                 }
             }
         }
@@ -365,9 +400,31 @@ public:
         if (it_phi != params.end()) {
             const arma::vec& phi_flat = it_phi->second;
             if (phi_flat.n_elem != vi->total_S())
-                ai4b::stop("clique_phi length must equal total_S (sum_C S_C)");
-            vi->set_current(phi_flat);
+                ai4b::stop("StructuredPottsVI::set_current: clique_phi has length %d, "
+                           "expected total_S = sum_C S_C = %d",
+                           (int)phi_flat.n_elem, (int)vi->total_S());
+            std::size_t off = 0;
+            for (std::size_t c = 0; c < vi->n_cliques(); ++c) {
+                double sum = 0.0;
+                for (std::size_t s = 0; s < vi->clique_state_count(c); ++s) {
+                    const double v = phi_flat[off + s];
+                    if (!(v >= 0.0) || !std::isfinite(v))
+                        ai4b::stop("StructuredPottsVI::set_current: clique_phi[%d] = %g, "
+                                   "expected a finite value >= 0", (int)(off + s) + 1, v);
+                    sum += v;
+                }
+                if (std::abs(sum - 1.0) > 1e-6)
+                    ai4b::stop("StructuredPottsVI::set_current: the clique_phi entries of "
+                               "clique %d sum to %f, expected 1", (int)c + 1, sum);
+                off += vi->clique_state_count(c);
+            }
         }
+
+        // An unchanged clique_phi is not reloaded: the block's reload
+        // recomputes it from log-ratios, which can change its last bits.
+        if (it_phi != params.end() &&
+            !AI4BayesCode::detail::vi_same_bytes(it_phi->second, vi->current()))
+            vi->set_current(it_phi->second);
 
         if (it_z != params.end()) impl_->data().set("z", it_z->second);
     }
@@ -387,33 +444,28 @@ public:
     /// composite wrote to the shared value "z" (vi_block::q_draw_history();
     /// get_history()["z"] has the same rows while at least one sweep is
     /// stored). One row per kept sweep, zero rows when no sweep is stored.
-    /// Nothing is sampled and predict_rng_ is not advanced. new_data must be
-    /// empty.
+    /// Nothing is sampled and predict_rng_ is not advanced. The model has no
+    /// data input: every key of new_data, n_draws included, is ignored with
+    /// one warning.
     ///
     /// Single-draw path (last_draw_only = true, or keep_history = false):
-    /// n_draws rows (optional control key "n_draws", length 1, default 100;
+    /// n_draws rows (optional control key "n_draws", length 1, default 1;
     /// not a data input of the predict DAG), each
     /// an independent sample from the current q (clique_phi at the current
     /// iterate) drawn with predict_rng_. These rows are q-samples at the
-    /// current state, not stored draws.
+    /// current state, not stored draws. Any other key is ignored with one
+    /// warning.
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input is ignored, with one
+        // warning that names it; n_draws is a control key of the
+        // single-draw path only.
+        ai4b::warn_ignored_predict_keys("StructuredPottsVI::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs(),
+                                        use_history ? std::vector<std::string>{}
+                                                    : std::vector<std::string>{"n_draws"});
         if (use_history) {
-            if (!new_data.empty()) {
-                std::vector<std::string> keys;
-                for (const auto& kv : new_data) keys.push_back(kv.first);
-                std::sort(keys.begin(), keys.end());
-                std::string msg = "predict_at: with keep_history on, z_samples "
-                                  "holds the stored q-draws (one row per kept "
-                                  "sweep) and new_data must be empty; got key(s)";
-                for (std::size_t j = 0; j < keys.size(); ++j)
-                    msg += (j == 0 ? " '" : ", '") + keys[j] + "'";
-                msg += ". n_draws sets the number of samples from the current q "
-                       "on the single-draw path: predict_at(new_data, "
-                       "last_draw_only = true).";
-                ai4b::stop(msg);
-            }
             const auto* vi = dynamic_cast<const structured_categorical_vi_block*>(
                 &impl_->child(0));
             if (!vi) ai4b::stop("internal: child 0 not structured_categorical_vi_block");
@@ -429,14 +481,9 @@ public:
             return out;
         }
 
-        // Single-draw path: n_draws samples from the current q (default 100).
-        std::size_t n_draws = 100;
-        // n_draws is a CONTROL key (the number of samples), not a data input:
-        // accepted without a warning. Any other key is ignored, with a
-        // warning that names it (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("StructuredPottsVI::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs(),
-                                        {"n_draws"});
+        // Single-draw path: n_draws samples from the current q (default 1,
+        // the one row of the current state).
+        std::size_t n_draws = 1;
         auto it = new_data.find("n_draws");
         if (it != new_data.end()) {
             if (it->second.n_elem < 1) ai4b::stop("n_draws must be a length-1 value");
@@ -463,6 +510,51 @@ public:
     AI4BayesCode::history_map  get_history() const { return impl_->get_history(); }
 
 private:
+    // ELBO of the structured q: E_q[log p~(z)] + sum_C H(q_C), where
+    // E_q[log p~(z)] = sum_e beta_e P_q(z_u = z_v) + sum_i sum_k h_ik q_i(k),
+    // q_i the per-node marginals. P_q(z_u = z_v) sums the clique joint phi_C
+    // over the states with z_u = z_v when u and v are in one clique C, and is
+    // sum_k q_u(k) q_v(k) otherwise. With exact enumeration the block's ELBO
+    // at the same clique_phi is this value.
+    double elbo_of_q_(const structured_categorical_vi_block& vi) const {
+        const arma::vec& phi  = vi.current();
+        const arma::mat  marg = vi.per_node_marginals();
+        // Clique of each node, the stride of the node in the clique's joint
+        // state index (state of the node = (s / stride) % K), and the offset
+        // of each clique in phi.
+        std::vector<std::size_t> clique_of(n_), stride(n_), off(clique_partition_.size(), 0);
+        std::size_t total = 0;
+        for (std::size_t c = 0; c < clique_partition_.size(); ++c) {
+            std::size_t mult = 1;
+            for (std::size_t node : clique_partition_[c]) {
+                clique_of[node] = c;
+                stride[node] = mult;
+                mult *= K_;
+            }
+            off[c] = total;
+            total += vi.clique_state_count(c);
+        }
+        double e_log_p = 0.0;
+        for (std::size_t e = 0; e < edges_.size(); ++e) {
+            const std::size_t u = edges_[e].first, v = edges_[e].second;
+            double p_equal = 0.0;
+            if (clique_of[u] == clique_of[v]) {
+                const std::size_t c = clique_of[u];
+                for (std::size_t s = 0; s < vi.clique_state_count(c); ++s)
+                    if ((s / stride[u]) % K_ == (s / stride[v]) % K_) p_equal += phi[off[c] + s];
+            } else {
+                for (std::size_t k = 0; k < K_; ++k) p_equal += marg(u, k) * marg(v, k);
+            }
+            e_log_p += edge_strengths_[e] * p_equal;
+        }
+        for (std::size_t i = 0; i < n_; ++i)
+            for (std::size_t k = 0; k < K_; ++k) e_log_p += h_(i, k) * marg(i, k);
+        double entropy = 0.0;
+        for (std::size_t s = 0; s < phi.n_elem; ++s)
+            if (phi[s] > 0.0) entropy -= phi[s] * std::log(phi[s]);
+        return e_log_p + entropy;
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
@@ -481,50 +573,57 @@ private:
 #ifdef AI4BAYESCODE_RCPP_MODULE
 RCPP_MODULE(StructuredPottsVI_module) {
     Rcpp::class_<StructuredPottsVI>("StructuredPottsVI")
-        .constructor<int, int, arma::mat, arma::vec,
-                       arma::mat, std::vector<std::vector<int>>, bool, int>(
+        .constructor<int, int, arma::mat, std::vector<std::vector<int>>,
+                       arma::vec, arma::mat, bool, int>(
             "Legacy constructor; keep_history defaults to FALSE. Args: "
             "n_nodes, K, edges (n_edges × 2 matrix, 1-based), "
-            "edge_strengths (length n_edges), h (n_nodes × K matrix), "
             "clique_list (list of 1-based integer vectors covering "
-            "{1..n_nodes}), exact_enumeration, rng_seed.")
-        .constructor<int, int, arma::mat, arma::vec,
-                       arma::mat, std::vector<std::vector<int>>, bool, int, bool>(
+            "{1..n_nodes}), edge_strengths (length n_edges), h (n_nodes × "
+            "K matrix), exact_enumeration, rng_seed.")
+        .constructor<int, int, arma::mat, std::vector<std::vector<int>>,
+                       arma::vec, arma::mat, bool, int, bool>(
             "Construct with n_nodes (>= 2), K (>= 2), edges (1-based "
-            "(u,v) pairs as n_edges × 2 matrix), edge_strengths (same "
-            "length), h (n × K matrix of per-node-state external "
-            "fields), clique_list (a partition of 1..n into cliques, "
-            "passed as a list of integer vectors), exact_enumeration "
-            "(use exact gradient if prod K_i <= exact_state_cap; else "
-            "MC), rng_seed, keep_history. Structured (clique-level) "
-            "mean-field VI per Saul-Jordan 1996.")
+            "(u,v) pairs as n_edges × 2 matrix), clique_list (a partition "
+            "of 1..n into cliques, passed as a list of integer vectors), "
+            "edge_strengths (same length as nrow(edges); default "
+            "numeric(0) = 1.0 on every edge), h (n × K matrix of "
+            "per-node-state external fields; default the empty matrix = "
+            "0), exact_enumeration (use exact gradient if prod K_i <= "
+            "exact_state_cap; else MC; default TRUE), rng_seed, "
+            "keep_history. Structured (clique-level) mean-field VI per "
+            "Saul-Jordan 1996.")
         .method("step", (void (StructuredPottsVI::*)())    &StructuredPottsVI::step, "Run one sweep.")
         .method("step", (void (StructuredPottsVI::*)(int)) &StructuredPottsVI::step, "Run n sweeps.")
-        .method("get_current", &StructuredPottsVI::get_current,
-                "Returns a named list. clique_phi = flat concat of "
-                "per-clique joint Categorical probabilities (length "
-                "total_S; slice by clique_state_counts). clique_nodes_flat "
-                "/ clique_nodes_offsets = 1-based node membership. "
-                "marginals = n*K per-node marginals flattened column-major "
-                "(reshape via marginals_shape). z = current q-sample. "
-                "elbo, converged, epoch are length-1.")
+        AI4BAYESCODE_BIND_GET_CURRENT(StructuredPottsVI)
         .method("set_current", &StructuredPottsVI::set_current,
-                "Overwrite clique_phi (flat vector of length total_S) "
-                "and/or z (length n).")
+                "Parameters: clique_phi (flat vector of length total_S, the "
+                "per-clique joint probabilities, each clique's entries >= 0 "
+                "and summing to 1; an unchanged clique_phi is not reloaded) "
+                "and z (length n integer indices 0..K-1, the q-draw of "
+                "get_current(); the next step() replaces it). No DATA key. "
+                "Read-only keys, accepted and changing nothing: "
+                "clique_state_counts, clique_nodes_flat, "
+                "clique_nodes_offsets (the clique layout, fixed by "
+                "clique_list), marginals and marginals_shape (computed from "
+                "clique_phi), elbo, converged and epoch (set by step()). "
+                "STRUCTURE arguments n_nodes, K, edges and clique_list are "
+                "fixed at construction; they and any other key are ignored "
+                "with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (StructuredPottsVI::*)(const AI4BayesCode::state_map&) const)
                     &StructuredPottsVI::predict_at,
                 "predict_at(new_data) = predict_at(new_data, FALSE). Returns "
                 "list(z_samples = integer matrix, n columns). keep_history = "
-                "TRUE: the stored q-draws, one row per kept sweep (new_data "
-                "must be empty). keep_history = FALSE: n_draws samples from "
-                "the current q (control key list(n_draws = N), default N = 100).")
+                "TRUE: the stored q-draws, one row per kept sweep (no data "
+                "input: every key is ignored with one warning). keep_history "
+                "= FALSE: n_draws samples from the current q (control key "
+                "list(n_draws = N), default N = 1).")
         .method("predict_at",
                 (AI4BayesCode::history_map (StructuredPottsVI::*)(const AI4BayesCode::state_map&, bool) const)
                     &StructuredPottsVI::predict_at,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
                 "single-draw path without discarding the history: n_draws "
-                "samples from the current q (default 100), not stored draws.")
+                "samples from the current q (default 1), not stored draws.")
         .method("get_dag",     &StructuredPottsVI::get_dag)
         .method("get_history", &StructuredPottsVI::get_history)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(StructuredPottsVI);
@@ -539,20 +638,20 @@ RCPP_MODULE(StructuredPottsVI_module) {
 PYBIND11_MODULE(StructuredPottsVI, m) {
     AI4BayesCode::register_ai4bayescode_types(m);
     pybind11::class_<StructuredPottsVI>(m, "StructuredPottsVI")
-        .def(pybind11::init<int, int, arma::mat, arma::vec, arma::mat,
-                            std::vector<std::vector<int>>, bool, int, bool>(),
+        .def(pybind11::init<int, int, arma::mat, std::vector<std::vector<int>>,
+                            arma::vec, arma::mat, bool, int, bool>(),
              pybind11::arg("n_nodes"),
              pybind11::arg("K"),
              pybind11::arg("edges"),
-             pybind11::arg("edge_strengths"),
-             pybind11::arg("h"),
              pybind11::arg("clique_list"),
-             pybind11::arg("exact_enumeration"),
+             pybind11::arg("edge_strengths") = arma::vec(),
+             pybind11::arg("h") = arma::mat(),
+             pybind11::arg("exact_enumeration") = true,
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false)
         .def("step", (void (StructuredPottsVI::*)())    &StructuredPottsVI::step, "Run one sweep.")
         .def("step", (void (StructuredPottsVI::*)(int)) &StructuredPottsVI::step, pybind11::arg("n_steps"))
-        .def("get_current",  &StructuredPottsVI::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(StructuredPottsVI)
         .def("set_current",  &StructuredPottsVI::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (StructuredPottsVI::*)(const AI4BayesCode::state_map&, bool) const)
@@ -561,9 +660,9 @@ PYBIND11_MODULE(StructuredPottsVI, m) {
              pybind11::arg("last_draw_only") = false,
              "Returns {'z_samples': integer matrix, n columns}. keep_history="
              "True and last_draw_only=False: the stored q-draws, one row per "
-             "kept sweep (new_data must be empty). Otherwise n_draws samples "
-             "from the current q ({'n_draws': N}, default N = 100), not "
-             "stored draws.")
+             "kept sweep (no data input: every key is ignored with one "
+             "warning). Otherwise n_draws samples from the current q "
+             "({'n_draws': N}, default N = 1), not stored draws.")
         .def("get_dag",      &StructuredPottsVI::get_dag)
         .def("get_history",  &StructuredPottsVI::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(StructuredPottsVI);
@@ -671,7 +770,7 @@ int main() {
 
     StructuredPottsVI model(
         static_cast<int>(kN), static_cast<int>(kK),
-        edges, edge_strengths, h_mat, cliques,
+        edges, cliques, edge_strengths, h_mat,
         /*exact_enumeration=*/true, /*rng_seed=*/7, /*keep_history=*/false);
 
     // ---- 3. Run VI to convergence (block self-terminates) -----------------

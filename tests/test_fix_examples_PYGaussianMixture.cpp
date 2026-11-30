@@ -8,16 +8,19 @@
 //  "stick_V"; stick_label_swap_block uses stick_V and rebuilds pi from it.
 //    C1  after set_current(pi), the shared stick_V equals the block's V and
 //        the shared pi equals the loaded pi;
-//    C2  with K_trunc = 3 and "pi" frozen, the sweep after set_current(pi =
-//        (0.5, 0.3, 0.2)) ends with pi[2] in {0.2, 0.3} (tolerance 1e-12):
-//        from sticks V = (0.5, 0.6, 1) of the loaded pi, the swap of slots 0
-//        and 1 leaves pi[2] = 0.2 and puts 0.3 or 0.2 in slot 1, the
-//        exchange of the weights of slots 1 and 2 moves that value to slot
-//        2, and the weight-preserving swap of slots 0 and 1 leaves slot 2
-//        unchanged;
-//    C3  set_current with a discount other than the construction value
-//        throws and leaves the shared discount and every other key
-//        unchanged; the construction value is accepted (round trip);
+//    C2  with K_trunc = 3, the label swap (child 4) stepped on the shared
+//        state after set_current(pi = (0.5, 0.3, 0.2)) ends with pi[2] in
+//        {0.2, 0.3} (tolerance 1e-12): from sticks V = (0.5, 0.6, 1) of the
+//        loaded pi, the swap of slots 0 and 1 leaves pi[2] = 0.2 and puts
+//        0.3 or 0.2 in slot 1, the exchange of the weights of slots 1 and 2
+//        moves that value to slot 2, and the weight-preserving swap of slots
+//        0 and 1 leaves slot 2 unchanged; with "pi" frozen, a sweep after
+//        set_current(pi) leaves pi bit-identical (step() holds label_swap
+//        while pi is frozen) and get_frozen() is {"pi"} afterwards;
+//    C3  set_current with a discount other than the construction value does
+//        not throw and leaves the discount unchanged (a read-only key of
+//        get_current()), while the alpha of the same call is written; the
+//        round trip set_current(get_current()) is accepted;
 //    C4  set_current with a valid z (all 2) and alpha = -1 throws and leaves
 //        every shared value and every block's current value unchanged (bit
 //        for bit); the same for a valid pi and alpha = -1, and for a valid mu
@@ -30,11 +33,11 @@
 //        loaded values;
 //    C7  set_current(get_current()) leaves get_current() unchanged;
 //    C8  set_current(pi) with a pi that does not sum to 1, or with an entry
-//        <= 0, throws std::invalid_argument, the exception of
-//        stick_breaking_block::set_current;
-//    C9  set_current with an empty alpha, or an empty discount, throws and
-//        leaves every shared value and every block's current value
-//        unchanged.
+//        <= 0, throws std::runtime_error naming pi (ai4b::stop, the
+//        conditions of stick_breaking_block::set_current);
+//    C9  set_current with an empty alpha throws and leaves every shared
+//        value and every block's current value unchanged; with an empty
+//        discount (read-only) it does not throw and changes nothing.
 // ============================================================================
 #include <armadillo>
 #include <algorithm>
@@ -147,28 +150,36 @@ int main() {
     // C2
     PYGaussianMixture m2(Y, 3, 0.25, 9, false);
     m2.step(5);
+    m2.set_current(s);
+    auto& swap2 = impl(m2).child(4);
+    swap2.set_context(impl(m2).data().build_context_for("label_swap"));
+    std::mt19937_64 rng2(9u);
+    swap2.step(rng2);
+    const arma::vec pi_after = swap2.current_named_outputs().at("pi");
+    const double e2 = std::min(std::abs(pi_after[2] - 0.2), std::abs(pi_after[2] - 0.3));
+    std::printf("C2 label swap on the shared state after set_current(pi = (0.5, 0.3, 0.2)): pi = "
+                "(%.6f, %.6f, %.6f)\n", pi_after[0], pi_after[1], pi_after[2]);
+    check(e2 <= 1e-12, "C2 the label swap starts from the sticks of the loaded pi");
     impl(m2).freeze(std::vector<std::string>{"pi"}, true);
     m2.set_current(s);
     m2.step(1);
-    const arma::vec pi_after = m2.get_current().at("pi");
-    const double e2 = std::min(std::abs(pi_after[2] - 0.2), std::abs(pi_after[2] - 0.3));
-    std::printf("C2 pi frozen, one sweep after set_current(pi = (0.5, 0.3, 0.2)): pi = "
-                "(%.6f, %.6f, %.6f)\n", pi_after[0], pi_after[1], pi_after[2]);
-    check(e2 <= 1e-12, "C2 the label swap of the sweep starts from the sticks of the loaded pi");
+    const std::vector<std::string> frozen2 = impl(m2).get_frozen();
+    check(same_bits(m2.get_current().at("pi"), s.at("pi")) &&
+          frozen2.size() == 1 && frozen2[0] == "pi",
+          "C2 with pi frozen a sweep leaves pi unchanged and label_swap unfrozen");
 
     // C3
     PYGaussianMixture m3(Y, 3, 0.25, 7, false);
     m3.step(3);
-    const auto before = m3.get_current();
     AI4BayesCode::state_map s3;
     s3["alpha"]    = arma::vec{2.0};
     s3["discount"] = arma::vec{0.5};
     bool threw = false;
     try { m3.set_current(s3); } catch (const std::exception&) { threw = true; }
     const auto after = m3.get_current();
-    check(threw && after.at("discount")[0] == 0.25 &&
-          same_bits(before.at("alpha"), after.at("alpha")),
-          "C3 another discount is rejected and nothing is written");
+    check(!threw && after.at("discount")[0] == 0.25 &&
+          impl(m3).data().get("discount")[0] == 0.25 && after.at("alpha")[0] == 2.0,
+          "C3 another discount changes nothing; the alpha of the same call is written");
     bool threw_same = false;
     try { m3.set_current(m3.get_current()); } catch (const std::exception&) { threw_same = true; }
     check(!threw_same, "C3 set_current(get_current()) is accepted");
@@ -236,15 +247,17 @@ int main() {
     {
         PYGaussianMixture mp(Y, 3, 0.25, 23, false);
         mp.step(2);
-        int n_invalid_argument = 0;
+        int n_thrown = 0;
         for (const arma::vec& pi_bad : {arma::vec{0.5, 0.3, 0.3}, arma::vec{1.2, -0.1, -0.1}}) {
             AI4BayesCode::state_map sp;
             sp["pi"] = pi_bad;
             try { mp.set_current(sp); }
-            catch (const std::invalid_argument&) { ++n_invalid_argument; }
+            catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("pi") != std::string::npos) ++n_thrown;
+            }
             catch (const std::exception&) {}
         }
-        check(n_invalid_argument == 2, "C8 an invalid pi throws std::invalid_argument");
+        check(n_thrown == 2, "C8 an invalid pi raises ai4b::stop (std::runtime_error) naming pi");
     }
 
     {
@@ -260,7 +273,11 @@ int main() {
         m9.step(3);
         AI4BayesCode::state_map se;
         se["discount"] = arma::vec();
-        check(throws_unchanged(m9, se), "C9 set_current(discount = empty) throws and leaves the state unchanged");
+        const state_t before9 = state_of(m9);
+        bool threw9 = false;
+        try { m9.set_current(se); } catch (const std::exception&) { threw9 = true; }
+        check(!threw9 && same_state(before9, state_of(m9)),
+              "C9 set_current(discount = empty) does not throw and changes nothing");
     }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

@@ -44,18 +44,20 @@
 //
 //      No separate nuts_blocks for tau or sigma.
 //
-//  get_current()/get_history() expose NATURAL parameters:
-//      alpha, beta, u (= tau * z_u), tau, sigma.
-//  z_u is also exposed so cross-val can inspect the reparameterized space.
+//  get_current() exposes the joint slots alpha, beta, z_u, tau, sigma (NATURAL
+//  scale) and the derived u (= tau * z_u, read-only); get_current(TRUE) adds
+//  the DATA keys y, X and g_idx_1based. get_history() holds the joint slots.
 //
 //  Prediction (predict_at)
 //  -----------------------
 //      y_rep_n = alpha + X_n' beta + u_{g[n]} + sigma * e_n,   e_n ~ N(0, 1),
-//  per stored draw (history mode) or at the current state. g[n] is the
-//  0-based g_idx: an integer >= 0, one per row of X (per training row when X
-//  is absent). A group g >= G has no training rows; its u_g = tau * z,
+//  per stored draw (history mode) or at the current state. g[n] is
+//  g_idx_1based: an integer >= 1, one per row of X (per row of the current X
+//  when X is absent). A group g > G has no training rows; its u_g = tau * z,
 //  z ~ N(0, 1) from predict_rng_, is drawn at the first row of that group and
 //  used for every row of that group in the same draw (with that draw's tau).
+//  The earlier 0-based predict key g_idx is not a data input: it is ignored,
+//  with one warning.
 // ============================================================================
 //
 // @example:R
@@ -66,17 +68,19 @@
 //   X<-matrix(rnorm(N*p), N, p)                                     # design matrix N x p
 //   y<-1.5 + X %*% c(2.0,-1.0) + u[g] + rnorm(N, 0, 0.7)           # alpha=1.5,beta=(2,-1),sigma=0.7
 //   X_test<-matrix(rnorm(5*p), 5, p)                               # 5 held-out rows
-//   g_idx_test<-sample.int(G, 5, TRUE) - 1                         # group of each row, 0-based in predict_at
+//   g_idx_test<-sample.int(G, 5, TRUE)                             # group of each row (1-based)
 //   # ---- Parallel chains + convergence diagnosis (default) ----
-//   run <- ai4bayescode_run_chains(
-//       function(seed) new(HierarchicalLM_joint, as.numeric(y), X, as.numeric(g), G, 1.0, 1.0, seed, TRUE),
+//   run <- ai4bayescode_run_chains(                                # sigma_init = tau_init = 1.0 (defaults)
+//       function(seed) new(HierarchicalLM_joint, y = as.numeric(y), X = X, g_idx_1based = as.numeric(g),
+//                          G = G, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
-//   pred <- predict(run, list(X = X_test, g_idx = g_idx_test), pool = FALSE)   # predict for all chains
-//   pred_chain1 <- pred[[1]]                                                   # prediction in the first chain
+//   pred <- predict(run, list(X = X_test, g_idx_1based = g_idx_test), pool = FALSE)   # predict for all chains
+//   pred_chain1 <- pred[[1]]                                                          # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m<-new(HierarchicalLM_joint, as.numeric(y), X, as.numeric(g), G, 1.0, 1.0, 7L, TRUE)  # y,X,g_idx(1-based,numeric),G,sigma_init,tau_init,seed,keep_history
+//   m<-new(HierarchicalLM_joint, y = as.numeric(y), X = X, g_idx_1based = as.numeric(g), G = G,
+//          rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -87,18 +91,18 @@
 //   X = rng.normal(0.0, 1.0, (N, p))                               # design matrix N x p
 //   y = 1.5 + X @ np.array([2.0, -1.0]) + u[g - 1] + rng.normal(0.0, 0.7, N)  # alpha=1.5,beta=(2,-1),sigma=0.7
 //   X_test = rng.normal(0.0, 1.0, (5, p))                                     # 5 held-out rows
-//   g_idx_test = rng.integers(0, G, 5).astype(float)                          # group of each row, 0-based in predict_at
+//   g_idx_test = rng.integers(1, G + 1, 5).astype(float)                      # group of each row (1-based)
 //   Mod = AI4BayesCode.example("HierarchicalLM_joint")
 //   # ---- Parallel chains + diagnosis (default) ----
-//   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.HierarchicalLM_joint(y, X, g.astype(np.int32), G, 1.0, 1.0, seed, True),
+//   chains = AI4BayesCode.run_chains(                                         # sigma_init = tau_init = 1.0 (defaults)
+//       lambda seed: Mod.HierarchicalLM_joint(y, X, g.astype(np.int32), G=G, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
-//   pred = AI4BayesCode.predict(chains, {"X": X_test, "g_idx": g_idx_test}, pool=False)   # predict for all chains
-//   pred_chain1 = pred[0]                                                                 # prediction in the first chain
+//   pred = AI4BayesCode.predict(chains, {"X": X_test, "g_idx_1based": g_idx_test}, pool=False)   # predict for all chains
+//   pred_chain1 = pred[0]                                                                        # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.HierarchicalLM_joint(y, X, g.astype(np.int32), G, 1.0, 1.0, 7, True)  # y,X,g_idx(1-based),G,sigma_init,tau_init,seed,keep_history
+//   m = Mod.HierarchicalLM_joint(y, X, g.astype(np.int32), G=G, rng_seed=7, keep_history=True)  # y, X, g_idx_1based (1-based)
 //   m.step(2500); print(m.get_current())
 // @example:end
 
@@ -131,6 +135,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
 #include <unordered_map>
 
 using AI4BayesCode::block_context;
@@ -154,7 +159,7 @@ namespace {
 //      index p+G+1       -> tau   (> 0, block enforces; NO Jacobian here)
 //      index p+G+2       -> sigma (> 0, block enforces; NO Jacobian here)
 //
-//  Context reads: y, X (flat column-major), g_idx (0-based), p, G.
+//  Context keys: y, X (flat column-major), g_idx_1based (1-based), p, G.
 //  tau and sigma come from theta_cat (they are sub-params of this block).
 // ----------------------------------------------------------------------------
 double ncr_joint_log_density(const arma::vec& theta_cat,
@@ -162,15 +167,18 @@ double ncr_joint_log_density(const arma::vec& theta_cat,
                               arma::vec* grad_nat) {
     const arma::vec& y      = ctx.at("y");
     const arma::vec& X_flat = ctx.at("X");
-    const arma::vec& g_idx  = ctx.at("g_idx");   // 0-based
+    const arma::vec& g_idx1 = ctx.at("g_idx_1based");   // 1-based, in 1..G
     const std::size_t N = static_cast<std::size_t>(y.n_elem);
     const std::size_t p = static_cast<std::size_t>(ctx.at("p")[0]);
     const std::size_t G = static_cast<std::size_t>(ctx.at("G")[0]);
 
     const std::size_t dim_expected = 1 + p + G + 2;
     if (theta_cat.n_elem != dim_expected) {
-        if (grad_nat) { grad_nat->set_size(dim_expected); grad_nat->zeros(); }
-        return -std::numeric_limits<double>::infinity();
+        // The joint_nuts_block constructor asserts the length of initial_cat;
+        // a slice length that differs from it here is an error, not -inf.
+        ai4b::stop("joint log-density: theta_cat has length " +
+                   std::to_string(theta_cat.n_elem) + ", expected 1 + p + G + 2 = " +
+                   std::to_string(dim_expected));  // dimension assert
     }
 
     // Slice the joint vector.
@@ -241,7 +249,7 @@ double ncr_joint_log_density(const arma::vec& theta_cat,
         for (std::size_t k = 0; k < p; ++k) {
             xb += X_flat[n + k * N] * theta_cat[1 + k];
         }
-        const std::size_t gn = static_cast<std::size_t>(g_idx[n]);
+        const std::size_t gn = static_cast<std::size_t>(g_idx1[n]) - 1;   // 0-based
         if (gn >= G) {
             if (grad_nat) { grad_nat->zeros(); }
             return -std::numeric_limits<double>::infinity();
@@ -317,13 +325,16 @@ public:
         if (sigma_init <= 0.0 || tau_init <= 0.0)
             ai4b::stop("sigma_init and tau_init must be > 0");
 
-        // Convert 1-based to 0-based. g_idx_1based arrives as numeric; round to
-        // the nearest integer group label before shifting.
-        arma::vec g_idx(N);
+        // g_idx_1based arrives as numeric; each entry is rounded to the
+        // nearest integer group label, which must lie in 1..G. The labels
+        // are stored 1-based under the constructor name (the DATA key of
+        // set_current, get_current(TRUE) and predict_at).
+        arma::vec g_idx1(N);
         for (std::size_t n = 0; n < N; ++n) {
-            const int gn = static_cast<int>(std::llround(g_idx_1based[n])) - 1;
-            if (gn < 0 || gn >= G) ai4b::stop("g_idx entries must be in 1..G");
-            g_idx[n] = static_cast<double>(gn);
+            const double gn = std::round(g_idx_1based[n]);
+            if (!(gn >= 1.0 && gn <= static_cast<double>(G)))
+                ai4b::stop("g_idx_1based entries must be in 1..G");
+            g_idx1[n] = gn;
         }
 
         // Initial values.
@@ -336,7 +347,7 @@ public:
         // Store data in shared_data.
         impl_->data().set("y",     y);
         impl_->data().set("X",     arma::vectorise(X));
-        impl_->data().set("g_idx", g_idx);
+        impl_->data().set("g_idx_1based", g_idx1);
         impl_->data().set("p",     arma::vec{static_cast<double>(p)});
         impl_->data().set("G",     arma::vec{static_cast<double>(G)});
 
@@ -387,25 +398,28 @@ public:
                 return mf;
             });
 
-        // Dependency DAG: joint block's context needs y, X, g_idx, p, G.
-        // tau and sigma come from the block's own sub-params, NOT from ctx.
-        // Key dependencies under the JOINT BLOCK NAME.
+        // Dependency DAG: joint block's context needs y, X, g_idx_1based, p,
+        // G. tau and sigma come from the block's own sub-params, NOT from
+        // ctx. Key dependencies under the JOINT BLOCK NAME.
         impl_->data().declare_dependencies(
-            "ncr_joint", {"y", "X", "g_idx", "p", "G"});
+            "ncr_joint", {"y", "X", "g_idx_1based", "p", "G"});
 
         // The joint block invalidates mu_fixed and u when it updates.
         impl_->data().declare_invalidates(
             "ncr_joint", {"mu_fixed", "u"});
+        // Every set_current call that writes alpha, beta, z_u, tau or X
+        // recomputes both.
+        impl_->data().declare_refreshed_after_set_current({"mu_fixed", "u"});
 
         // Predict DAG (edges keyed by sub-param name or derived node name).
-        // X and g_idx index the SAME observations: y_rep needs the group
-        // each row belongs to. Supplying only X therefore leaves y_rep not
-        // predictable, while mu_fixed = alpha + X*beta still is. g_idx is a
-        // LABEL of the rows: supplied alone (one label per training row) it
-        // relabels the training rows, so mu_fixed and y_rep are computed at
-        // the training X.
-        impl_->data().declare_data_input_group({"X", "g_idx"});
-        impl_->data().declare_data_input_labels({"g_idx"});
+        // X and g_idx_1based index the SAME observations: y_rep needs the
+        // group each row belongs to. Supplying only X therefore leaves y_rep
+        // not predictable, while mu_fixed = alpha + X*beta still is.
+        // g_idx_1based is a LABEL of the rows: supplied alone (one label per
+        // row of the current X) it relabels those rows, so mu_fixed and
+        // y_rep are computed at the current X.
+        impl_->data().declare_data_input_group({"X", "g_idx_1based"});
+        impl_->data().declare_data_input_labels({"g_idx_1based"});
         N_ = N;
         p_ = p;
         G_ = static_cast<std::size_t>(G);
@@ -414,7 +428,7 @@ public:
         impl_->data().declare_predict_edges("beta",     {"mu_fixed"});
         impl_->data().declare_predict_edges("mu_fixed", {"y_rep"});
         impl_->data().declare_predict_edges("u",        {"y_rep"});
-        impl_->data().declare_predict_edges("g_idx",    {"y_rep"});
+        impl_->data().declare_predict_edges("g_idx_1based", {"y_rep"});
         impl_->data().declare_predict_edges("tau",      {"y_rep"});
         impl_->data().declare_predict_edges("sigma",    {"y_rep"});
 
@@ -429,25 +443,25 @@ public:
                std::mt19937_64& rng) {
                 const arma::vec& mf  = d.get("mu_fixed");   // alpha + X*beta
                 const arma::vec& u   = d.get("u");          // natural-scale u, length G
-                const arma::vec& gix = d.get("g_idx");      // 0-based
+                const arma::vec& gix = d.get("g_idx_1based");   // 1-based
                 const double tau     = d.get("tau")[0];
                 const double s       = d.get("sigma")[0];
                 const std::size_t G  = u.n_elem;
                 // Derived, not captured -- see the mu_fixed refresher.
                 const std::size_t N  = mf.n_elem;
                 if (gix.n_elem != N)
-                    ai4b::stop("HierarchicalLM_joint: g_idx has %zu entries "
-                               "but X has %zu rows -- they index the same "
-                               "observations and must be replaced together",
+                    ai4b::stop("HierarchicalLM_joint: g_idx_1based has %zu "
+                               "entries but X has %zu rows -- they index the "
+                               "same observations and must be replaced together",
                                static_cast<std::size_t>(gix.n_elem), N);
-                std::normal_distribution<double> norm(0.0, 1.0);
-                // A group g >= G has no training rows: u_g = tau * z,
-                // z ~ N(0, 1), is drawn at the first row of g and used for
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
+                // A group g > G (1-based) has no training rows: u_g = tau *
+                // z, z ~ N(0, 1), is drawn at the first row of g and used for
                 // every row of g in this call.
                 std::unordered_map<std::size_t, double> u_unseen;
                 arma::vec y_rep(N);
                 for (std::size_t i = 0; i < N; ++i) {
-                    const std::size_t g = static_cast<std::size_t>(gix[i]);
+                    const std::size_t g = static_cast<std::size_t>(gix[i]) - 1;   // 0-based
                     double re;
                     if (g < G) {
                         re = u[g];
@@ -509,11 +523,21 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
+        // X may be written alone with a new N; y and g_idx_1based have to
+        // follow with that N before a sweep.
+        const std::size_t N_X = p_ ? impl_->data().get("X").n_elem / p_ : N_;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        const std::size_t N_g = impl_->data().get("g_idx_1based").n_elem;
+        if (N_X != N_y || N_X != N_g)
+            ai4b::stop("HierarchicalLM_joint::step: X has %d rows, y has length "
+                       "%d and g_idx_1based has length %d; write the other keys "
+                       "with the same N first", static_cast<int>(N_X),
+                       static_cast<int>(N_y), static_cast<int>(N_g));
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
-    // get_current: exposes NATURAL parameters alpha, beta, u, tau, sigma.
-    // Also exposes z_u for cross-validation of the NCR parameterization.
+    // get_current: the joint slots alpha, beta, z_u, tau, sigma (NATURAL
+    // scale) and the derived u = tau * z_u (read-only).
     // Backend-neutral: returns a state_map (map<string,arma::vec>); scalars
     // are length-1 arma::vec, vectors are passed through as-is. The
     // rcpp_wrap.hpp / pybind glue converts to an R list / Python dict.
@@ -528,85 +552,133 @@ public:
         return out;
     }
 
-    // set_current: overwrite any subset of {alpha, beta, z_u, tau, sigma}.
-    // u is derived from (tau, z_u) and is recomputed automatically.
-    // Setting u directly is NOT supported (set z_u instead).
+    // get_current(TRUE) adds the DATA keys under their constructor names:
+    // y (length N), X (N x p, flattened column-major) and g_idx_1based
+    // (length N, 1-based), in the encoding set_current takes.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["y"]            = impl_->data().get("y");
+            out["X"]            = impl_->data().get("X");
+            out["g_idx_1based"] = impl_->data().get("g_idx_1based");
+        }
+        return out;
+    }
+
+    // set_current: any subset of the parameters {alpha, beta, z_u, tau,
+    // sigma} and the DATA keys {y, X, g_idx_1based}. u is derived from (tau,
+    // z_u) and recomputed: as a key it is read-only and changes nothing (set
+    // z_u instead). X leads N: written alone it may change N, and y and
+    // g_idx_1based follow with that N.
     // Backend-neutral: takes a state_map (map<string,arma::vec>); read each
-    // entry via params.count / params.at, no Rcpp::as.
+    // entry via params.find, no Rcpp::as.
     void set_current(const AI4BayesCode::state_map& params) {
+        // A key outside this list (a typo, the STRUCTURE argument G) changes
+        // nothing and gives one warning.
+        ai4b::warn_ignored_set_current_keys("HierarchicalLM_joint::set_current", params,
+            {"alpha", "beta", "z_u", "tau", "sigma",   // parameters (joint slots)
+             "u",                                    // read-only: u = tau * z_u
+             "y", "X", "g_idx_1based"});             // DATA, constructor names
         auto& joint_blk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
-        arma::vec cat_cur = joint_blk.current();
+        const auto end  = params.end();
+        const auto it_a = params.find("alpha"), it_b = params.find("beta"),
+                   it_z = params.find("z_u"),   it_t = params.find("tau"),
+                   it_s = params.find("sigma"), it_y = params.find("y"),
+                   it_X = params.find("X"),     it_g = params.find("g_idx_1based");
 
-        const std::size_t p = impl_->data().get("beta").n_elem;
-        const std::size_t G = impl_->data().get("z_u").n_elem;
+        // Every key is checked before anything is written, so a call that
+        // raises leaves the state unchanged.
+        if (it_a != end && it_a->second.n_elem != 1)
+            ai4b::stop("HierarchicalLM_joint::set_current: alpha has length %d, "
+                       "expected 1", static_cast<int>(it_a->second.n_elem));
+        if (it_b != end && it_b->second.n_elem != p_)
+            ai4b::stop("HierarchicalLM_joint::set_current: beta has length %d, "
+                       "expected p = %d", static_cast<int>(it_b->second.n_elem),
+                       static_cast<int>(p_));
+        if (it_z != end && it_z->second.n_elem != G_)
+            ai4b::stop("HierarchicalLM_joint::set_current: z_u has length %d, "
+                       "expected G = %d", static_cast<int>(it_z->second.n_elem),
+                       static_cast<int>(G_));
+        if (it_t != end && !(it_t->second.n_elem == 1 && it_t->second[0] > 0.0))
+            ai4b::stop("HierarchicalLM_joint::set_current: tau must be one "
+                       "positive value (got %d value(s))",
+                       static_cast<int>(it_t->second.n_elem));
+        if (it_s != end && !(it_s->second.n_elem == 1 && it_s->second[0] > 0.0))
+            ai4b::stop("HierarchicalLM_joint::set_current: sigma must be one "
+                       "positive value (got %d value(s))",
+                       static_cast<int>(it_s->second.n_elem));
+        std::size_t N_new = N_;
+        if (it_X != end) {
+            const std::size_t nX = it_X->second.n_elem;
+            if (p_ == 0 || nX == 0 || nX % p_ != 0)
+                ai4b::stop("HierarchicalLM_joint::set_current: X has %d elements, "
+                           "not a positive multiple of p = %d; construct a new "
+                           "model to change p", static_cast<int>(nX),
+                           static_cast<int>(p_));
+            N_new = nX / p_;
+        }
+        if (it_y != end && it_y->second.n_elem != N_new)
+            ai4b::stop("HierarchicalLM_joint::set_current: y has length %d, "
+                       "expected N = %d (the rows of X)",
+                       static_cast<int>(it_y->second.n_elem), static_cast<int>(N_new));
+        arma::vec g_new;
+        if (it_g != end) {
+            const arma::vec& g = it_g->second;
+            if (g.n_elem != N_new)
+                ai4b::stop("HierarchicalLM_joint::set_current: g_idx_1based has "
+                           "length %d, expected N = %d (the rows of X)",
+                           static_cast<int>(g.n_elem), static_cast<int>(N_new));
+            g_new.set_size(g.n_elem);
+            for (std::size_t n = 0; n < g.n_elem; ++n) {
+                const double gn = std::round(g[n]);    // the constructor's rounding
+                if (!(gn >= 1.0 && gn <= static_cast<double>(G_)))
+                    ai4b::stop("HierarchicalLM_joint::set_current: g_idx_1based[%d] "
+                               "= %g is not in 1..G = %d", static_cast<int>(n + 1),
+                               g[n], static_cast<int>(G_));
+                g_new[n] = gn;
+            }
+        }
 
-        bool touched = false;
-
-        auto it_alpha = params.find("alpha");
-        if (it_alpha != params.end()) {
-            if (it_alpha->second.n_elem < 1)
-                ai4b::stop("set_current: alpha must have length 1");
-            cat_cur[0] = it_alpha->second[0];
-            touched = true;
+        // Write every copy step() uses: the joint block and shared_data.
+        const bool touch_joint = it_a != end || it_b != end || it_z != end ||
+                                 it_t != end || it_s != end;
+        if (touch_joint) {
+            arma::vec cat(1 + p_ + G_ + 2);   // [alpha, beta (p), z_u (G), tau, sigma]
+            cat[0] = (it_a != end ? it_a->second : impl_->data().get("alpha"))[0];
+            if (p_ > 0)
+                cat.subvec(1, p_) = (it_b != end ? it_b->second : impl_->data().get("beta"));
+            cat.subvec(1 + p_, p_ + G_) =
+                (it_z != end ? it_z->second : impl_->data().get("z_u"));
+            cat[p_ + G_ + 1] = (it_t != end ? it_t->second : impl_->data().get("tau"))[0];
+            cat[p_ + G_ + 2] = (it_s != end ? it_s->second : impl_->data().get("sigma"))[0];
+            joint_blk.set_current(cat);
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : joint_blk.current_named_outputs()) impl_->data().set(kv.first, kv.second);
         }
-        auto it_beta = params.find("beta");
-        if (it_beta != params.end()) {
-            const arma::vec& b = it_beta->second;
-            if (b.n_elem != p) ai4b::stop("set_current: beta length must equal p");
-            for (std::size_t k = 0; k < p; ++k) cat_cur[1 + k] = b[k];
-            touched = true;
+        if (it_X != end) {
+            impl_->data().set("X", it_X->second);
+            if (N_new != N_) {
+                impl_->data().set("y_rep", arma::vec(N_new, arma::fill::zeros));
+                if (keep_history_) clear_history();   // the mixin's
+                N_ = N_new;
+            }
         }
-        auto it_zu = params.find("z_u");
-        if (it_zu != params.end()) {
-            const arma::vec& z = it_zu->second;
-            if (z.n_elem != G) ai4b::stop("set_current: z_u length must equal G");
-            for (std::size_t g = 0; g < G; ++g) cat_cur[1 + p + g] = z[g];
-            touched = true;
-        }
-        auto it_tau = params.find("tau");
-        if (it_tau != params.end()) {
-            if (it_tau->second.n_elem < 1)
-                ai4b::stop("set_current: tau must have length 1");
-            const double tu = it_tau->second[0];
-            if (!(tu > 0.0)) ai4b::stop("tau must be > 0");
-            cat_cur[p + G + 1] = tu;
-            touched = true;
-        }
-        auto it_sigma = params.find("sigma");
-        if (it_sigma != params.end()) {
-            if (it_sigma->second.n_elem < 1)
-                ai4b::stop("set_current: sigma must have length 1");
-            const double sg = it_sigma->second[0];
-            if (!(sg > 0.0)) ai4b::stop("sigma must be > 0");
-            cat_cur[p + G + 2] = sg;
-            touched = true;
-        }
-
-        if (touched) {
-            joint_blk.set_current(cat_cur);
-            impl_->data().set("alpha", arma::vec{cat_cur[0]});
-            arma::vec beta_new(p);
-            for (std::size_t k = 0; k < p; ++k) beta_new[k] = cat_cur[1 + k];
-            impl_->data().set("beta", beta_new);
-            arma::vec z_u_new(G);
-            for (std::size_t g = 0; g < G; ++g) z_u_new[g] = cat_cur[1 + p + g];
-            impl_->data().set("z_u", z_u_new);
-            const double tau_new   = cat_cur[p + G + 1];
-            const double sigma_new = cat_cur[p + G + 2];
-            impl_->data().set("tau",   arma::vec{tau_new});
-            impl_->data().set("sigma", arma::vec{sigma_new});
-            // Recompute derived u = tau * z_u and mu_fixed = alpha + X beta.
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        if (it_g != end) impl_->data().set("g_idx_1based", g_new);
+        // u = tau * z_u and mu_fixed = alpha + X beta, by the refreshers
+        // step() uses (declared refreshed after set_current).
+        if (touch_joint || it_X != end)
             impl_->data().refresh_derived_for("ncr_joint");
-        }
     }
 
     AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
 
     // Backend-neutral predict_at: takes a state_map of replaced data inputs
-    // (X and/or g_idx; empty for the training data) and returns a
+    // (X and/or g_idx_1based; empty for the current data) and returns a
     // history_map (map<string,arma::mat>). The rcpp_wrap.hpp / pybind glue
     // converts each matrix to an R matrix / Python 2D array. Formula and the
-    // rule for groups >= G: "Prediction" in the file header.
+    // rule for groups > G: "Prediction" in the file header.
     /// One-argument form: predict_at(new_data) equals
     /// predict_at(new_data, false). The overload below adds the switch.
     AI4BayesCode::history_map predict_at(
@@ -614,148 +686,106 @@ public:
         return predict_at(new_data, /*last_draw_only=*/false);
     }
 
-    /// last_draw_only = true takes the SINGLE-DRAW path -- the one this
-    /// function already takes when keep_history is false -- without giving up
-    /// the retained history.
+    /// keep_history = true and last_draw_only = false: one row per stored
+    /// draw d, computed by impl_->predict_at from draw d's alpha, beta, tau,
+    /// sigma and u_d = tau_d * z_u_d. Otherwise one row from the current
+    /// state. Every value is drawn with predict_rng_.
     AI4BayesCode::history_map
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input (X, g_idx_1based) -- the
+        // earlier 0-based key g_idx among them -- is ignored, with one
+        // warning.
+        ai4b::warn_ignored_predict_keys("HierarchicalLM_joint::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        // X arrives vectorised column-major (N_new * p). g_idx is 0-based:
-        // one integer >= 0 per row of X, or per training row when X is
-        // absent; an entry >= G is a group with no training rows. Either may
-        // be supplied on its own -- with only X, the predict DAG computes
-        // mu_fixed and leaves y_rep out, because the group of each NEW row is
-        // unknown; with only g_idx (a label of the rows), mu_fixed and y_rep
-        // at the training X.
-        block_context replaced;
-        for (const auto& kv : new_data) {
-            if (kv.first != "X" && kv.first != "g_idx")
-                ai4b::stop("HierarchicalLM_joint::predict_at: unknown key "
-                           "'%s'. Valid: 'X', 'g_idx' (or empty for the "
-                           "training data).", kv.first.c_str());
-        }
+        // X arrives vectorised column-major (N_new * p). g_idx_1based: one
+        // integer >= 1 per row of X, or per row of the current X when X is
+        // absent; an entry > G is a group with no training rows. Either may
+        // be supplied on its own -- with only X, g_idx_1based (a member of
+        // the co-indexed group that is not a label) is withheld, so the
+        // predict DAG computes mu_fixed and leaves y_rep out; with only
+        // g_idx_1based (a label of the rows), mu_fixed and y_rep at the
+        // current X.
         auto it_X = new_data.find("X");
-        auto it_g = new_data.find("g_idx");
-        std::size_t N_new = 0;
-        if (it_X != new_data.end()) {
-            if (p_ == 0 || it_X->second.n_elem % p_ != 0)
-                ai4b::stop("HierarchicalLM_joint::predict_at: X must be "
-                           "vectorised N_new*p column-major (p = %zu)", p_);
-            N_new = it_X->second.n_elem / p_;
-            replaced["X"] = it_X->second;
+        auto it_g = new_data.find("g_idx_1based");
+        const bool has_X = it_X != new_data.end();
+        const bool has_g = it_g != new_data.end();
+        std::size_t N_rows = N_;
+        if (has_X) {
+            if (p_ == 0 || it_X->second.n_elem == 0 || it_X->second.n_elem % p_ != 0)
+                ai4b::stop("HierarchicalLM_joint::predict_at: X has %zu elements, "
+                           "not a positive multiple of p = %zu (X is N_new x p, "
+                           "vectorised column-major)",
+                           static_cast<std::size_t>(it_X->second.n_elem), p_);
+            N_rows = it_X->second.n_elem / p_;
         }
-        if (it_g != new_data.end()) {
+        if (has_g) {
             const arma::vec& g = it_g->second;
-            const bool has_X = it_X != new_data.end();
-            const std::size_t N_rows = has_X ? N_new : N_;
             if (g.n_elem != N_rows)
-                ai4b::stop("HierarchicalLM_joint::predict_at: g_idx has %zu "
-                           "entries but %s has %zu rows",
+                ai4b::stop("HierarchicalLM_joint::predict_at: g_idx_1based has "
+                           "%zu entries but %s has %zu rows",
                            static_cast<std::size_t>(g.n_elem),
-                           has_X ? "X" : "the training data", N_rows);
-            // An integer-valued double in [0, 2^53]: every such value is
-            // exact, and its conversion to std::size_t below is defined.
+                           has_X ? "X" : "the current X", N_rows);
+            // An integer-valued double in [1, 2^53]: every such value is
+            // exact, and its conversion to std::size_t is defined.
             for (std::size_t i = 0; i < g.n_elem; ++i)
-                if (!(g[i] >= 0.0 && g[i] <= 9007199254740992.0 &&
+                if (!(g[i] >= 1.0 && g[i] <= 9007199254740992.0 &&
                       g[i] == std::floor(g[i])))
-                    ai4b::stop("HierarchicalLM_joint::predict_at: g_idx[%zu] "
-                               "= %g is not an integer in [0, 2^53] (g_idx is "
-                               "0-based)", i, g[i]);
-            replaced["g_idx"] = g;
+                    ai4b::stop("HierarchicalLM_joint::predict_at: "
+                               "g_idx_1based[%zu] = %g is not an integer in "
+                               "[1, 2^53] (g_idx_1based is 1-based)", i + 1, g[i]);
         }
+
+        // Data inputs: the supplied value, else the current one -- except
+        // g_idx_1based when X is supplied without it (withheld).
+        block_context data_in;
+        data_in["X"] = has_X ? it_X->second : impl_->data().get("X");
+        if (has_g)
+            data_in["g_idx_1based"] = it_g->second;
+        else if (!has_X)
+            data_in["g_idx_1based"] = impl_->data().get("g_idx_1based");
 
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            // Without X, the training X is installed (g_idx alone labels the
-            // training rows), and without either, the training g_idx too, so
-            // the predict DAG recomputes mu_fixed and returns it with y_rep.
-            if (it_X == new_data.end())
-                replaced["X"] = impl_->data().get("X");
-            if (new_data.empty())
-                replaced["g_idx"] = impl_->data().get("g_idx");
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            // The keys the history path installs per draw, at the current
+            // state, so mu_fixed and y_rep are recomputed from them.
+            block_context replaced = data_in;
+            for (const char* k : {"alpha", "beta", "u", "tau", "sigma"})
+                replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: replay per draw.
-        AI4BayesCode::history_map hist = impl_->get_history();
+        // History mode: alpha, beta, tau and sigma are stored joint slots.
+        // u is DERIVED, not stored (the joint block samples z_u and u_g =
+        // tau * z_u_g, see the model description at the top of this file),
+        // so u_d is formed with the formula of the "u" refresher.
+        const AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& alpha_hist = hist.at("alpha");   // n_draws x 1
         const arma::mat& beta_hist  = hist.at("beta");    // n_draws x p
-        // u is DERIVED, not sampled: the joint block samples z_u and
-        // u_g = tau * z_u_g (see the model description at the top of this
-        // file). The per-step history therefore holds z_u and tau, and
-        // hist.at("u") threw "key not found" -- every history-mode
-        // predict_at() call on this model failed.
         const arma::mat& z_u_hist   = hist.at("z_u");     // n_draws x G
         const arma::mat& tau_hist   = hist.at("tau");     // n_draws x 1
         const arma::mat& sigma_hist = hist.at("sigma");   // n_draws x 1
-        const std::size_t n_draws = alpha_hist.n_rows;
-        const std::size_t p_dim   = beta_hist.n_cols;
-
-        // History mode replays the model by hand, so it has to honour the same
-        // rule the predict DAG applies in the single-draw path: with only X
-        // supplied the group of each new row is unknown, so y_rep is NOT
-        // predictable and only mu_fixed is returned.
-        const arma::vec X_flat = (it_X != new_data.end())
-            ? it_X->second : impl_->data().get("X");
-        const bool have_groups = (it_g != new_data.end())
-            || (it_X == new_data.end());
-        const arma::vec g_idx = (it_g != new_data.end())
-            ? it_g->second : impl_->data().get("g_idx");
-        const std::size_t N = X_flat.n_elem / p_dim;
-
-        arma::mat mu_mat(n_draws, N);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double alpha_d = alpha_hist(d, 0);
-            for (std::size_t i = 0; i < N; ++i) {
-                double xb = 0.0;
-                for (std::size_t j = 0; j < p_dim; ++j)
-                    xb += X_flat[i + j * N] * beta_hist(d, j);
-                mu_mat(d, i) = alpha_d + xb;
+        const arma::uword n_draws = alpha_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced = data_in;
+            replaced["alpha"] = alpha_hist.row(d).t();
+            replaced["beta"]  = beta_hist.row(d).t();
+            replaced["u"]     = tau_hist(d, 0) * z_u_hist.row(d).t();
+            replaced["tau"]   = tau_hist.row(d).t();
+            replaced["sigma"] = sigma_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-        out.emplace("mu_fixed", mu_mat);
-        if (!have_groups) return out;      // y_rep needs the new rows' groups
-
-        arma::mat yrep_mat(n_draws, N);
-        std::normal_distribution<double> norm01(0.0, 1.0);
-        // Groups >= G (no training rows) in draw d: u_dg = tau_d * z,
-        // z ~ N(0, 1), drawn at the first row of g and used for every row of
-        // g in draw d -- the rule of the y_rep refresher, with draw d's tau.
-        std::unordered_map<std::size_t, double> u_unseen;
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double alpha_d = alpha_hist(d, 0);
-            const double sigma_d = sigma_hist(d, 0);
-            u_unseen.clear();
-            for (std::size_t i = 0; i < N; ++i) {
-                double xb = 0.0;
-                for (std::size_t j = 0; j < p_dim; ++j)
-                    xb += X_flat[i + j * N] * beta_hist(d, j);
-                const std::size_t gi = static_cast<std::size_t>(g_idx[i]);
-                double u_dg;
-                if (gi < G_) {
-                    u_dg = tau_hist(d, 0) * z_u_hist(d, gi);
-                } else {
-                    auto it = u_unseen.find(gi);
-                    if (it == u_unseen.end())
-                        it = u_unseen.emplace(
-                                 gi, tau_hist(d, 0) * norm01(predict_rng_)).first;
-                    u_dg = it->second;
-                }
-                const double mu = alpha_d + xb + u_dg;
-                yrep_mat(d, i) = mu + sigma_d * norm01(predict_rng_);
-            }
-        }
-        out.emplace("y_rep", std::move(yrep_mat));
         return out;
     }
 
@@ -785,9 +815,9 @@ private:
     mutable std::mt19937_64          readapt_rng_;
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
-    // predict_at validates a replaced X / g_idx against these. N_: training
-    // rows, the length of a g_idx supplied without X. G_: an index >= G_ is
-    // a group with no training rows.
+    // set_current and predict_at validate X / g_idx_1based against these.
+    // N_: rows of the current X, the length of a g_idx_1based supplied
+    // without X. G_: a label > G_ is a group with no training rows.
     std::size_t                      N_ = 0;
     std::size_t                      p_ = 0;
     std::size_t                      G_ = 0;
@@ -803,31 +833,47 @@ RCPP_MODULE(HierarchicalLM_joint_module) {
                      double, double, int, bool>(
             "NCR refactor: joint NUTS over (alpha, beta, z_u, tau, sigma). "
             "u_g = tau * z_u_g is exposed in get_current() for cross-val. "
-            "Args: y, X (N x p), g_idx (1-based, length N), G, "
-            "sigma_init (>0), tau_init (>0), seed (int), keep_history (default FALSE).")
+            "Args: y, X (N x p), g_idx_1based (1-based group of each row, "
+            "length N) -- DATA; G (number of groups) -- STRUCTURE; "
+            "sigma_init (>0, default 1.0), tau_init (>0, default 1.0), "
+            "rng_seed (default 1), keep_history (default FALSE).")
         .method("step", (void (HierarchicalLM_joint::*)())    &HierarchicalLM_joint::step, "Run one sweep.")
         .method("step", (void (HierarchicalLM_joint::*)(int)) &HierarchicalLM_joint::step,
                 "Run n Gibbs sweeps (each is one joint NUTS step).")
-        .method("get_current",  &HierarchicalLM_joint::get_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(HierarchicalLM_joint)
         .method("set_current",  &HierarchicalLM_joint::set_current,
-                "Overwrite any subset of {alpha, beta, z_u, tau, sigma}. "
-                "u is recomputed from (tau, z_u).")
-        .method("get_history",  &HierarchicalLM_joint::get_history)
+                "set_current(list(...)): any subset of the parameter keys "
+                "alpha (length 1), beta (length p), z_u (length G), tau and "
+                "sigma (length 1, > 0); the read-only key u = tau * z_u, "
+                "which changes nothing (set z_u to change u); the DATA keys "
+                "y (length N), X (N x p, flattened column-major) and "
+                "g_idx_1based (length N, 1-based, entries in 1..G). X leads "
+                "N: written alone it may change N (step() then raises until "
+                "y and g_idx_1based are written with that N; a change of N "
+                "empties the history); y and g_idx_1based written alone have "
+                "the current N; p is fixed (construct a new model to change "
+                "it). G is fixed at construction. Any other key is ignored, "
+                "with one warning; a value of the wrong length or range "
+                "raises and changes nothing; no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (HierarchicalLM_joint::*)(const AI4BayesCode::state_map&) const)
                     &HierarchicalLM_joint::predict_at,
                 "predict_at(new_data): new_data = list(X = <N_new x p>, "
-                "g_idx = <0-based group of each row>), either one alone, or "
-                "list() for the training data. g_idx: integers >= 0, one per "
-                "row of X (per training row without X); for an entry >= G "
-                "the group's random effect is drawn from N(0, tau^2), once "
-                "per group and draw.")
+                "g_idx_1based = <1-based group of each row>), either one "
+                "alone, or list() for the current data. g_idx_1based: "
+                "integers >= 1, one per row of X (per row of the current X "
+                "without X); for an entry > G the group's random effect is "
+                "drawn from N(0, tau^2), once per group and draw. With X "
+                "alone, y_rep is left out (the groups of the new rows are "
+                "not given). Any other key, the earlier 0-based g_idx among "
+                "them, is ignored, with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (HierarchicalLM_joint::*)(const AI4BayesCode::state_map&, bool) const)
                     &HierarchicalLM_joint::predict_at,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
                 "single-draw path without discarding the history.")
         .method("get_dag",      &HierarchicalLM_joint::get_dag)
+        .method("get_history",  &HierarchicalLM_joint::get_history)
         AI4BAYESCODE_BIND_READAPT_NUTS(HierarchicalLM_joint)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(HierarchicalLM_joint);
 }
@@ -851,26 +897,31 @@ PYBIND11_MODULE(HierarchicalLM_joint, m) {
         .def("step", (void (HierarchicalLM_joint::*)())    &HierarchicalLM_joint::step, "Run one sweep.")
         .def("step", (void (HierarchicalLM_joint::*)(int)) &HierarchicalLM_joint::step,
              pybind11::arg("n_steps"))
-        .def("get_current",  &HierarchicalLM_joint::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(HierarchicalLM_joint)
         .def("set_current",  &HierarchicalLM_joint::set_current,
-             pybind11::arg("params"))
-        .def("get_history",  &HierarchicalLM_joint::get_history)
+             pybind11::arg("params"),
+             "set_current(params): any subset of alpha, beta, z_u, tau, sigma; "
+             "u is read-only (no change); the DATA keys y, X (N x p, flattened "
+             "column-major) and g_idx_1based (1-based). X leads N: written "
+             "alone it may change N, and y and g_idx_1based follow with that "
+             "N. G is fixed at construction. Any other key is ignored, with "
+             "one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (HierarchicalLM_joint::*)(const AI4BayesCode::state_map&, bool) const)
                  &HierarchicalLM_joint::predict_at,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
              "predict_at(new_data, last_draw_only=False): new_data = "
-             "{'X': <N_new x p, flattened column-major>, 'g_idx': <0-based "
-             "group of each row>}, either one alone, or {} for the training "
-             "data. g_idx: integers >= 0, one per row of X (per training row "
-             "without X); for an entry >= G the group's random effect is "
-             "drawn from N(0, tau^2), once per group and draw.")
+             "{'X': <N_new x p, flattened column-major>, 'g_idx_1based': "
+             "<1-based group of each row>}, either one alone, or {} for the "
+             "current data. g_idx_1based: integers >= 1, one per row of X "
+             "(per row of the current X without X); for an entry > G the "
+             "group's random effect is drawn from N(0, tau^2), once per group "
+             "and draw. Any other key, the earlier 0-based g_idx among them, "
+             "is ignored, with one warning.")
         .def("get_dag",      &HierarchicalLM_joint::get_dag)
-        .def("readapt_NUTS", (void (HierarchicalLM_joint::*)(int, bool, int, double)) &HierarchicalLM_joint::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        .def("get_history",  &HierarchicalLM_joint::get_history)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(HierarchicalLM_joint)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(HierarchicalLM_joint);
 }
 #endif
@@ -899,7 +950,7 @@ int main() {
     const double tau_true        = 1.2;   // random-effect scale
 
     std::mt19937_64 sim_rng(2024);
-    std::normal_distribution<double> norm(0.0, 1.0);
+    std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
 
     // Group random effects u_g ~ N(0, tau^2).
     arma::vec u_true(G);

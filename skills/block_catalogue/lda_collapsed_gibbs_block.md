@@ -35,7 +35,9 @@ or `matrix(., K, V)` in R):
 internally (system_design.md guarantees deterministic block output
 for given seed + init). Apply Stephens 2000 in R-level alignment
 code per `skills/label_switching.md` if the reference implementation
-also has unconstrained topics.
+also has unconstrained topics. The R2 gate lists `theta` and `phi` in
+`EXCHANGEABLE_KEYS` (each draw sorted before R-hat and ESS) and the
+token `z` in `UNGATED_KEYS` (left out of the gate).
 
 **JUSTIFICATION (Check #16):** Exception 1 from `codegen_priors.md` Sec.2b
 -- z is discrete; NUTS cannot target it. Library Check #15 parity
@@ -63,7 +65,8 @@ impl_->add_child(
     std::make_unique<lda_collapsed_gibbs_block>(std::move(cfg)));
 ```
 
-The Tier-A wrapper exposes only the canonical six R-methods. The
+The Tier-A wrapper exposes the core-six R methods plus the
+kernel-control members (interface.md Sec.1; `skills/stateful_interface.md`). The
 block's name (`"lda"`) is a label for Gibbs DAG bookkeeping; it is
 NOT a shared_data key (the joint-block pattern from
 system_design.md Sec.3 / Sec.13). Downstream consumers read z, theta,

@@ -17,9 +17,13 @@
 //        predict_at({}) were called before the first sweep equal those of
 //        a twin on which they were not called;
 //    C5  after 3 sweeps, set_current with a valid z (all 2) and a w entry
-//        outside 1..V (with doc), or with a valid z (all 1) and w without
-//        doc, throws and leaves every shared value and the block's z
-//        unchanged (bit for bit).
+//        outside 1..V (with doc), or with a valid z (all 1) and a doc of
+//        length N - 1, throws and leaves every shared value and the block's
+//        z unchanged (bit for bit);
+//    C6  after 3 sweeps, set_current with w alone (the tokens shifted by one
+//        position) is accepted: get_current(true) reports the new w and the
+//        training doc, the block's word counts equal a recount from (z, new
+//        w), and the new w is kept by step().
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -153,11 +157,37 @@ int main() {
     s5a["w"] = w_bad;
     s5a["doc"] = doc;
     s5b["z"] = arma::vec(N, arma::fill::value(1.0));
-    s5b["w"] = w;
+    s5b["doc"] = arma::vec(N - 1, arma::fill::ones);
     const bool c5a = throws_unchanged(m5, s5a), c5b = throws_unchanged(m5, s5b);
-    std::printf("C5 throws and changes nothing: z + w out of range %d, z + w without doc %d\n",
+    std::printf("C5 throws and changes nothing: z + w out of range %d, z + doc of length N - 1 %d\n",
                 c5a ? 1 : 0, c5b ? 1 : 0);
     check(c5a && c5b, "C5 a call with an invalid w or doc throws and changes nothing");
+
+    // C6
+    {
+        LdaCollapsedGibbs m6(w, doc, M, V, K, alpha, beta, 7, false);
+        m6.step(3);
+        arma::vec w6(N);
+        for (std::size_t t = 0; t < N; ++t) w6[t] = w[(t + 1) % N];
+        AI4BayesCode::state_map s6;
+        s6["w"] = w6;
+        bool threw6 = false;
+        try { m6.set_current(s6); } catch (const std::exception&) { threw6 = true; }
+        const auto& blk6 = dynamic_cast<const AI4BayesCode::lda_collapsed_gibbs_block&>(
+            (m6.*member_of(impl_tag{}))->child(0));
+        const arma::vec z6 = m6.get_current().at("z");
+        arma::mat nkv(K, V, arma::fill::zeros);
+        for (std::size_t t = 0; t < N; ++t)
+            nkv(static_cast<std::size_t>(z6[t]) - 1, static_cast<std::size_t>(w6[t]) - 1) += 1.0;
+        const auto g6 = m6.get_current(true);
+        const bool landed = !threw6 && same_bits(g6.at("w"), w6) && same_bits(g6.at("doc"), doc) &&
+                            arma::accu(arma::abs(blk6.counts_kv() - nkv)) == 0.0;
+        m6.step(1);
+        const bool kept = same_bits(m6.get_current(true).at("w"), w6);
+        std::printf("C6 set_current(w alone): accepted %d, counts recount %d, kept by step() %d\n",
+                    threw6 ? 0 : 1, landed ? 1 : 0, kept ? 1 : 0);
+        check(landed && kept, "C6 w written alone lands in the block's counts and survives step()");
+    }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

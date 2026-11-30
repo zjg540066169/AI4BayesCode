@@ -21,14 +21,15 @@
 //
 //  Architectural choices DEMONSTRATED here (must transfer)
 //  -------------------------------------------------------
-//   1. EVERY positive scalar (sds, sigma) is reparameterized to log scale
-//      and treated as a REAL parameter -- this unlocks `joint_nuts_block`
-//      (real-only) and its dense-metric pilot phase.
-//   2. ALL real parameters in ONE `joint_nuts_block` with `use_dense_metric
+//   1. EVERY positive scalar (sds, sigma) is a POSITIVE slice of the
+//      `joint_nuts_block`: the block samples log(sds), log(sigma) and the
+//      dense-metric pilot runs on that unconstrained vector.
+//   2. ALL parameters in ONE `joint_nuts_block` with `use_dense_metric
 //      = true`. The Welford pilot covariance learns the (Intercept, b_smooth)
 //      ridge AND the (sds, zs) funnel in a single warmup phase.
-//   3. log|J| terms manually added inside the log-density (block adds 0
-//      Jacobian for REAL sub-params; user is responsible).
+//   3. The log-density is written on the natural scale and contains no
+//      log|J| term: the block adds log|J| = log(sds) + log(sigma) for the
+//      POSITIVE slices.
 //
 //  Model
 //  -----
@@ -47,9 +48,9 @@
 //
 //  Block decomposition
 //  -------------------
-//   ONE `joint_nuts_block` with sub-params:
-//      (Intercept, log_sds, log_sigma, z[K_s])
-//   total dim = 3 + K_s, all REAL on unconstrained scale, dense metric.
+//   ONE `joint_nuts_block` with sub-params (natural scale):
+//      (Intercept REAL, sds POSITIVE, sigma POSITIVE, z[K_s] REAL)
+//   total dim = 3 + K_s, dense metric.
 //
 //  Synthetic test fixture (1-D, generic)
 //  -------------------------------------
@@ -64,37 +65,37 @@
 //   set.seed(123); N <- 100L; K_s <- 10L                       # data + basis dim
 //   x <- (0:(N-1))/(N-1); knots <- (1:K_s)/(K_s+1)             # grid + interior knots
 //   Bsp <- outer(x, knots, function(a,b) pmax(a-b, 0))         # truncated-power basis (N x K_s)
-//   y <- 0.4*sin(8*x) + 0.2*x^2 + rnorm(N, 0, 0.3)             # smooth(x) + N(0,0.3)
-//   x_test <- runif(5); Bsp_test <- outer(x_test, knots, function(a,b) pmax(a-b, 0))  # basis at 5 new x
+//   y <- 0.4*sin(8*x) + 0.2*x^2 + rnorm(N, 0, 0.3)             # smooth(x) + N(mean 0, SD 0.3) noise, E = 0
+//   x_test <- runif(5); Bsp_test <- outer(x_test, knots, function(a,b) pmax(a-b, 0))  # 5 new x, U(0, 1), E[x] = 0.5; basis there
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(BSplineRegression, y, Bsp, seed, TRUE),
+//       function(seed) new(BSplineRegression, y, Bsp, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(Bsp = Bsp_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                                   # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(BSplineRegression, y, Bsp, 7L, TRUE)              # y, basis, seed, keep_history
+//   m <- new(BSplineRegression, y, Bsp, rng_seed = 7L, keep_history = TRUE)   # y, basis, seed, keep_history
 //   m$step(2500); str(m$get_current())
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   rng = np.random.default_rng(123); N, K_s = 100, 10
 //   x = np.arange(N)/(N-1); knots = (np.arange(1,K_s+1))/(K_s+1)
 //   Bsp = np.maximum(x[:,None] - knots[None,:], 0.0)           # truncated-power basis (N x K_s)
-//   y = 0.4*np.sin(8*x) + 0.2*x**2 + rng.normal(0, 0.3, N)     # smooth(x) + N(0,0.3)
-//   x_test = rng.uniform(size=5); Bsp_test = np.maximum(x_test[:,None] - knots[None,:], 0.0)  # basis at 5 new x
+//   y = 0.4*np.sin(8*x) + 0.2*x**2 + rng.normal(0, 0.3, N)     # smooth(x) + N(mean 0, SD 0.3) noise, E = 0
+//   x_test = rng.uniform(size=5); Bsp_test = np.maximum(x_test[:,None] - knots[None,:], 0.0)  # 5 new x, U(0, 1), E[x] = 0.5; basis there
 //   Mod = AI4BayesCode.example("BSplineRegression")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.BSplineRegression(y, Bsp, seed, True),
+//       lambda seed: Mod.BSplineRegression(y, Bsp, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"Bsp": Bsp_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                                # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.BSplineRegression(y, Bsp, 7, True); m.step(2500); print(m.get_current())
+//   m = Mod.BSplineRegression(y, Bsp, rng_seed=7, keep_history=True); m.step(2500); print(m.get_current())
 // @example:end
 
 // [[Rcpp::depends(RcppArmadillo)]]
@@ -120,8 +121,10 @@
 #include "AI4BayesCode/rcpp_wrap.hpp"
 #include "AI4BayesCode/kernel_control_mixin.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -142,13 +145,17 @@ using AI4BayesCode::composite_block;
 using AI4BayesCode::joint_nuts_block;
 using AI4BayesCode::joint_nuts_block_config;
 using AI4BayesCode::joint_nuts_sub_param;
+using AI4BayesCode::joint_constraint;
 
 namespace {
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 
-// Joint log-density on the UNCONSTRAINED REAL scale.
-// theta_cat layout: (Intercept, log_sds, log_sigma, z[K_s])
+// Joint log-density on the NATURAL scale.
+// theta_cat layout: (Intercept, sds, sigma, z[K_s]); sds and sigma are
+// POSITIVE slices. The block samples (Intercept, log sds, log sigma, z), adds
+// log|J| = log(sds) + log(sigma) and applies the chain rule to the gradient;
+// this function adds no Jacobian term and returns d lp / d(natural value).
 double joint_log_density(const arma::vec& theta_cat,
                          const block_context& ctx,
                          arma::vec* grad) {
@@ -157,17 +164,22 @@ double joint_log_density(const arma::vec& theta_cat,
     const double     sds_prior_sd = ctx.at("sds_prior_sd")[0];
 
     const std::size_t N   = y.n_elem;
-    const std::size_t K_s = Bsp_flat.n_elem / N;
+    const std::size_t K_s = (N > 0) ? Bsp_flat.n_elem / N : 0;
 
-    if (theta_cat.n_elem != 3 + K_s) {
-        return -std::numeric_limits<double>::infinity();
+    if (N == 0 || Bsp_flat.n_elem != N * K_s || theta_cat.n_elem != 3 + K_s) {
+        ai4b::stop("BSplineRegression: log-density input has %d values (expected "
+                   "3 + K_s = %d), y %d values and Bsp %d values (expected N * K_s)",
+                   (int)theta_cat.n_elem, (int)(3 + K_s), (int)N,
+                   (int)Bsp_flat.n_elem);
     }
 
     const double Intercept = theta_cat[0];
-    const double log_sds   = theta_cat[1];
-    const double log_sigma = theta_cat[2];
-    const double sds       = std::exp(log_sds);
-    const double sigma     = std::exp(log_sigma);
+    const double sds       = theta_cat[1];
+    const double sigma     = theta_cat[2];
+    if (!(sds > 0.0 && sigma > 0.0 && std::isfinite(sds) && std::isfinite(sigma))) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    const double log_sigma = std::log(sigma);
     const arma::vec z      = theta_cat.subvec(3, 3 + K_s - 1);  // (K_s)
 
     // s = sds * z; f_n = sum_k Bsp_{n,k} * s_k = sds * sum_k Bsp_{n,k} z_k.
@@ -191,11 +203,12 @@ double joint_log_density(const arma::vec& theta_cat,
     constexpr double intercept_var = 100.0;  // Normal(0, 10)
     lp -= 0.5 * Intercept * Intercept / intercept_var;
 
-    // sds ~ Half-Normal(0, sds_prior_sd) + log|J|
+    // sds ~ Half-Normal(0, sds_prior_sd)
     const double sds_var = sds_prior_sd * sds_prior_sd;
-    lp += -0.5 * sds * sds / sds_var + log_sds;
+    lp += -0.5 * sds * sds / sds_var;
 
-    // sigma ~ Jeffreys: p(log_sigma) const, no contribution.
+    // sigma ~ Jeffreys: p(sigma) oc 1/sigma (improper), log p = -log(sigma).
+    lp -= log_sigma;
 
     // z ~ Normal(0, 1)
     lp -= 0.5 * arma::dot(z, z);
@@ -208,16 +221,17 @@ double joint_log_density(const arma::vec& theta_cat,
         // d log_lik / d Intercept = sum(resid)/sigma^2; prior = -Intercept/var
         (*grad)[0] = arma::sum(resid) / sigma2 - Intercept / intercept_var;
 
-        // d f / d log_sds = f (since f oc sds). Likelihood:
-        //   d log_lik / d log_sds = sum(resid * f) / sigma^2.
-        // Prior: -0.5 sds^2 / sds_var + log_sds  ->  d/d log_sds = -sds^2/var + 1.
-        (*grad)[1] = arma::dot(resid, f) / sigma2
-                     - sds * sds / sds_var + 1.0;
+        // d f / d sds = f / sds (since f oc sds). Likelihood:
+        //   d log_lik / d sds = sum(resid * f) / (sds sigma^2).
+        // Prior: -0.5 sds^2 / sds_var  ->  d/d sds = -sds/var.
+        (*grad)[1] = arma::dot(resid, f) / (sigma2 * sds)
+                     - sds / sds_var;
 
-        // d log_lik / d log_sigma = -N + sum(resid^2) / sigma^2 (Jeffreys
-        // prior contributes 0).
-        (*grad)[2] = -static_cast<double>(N)
-                     + arma::dot(resid, resid) / sigma2;
+        // d log_lik / d sigma = -N/sigma + sum(resid^2) / sigma^3; Jeffreys
+        // prior: -1/sigma.
+        (*grad)[2] = -static_cast<double>(N) / sigma
+                     + arma::dot(resid, resid) / (sigma2 * sigma)
+                     - 1.0 / sigma;
 
         // d f_n / d z_k = sds * Bsp_{n,k}.
         // d log_lik / d z_k = sds * sum_n resid_n * Bsp_{n,k} / sigma^2.
@@ -260,9 +274,10 @@ public:
         const std::size_t N   = y.n_elem;
         const std::size_t K_s = Bsp.n_cols;
         if (Bsp.n_rows != N) {
-            throw std::invalid_argument("Bsp rows must equal length(y)");
+            ai4b::stop("BSplineRegression: Bsp has %d rows and y has length %d; "
+                       "they must be equal", (int)Bsp.n_rows, (int)N);
         }
-        if (K_s < 1) throw std::invalid_argument("K_s must be >= 1");
+        if (K_s < 1) ai4b::stop("BSplineRegression: Bsp must have >= 1 column (K_s)");
 
         // Flatten Bsp column-major.
         arma::vec Bsp_flat = arma::vectorise(Bsp);
@@ -277,33 +292,41 @@ public:
         impl_->data().set("K_s",          arma::vec{static_cast<double>(K_s)});
         impl_->data().set("sds_prior_sd", arma::vec{sds_prior_sd});
 
+        // Initial values on the natural scale.
         const double Intercept_init = arma::mean(y);
-        const double log_sds_init   = std::log(0.5 * sds_prior_sd);
-        const double log_sigma_init = std::log(0.5 * sds_prior_sd);
+        const double sds_init       = 0.5 * sds_prior_sd;
+        const double sigma_init     = 0.5 * sds_prior_sd;
         arma::vec z_init(K_s, arma::fill::zeros);
 
         impl_->data().set("Intercept", arma::vec{Intercept_init});
-        impl_->data().set("log_sds",   arma::vec{log_sds_init});
-        impl_->data().set("log_sigma", arma::vec{log_sigma_init});
+        impl_->data().set("sds",       arma::vec{sds_init});
+        impl_->data().set("sigma",     arma::vec{sigma_init});
         impl_->data().set("z",         z_init);
 
-        // ONE joint block.
+        // ONE joint block; sds and sigma are POSITIVE slices.
         joint_nuts_block_config cfg;
         cfg.name = "bspline_joint";
-        cfg.sub_params.push_back({"Intercept", 1});
-        cfg.sub_params.push_back({"log_sds",   1});
-        cfg.sub_params.push_back({"log_sigma", 1});
-        cfg.sub_params.push_back({"z",         K_s});
+        cfg.sub_params.push_back({"Intercept", 1,   joint_constraint::REAL});
+        cfg.sub_params.push_back({"sds",       1,   joint_constraint::POSITIVE});
+        cfg.sub_params.push_back({"sigma",     1,   joint_constraint::POSITIVE});
+        cfg.sub_params.push_back({"z",         K_s, joint_constraint::REAL});
 
         cfg.initial_cat = arma::vec(3 + K_s);
         cfg.initial_cat[0] = Intercept_init;
-        cfg.initial_cat[1] = log_sds_init;
-        cfg.initial_cat[2] = log_sigma_init;
+        cfg.initial_cat[1] = sds_init;
+        cfg.initial_cat[2] = sigma_init;
         for (std::size_t k = 0; k < K_s; ++k) cfg.initial_cat[3 + k] = 0.0;
 
         cfg.log_density_grad    = &joint_log_density;
-        cfg.use_dense_metric    = true;
-        cfg.n_warmup_first_call = 1500;
+        const std::size_t d = 3 + K_s;   // sum of the sub_param dims
+        // Sampling note: reduced-rank basis smoother -- the overlapping basis
+        // columns correlate the coefficients z with each other and with the
+        // Intercept, and sds with z through s = sds * z, so the sampler uses a
+        // full covariance metric from the first call.
+        cfg.use_dense_metric         = true;
+        cfg.dense_metric_pilot_iters = std::max<std::size_t>(2000, 100 * d);
+        cfg.dense_metric_adapt_iters = 2000;
+        cfg.n_warmup_first_call      = cfg.dense_metric_pilot_iters + 1000;
 
         impl_->add_child(std::make_unique<joint_nuts_block>(std::move(cfg)));
 
@@ -314,16 +337,15 @@ public:
         // (Replaces the old stub predict_at that echoed the training y.)
         // Generative chain (parameterization read verbatim from
         // joint_log_density):
-        //   s   = exp(log_sds) * z                 (basis coefficients)
+        //   s   = sds * z                          (basis coefficients)
         //   f_n = sum_k Bsp[n,k] * s_k             (spline contribution)
         //   mu  = Intercept + f                    (fitted mean)
-        //   y_rep ~ N(mu, exp(log_sigma)^2)        (stochastic)
+        //   y_rep ~ N(mu, sigma^2)                 (stochastic)
         // s/f/mu kept current during sampling via declare_invalidates
-        // (order: s -> f -> mu) so single-draw predict_at(list()) (empty
-        // changed-set, no Pass-1 recompute) draws y_rep around the mu of the
-        // current state. History-mode predict_at replaces Intercept,
-        // log_sds, log_sigma, z and Bsp per stored draw, and Pass 1
-        // recomputes s, f and mu from them.
+        // (order: s -> f -> mu); set_current recomputes them after every
+        // write that changes their inputs. predict_at installs Bsp and the
+        // values of Intercept, sds, sigma and z (the current state, or each
+        // stored draw), and Pass 1 recomputes s, f and mu from them.
         impl_->data().set("s",     arma::vec(K_s, arma::fill::zeros));
         impl_->data().set("f",     arma::vec(N,   arma::fill::zeros));
         impl_->data().set("mu",    arma::vec(N,   arma::fill::zeros));
@@ -332,7 +354,7 @@ public:
         impl_->data().register_refresher(
             "s",
             [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
-                const double sds = std::exp(d.get("log_sds")[0]);
+                const double sds = d.get("sds")[0];
                 const arma::vec& z = d.get("z");
                 return sds * z;
             });
@@ -358,14 +380,17 @@ public:
             });
         impl_->data().declare_invalidates("bspline_joint",
                                           {"s", "f", "mu"});
+        // set_current recomputes s, f and mu after every write that changes
+        // their inputs, also while bspline_joint is frozen.
+        impl_->data().declare_refreshed_after_set_current({"s", "f", "mu"});
 
         impl_->data().register_stochastic_refresher(
             "y_rep",
             [](const AI4BayesCode::shared_data_t& d,
                std::mt19937_64& rng) {
                 const arma::vec& mu = d.get("mu");
-                const double sigma  = std::exp(d.get("log_sigma")[0]);
-                std::normal_distribution<double> nd(0.0, 1.0);
+                const double sigma  = d.get("sigma")[0];
+                std::normal_distribution<double> nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec yr(mu.n_elem);
                 for (std::size_t n = 0; n < mu.n_elem; ++n)
                     yr[n] = mu[n] + sigma * nd(rng);
@@ -375,96 +400,166 @@ public:
         // Predict DAG (full generative chain). "Bsp" is the
         // PRECOMPUTED basis at (new) x supplied R-side (Q3=A).
         impl_->data().declare_data_input("Bsp");
-        impl_->data().declare_predict_edges("log_sds",  {"s"});
+        impl_->data().declare_predict_edges("sds",      {"s"});
         impl_->data().declare_predict_edges("z",        {"s"});
         impl_->data().declare_predict_edges("s",        {"f"});
         impl_->data().declare_predict_edges("Bsp", {"f"});
         impl_->data().declare_predict_edges("f",        {"mu"});
         impl_->data().declare_predict_edges("Intercept",{"mu"});
         impl_->data().declare_predict_edges("mu",       {"y_rep"});
-        impl_->data().declare_predict_edges("log_sigma",{"y_rep"});
+        impl_->data().declare_predict_edges("sigma",    {"y_rep"});
 
         // Generative-DAG context: sds ~ Half-Normal(0, sds_prior_sd);
         // Intercept ~ N(0,10) and Jeffreys sigma are hardcoded (no
-        // slot). sds is exp(log_sds) so the prior parent is on log_sds.
-        impl_->data().declare_context_edges("sds_prior_sd", {"log_sds"});
+        // slot).
+        impl_->data().declare_context_edges("sds_prior_sd", {"sds"});
 
         // s, f and mu of the initial state, so predict_at before the first
         // sweep draws y_rep around mu.
         impl_->data().refresh_all();
 
+        N_ = N; K_s_ = K_s;
         if (keep_history_) impl_->set_keep_history(true);
     }
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) throw std::runtime_error("n_steps must be >= 0");
+        if (n_steps < 0)
+            ai4b::stop("BSplineRegression::step: n_steps must be >= 0 (got %d)", n_steps);
+        // Bsp written alone with a new N: y must follow with the same N.
+        const std::size_t N_B = impl_->data().get("Bsp").n_elem / K_s_;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        if (N_B != N_y)
+            ai4b::stop("BSplineRegression::step: Bsp has %d rows and y has length "
+                       "%d; write the other key with the same N first",
+                       (int)N_B, (int)N_y);
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
     AI4BayesCode::state_map get_current() const {
         AI4BayesCode::state_map out;
         out["Intercept"] = impl_->data().get("Intercept");
-        out["log_sds"]   = impl_->data().get("log_sds");
-        out["log_sigma"] = impl_->data().get("log_sigma");
+        out["sds"]       = impl_->data().get("sds");
+        out["sigma"]     = impl_->data().get("sigma");
         out["z"]         = impl_->data().get("z");
-        const double s = std::exp(impl_->data().get("log_sds")[0]);
-        const double r = std::exp(impl_->data().get("log_sigma")[0]);
-        out["sds"]   = arma::vec{s};
-        out["sigma"] = arma::vec{r};
         return out;
     }
 
+    // get_current(true): get_current() plus the DATA keys y (length N) and
+    // Bsp (N x K_s, flattened column-major), the values last passed to the
+    // constructor or set_current.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["y"]   = impl_->data().get("y");
+            out["Bsp"] = impl_->data().get("Bsp");
+        }
+        return out;
+    }
+
+    // set_current(params): the parameters Intercept, sds (> 0), sigma (> 0)
+    // and z (length K_s) are the state of the joint block; they are loaded
+    // into the block, and the next sweep starts from them. The DATA keys are
+    // y (length N) and Bsp (N x K_s, flattened column-major); a Bsp write
+    // recomputes f and mu. N is dynamic: Bsp may be written alone with a new
+    // N (y_rep is resized and the stored draws are discarded), and y
+    // afterwards with that N; step() raises while their lengths differ. K_s
+    // is fixed: a Bsp length that is not a positive multiple of K_s raises.
+    // Any other key is ignored with one warning. Every key is checked before
+    // anything is written, so a call that raises changes nothing; no history
+    // row is appended.
     void set_current(const AI4BayesCode::state_map& params) {
-        // Intercept, log_sds, log_sigma and z are the state of the joint
-        // block, so they are loaded into the block and the next sweep starts
-        // from them. Their lengths are checked before anything is written.
-        // Every other key is written to the shared data.
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("BSplineRegression::set_current", params,
+            {"Intercept", "sds", "sigma", "z",   // parameters
+             "y", "Bsp"});                       // DATA, constructor names
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
-        arma::vec cat = jblk.current();   // [Intercept, log_sds, log_sigma, z]
+        const auto end   = params.end();
+        const auto it_y  = params.find("y"), it_B = params.find("Bsp");
+
+        // 2. Validate every key; nothing is written before this block ends.
+        arma::vec cat = jblk.current();   // [Intercept, sds, sigma, z], natural scale
         bool touched = false;
-        auto load = [&](const std::string& k, std::size_t off, std::size_t len) {
+        auto load = [&](const char* k, std::size_t off, std::size_t len, bool positive) {
             auto it = params.find(k);
-            if (it == params.end()) return;
+            if (it == end) return;
             if (it->second.n_elem != len)
-                throw std::runtime_error("BSplineRegression::set_current: " +
-                    k + " must have length " + std::to_string(len));
+                ai4b::stop("BSplineRegression::set_current: %s has length %d, expected %d",
+                           k, (int)it->second.n_elem, (int)len);
+            for (std::size_t j = 0; j < len; ++j) {
+                const double v = it->second[j];
+                if (!std::isfinite(v) || (positive && !(v > 0.0)))
+                    ai4b::stop("BSplineRegression::set_current: %s[%d] = %g; %s must "
+                               "be finite%s", k, (int)j, v, k, positive ? " and > 0" : "");
+            }
             cat.subvec(off, off + len - 1) = it->second;
             touched = true;
         };
-        load("Intercept", 0, 1);
-        load("log_sds",   1, 1);
-        load("log_sigma", 2, 1);
-        load("z",         3, cat.n_elem - 3);
-        for (const auto& [k, v] : params) {
-            if (k == "sds" || k == "sigma" || k == "Intercept" ||
-                k == "log_sds" || k == "log_sigma" || k == "z") continue;
-            impl_->data().set(k, v);
+        load("Intercept", 0, 1,    false);
+        load("sds",       1, 1,    true);
+        load("sigma",     2, 1,    true);
+        load("z",         3, K_s_, false);
+        std::size_t N_new = N_;
+        if (it_B != end) {
+            const arma::vec& B = it_B->second;
+            if (B.n_elem == 0 || B.n_elem % K_s_ != 0)
+                ai4b::stop("BSplineRegression::set_current: Bsp has %d values, not a "
+                           "positive multiple of K_s = %d; construct a new model to "
+                           "change K_s", (int)B.n_elem, (int)K_s_);
+            if (!B.is_finite())
+                ai4b::stop("BSplineRegression::set_current: Bsp must be finite");
+            N_new = B.n_elem / K_s_;
         }
-        if (touched) jblk.set_current(cat);
-        // Writes the block's sub-parameters to the shared data and recomputes
-        // s, f and mu from them and the current Bsp.
-        impl_->sync_child(0);
+        if (it_y != end && (it_y->second.n_elem != N_new || !it_y->second.is_finite()))
+            ai4b::stop("BSplineRegression::set_current: y has length %d, N = %d (Bsp "
+                       "%s); y must have length N, all values finite",
+                       (int)it_y->second.n_elem, (int)N_new,
+                       it_B != end ? "in this call" : "currently stored");
+        // A POSITIVE slice passes through log and exp in
+        // joint_nuts_block::set_current, so values equal bit for bit to the
+        // block's current ones are not loaded again.
+        const bool load_block = touched && !same_bits_(cat, jblk.current());
+
+        // 3. Write every copy step() uses, then refresh the derived keys.
+        if (it_B != end) {
+            impl_->data().set("Bsp", it_B->second);
+            if (N_new != N_) {
+                impl_->data().set("y_rep", arma::vec(N_new, arma::fill::zeros));
+                impl_->data().set("N", arma::vec{static_cast<double>(N_new)});
+                N_ = N_new;
+                // Draws of another N are discarded: the mixin's clear_history().
+                if (keep_history_) clear_history();
+            }
+        }
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        if (load_block) {
+            jblk.set_current(cat);
+            // Writes the block's sub-parameters to the shared data and
+            // recomputes s, f and mu from them and Bsp.
+            impl_->sync_child(0);
+        } else if (it_B != end) {
+            impl_->data().refresh_derived_for("bspline_joint");   // f, mu at the new Bsp
+        }
     }
 
     // Posterior predictive through the predict DAG declared in the
     // constructor. new_data is empty or holds "Bsp", the basis evaluated at
     // new x as N_new*K_s values: the column-major vectorisation of the
-    // N_new x K_s basis (R also accepts the matrix itself). Every output key
-    // is a matrix with one row per draw.
+    // N_new x K_s basis (R also accepts the matrix itself); every other key
+    // is ignored with one warning. Every output key is a matrix with one row
+    // per draw.
     //
     //   History mode (keep_history TRUE, last_draw_only FALSE): for each
-    //   stored draw d, the values of Intercept, log_sds, log_sigma and z in
-    //   row d of get_history(), and Bsp (new_data's, else the training Bsp),
-    //   are passed to impl_->predict_at, which computes
-    //       s = exp(log_sds_d) z_d,  f = Bsp s,  mu = Intercept_d + f,
-    //       y_rep ~ N(mu, exp(log_sigma_d)^2)   (one draw from predict_rng_).
+    //   stored draw d, Bsp (new_data's, else the training Bsp) and the
+    //   values of Intercept, sds, sigma and z in row d of get_history() are
+    //   passed to impl_->predict_at, which computes
+    //       s = sds_d z_d,  f = Bsp s,  mu = Intercept_d + f,
+    //       y_rep ~ N(mu, sigma_d^2)   (one draw from predict_rng_).
     //   Returns s (n_draws x K_s) and f, mu and y_rep, each n_draws x N.
     //
-    //   Single-draw path (last_draw_only TRUE, or keep_history FALSE): one
-    //   impl_->predict_at call at the current state with Bsp (new_data's,
-    //   else the training Bsp), each key one row: f, mu and y_rep at that
-    //   Bsp, and s of the current state.
+    //   Single-draw path (last_draw_only TRUE, or keep_history FALSE): the
+    //   same impl_->predict_at call with the values of the current state;
+    //   each key one row.
     /// predict_at(new_data) = predict_at(new_data, last_draw_only = false).
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data) const {
@@ -476,110 +571,65 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("BSplineRegression::predict_at", new_data, inputs);
 
-        bool has_Bsp = false;
-        auto it = new_data.find("Bsp");
-        if (it != new_data.end()) {
-            const arma::vec& bf = it->second;
-            const std::size_t K =
-                impl_->data().get("s").n_elem;          // K_s
-            if (bf.n_elem == 0 || bf.n_elem % K != 0) {
-                throw std::runtime_error(
-                    "BSplineRegression::predict_at: Bsp length " +
-                    std::to_string(bf.n_elem) +
-                    " is not a positive multiple of K_s = " +
-                    std::to_string(K) +
-                    " (pass vectorise(Bsp_new), N_new*K_s col-major).");
-            }
-            has_Bsp = true;
-            // A key next to Bsp that is not a declared data input is ignored,
-            // with a warning that names it (1.1.2 ignored it).
-            ai4b::warn_ignored_predict_keys("BSplineRegression::predict_at", new_data,
-                                            impl_->data().valid_predict_inputs());
-        } else {
-            for (const auto& kv : new_data) {
-                throw std::runtime_error(
-                    "BSplineRegression::predict_at: unknown key '" +
-                    kv.first + "'. Valid: 'Bsp' (or empty).");
-            }
-        }
+        // Data input Bsp: the supplied value, else the training value. An
+        // ignored key is not copied into data_in.
+        block_context data_in;
+        data_in["Bsp"] = impl_->data().get("Bsp");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        if (data_in["Bsp"].n_elem == 0 || data_in["Bsp"].n_elem % K_s_ != 0)
+            ai4b::stop("BSplineRegression::predict_at: Bsp has %d values, not a "
+                       "positive multiple of K_s = %d (pass vectorise(Bsp_new), "
+                       "N_new*K_s col-major)", (int)data_in["Bsp"].n_elem, (int)K_s_);
 
+        // The sampled keys a refresher uses, installed per draw.
+        static const char* const kParams[] = {"Intercept", "sds", "sigma", "z"};
         AI4BayesCode::history_map out;
 
-        if (!use_history) {
-            block_context replaced;
-            replaced["Bsp"] = has_Bsp ? it->second : impl_->data().get("Bsp");
-            block_context r = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : r) out.emplace(kv.first, arma::mat(kv.second.t()));
-            // s = exp(log_sds) z does not depend on Bsp, so the walk above
-            // does not reach it; it is a node of the predict DAG and is
-            // returned at the current state.
-            if (!out.count("s"))
-                out.emplace("s", arma::mat(impl_->data().get("s").t()));
+        if (!use_history) {                            // one row, current state
+            block_context replaced = data_in;
+            for (const char* k : kParams) replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode. Intercept, log_sds, log_sigma and z are sub-parameters
-        // of the joint block and declared sources of the predict DAG, so
-        // impl_->predict_at accepts them as replaced values. Bsp is passed for
-        // every draw: f is recomputed only when each of its parents is
-        // available, and a data input is available only when it is in the
-        // replaced set. Without Bsp, f would equal its value at the current
-        // state and mu would be computed from that f.
+        // History mode. Intercept, sds, sigma and z are sub-parameters of the
+        // joint block and declared sources of the predict DAG, so
+        // impl_->predict_at accepts them as replaced values; Bsp is passed for
+        // every draw, so f and mu are recomputed at it.
         const AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& Intercept_h = hist.at("Intercept");   // n_draws x 1
-        const arma::mat& log_sds_h   = hist.at("log_sds");     // n_draws x 1
-        const arma::mat& log_sigma_h = hist.at("log_sigma");   // n_draws x 1
-        const arma::mat& z_h         = hist.at("z");           // n_draws x K_s
-        const std::size_t n_draws = Intercept_h.n_rows;
-        if (log_sds_h.n_rows != n_draws || log_sigma_h.n_rows != n_draws ||
-            z_h.n_rows != n_draws) {
-            throw std::runtime_error(
-                "BSplineRegression::predict_at: the stored draws of Intercept, "
-                "log_sds, log_sigma and z differ in number.");
+        const arma::uword n_draws = hist.at("Intercept").n_rows;
+        for (const char* k : kParams)
+            if (hist.at(k).n_rows != n_draws)
+                ai4b::stop("BSplineRegression::predict_at: the stored draws of "
+                           "Intercept, sds, sigma and z differ in number");
+        for (arma::uword d = 0; d < n_draws; ++d) {    // one row per stored draw
+            block_context replaced = data_in;
+            for (const char* k : kParams) replaced[k] = hist.at(k).row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
-
-        block_context replaced;
-        replaced["Bsp"] = has_Bsp ? it->second : impl_->data().get("Bsp");
-        const std::size_t N_pred = replaced["Bsp"].n_elem / z_h.n_cols;
-        arma::mat f_out(n_draws, N_pred), mu_out(n_draws, N_pred),
-                  yrep_out(n_draws, N_pred), s_out(n_draws, z_h.n_cols);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            replaced["Intercept"] = Intercept_h.row(d).t();
-            replaced["log_sds"]   = log_sds_h.row(d).t();
-            replaced["log_sigma"] = log_sigma_h.row(d).t();
-            replaced["z"]         = z_h.row(d).t();
-            const block_context r = impl_->predict_at(replaced, predict_rng_);
-            s_out.row(d)    = r.at("s").t();
-            f_out.row(d)    = r.at("f").t();
-            mu_out.row(d)   = r.at("mu").t();
-            yrep_out.row(d) = r.at("y_rep").t();
-        }
-        out.emplace("s",     std::move(s_out));
-        out.emplace("f",     std::move(f_out));
-        out.emplace("mu",    std::move(mu_out));
-        out.emplace("y_rep", std::move(yrep_out));
         return out;
     }
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
 
-    // History is augmented with the derived positive-scale parameters
-    // sds = exp(log_sds) and sigma = exp(log_sigma) so that get_history()
-    // is consistent with get_current() (which exposes both).
-    AI4BayesCode::history_map get_history() const {
-        AI4BayesCode::history_map h = impl_->get_history();
-        auto it_sds = h.find("log_sds");
-        if (it_sds != h.end()) h["sds"] = arma::exp(it_sds->second);
-        auto it_sig = h.find("log_sigma");
-        if (it_sig != h.end()) h["sigma"] = arma::exp(it_sig->second);
-        return h;
-    }
+    // sds and sigma are slices of the joint block, so its history holds
+    // them on the natural scale.
+    AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
 
-    /// 7th R-level method: re-tune NUTS metric (mass matrix + step size +
-    /// dual averaging) without advancing chain state. Available because
+    /// 7th R-level method: re-tune the NUTS step size (dual averaging; the
+    /// mass matrix is kept) without advancing chain state. Available because
     /// the composite contains NUTS-family children. See system_design.md
-    /// Sec.13 NUTS-family + validator.md Sec.24.
+    /// Sec.13 NUTS-family + validator.md Sec.23.
     // FORK MARKER (2026-07-26 restore) [target_accept API expose, default=0.55]
     // 4-arg CORE + 3-arg backward-compat forwarder. Rcpp modules ignore
     // C++ default args so both arities are also exposed as separate
@@ -602,11 +652,20 @@ public:
 
 
 private:
+    // Equal length and equal bits (memcmp), so -0.0 differs from 0.0.
+    static bool same_bits_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem &&
+               (a.n_elem == 0 ||
+                std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+    }
+
     std::mt19937_64 rng_;
     mutable std::mt19937_64 predict_rng_;   // predict_at() const advances it
     mutable std::mt19937_64 readapt_rng_; // readapt_NUTS() advances it (7th method)
     std::unique_ptr<composite_block> impl_;
     bool keep_history_ = false;
+    std::size_t N_   = 0;                 // current N = rows of Bsp (and length of y)
+    std::size_t K_s_ = 0;                 // basis dimension, fixed at construction
 };
 
 // ============================================================================
@@ -621,15 +680,25 @@ RCPP_MODULE(BSplineRegression_module) {
             "Args: y (N), Bsp (N x K_s basis matrix), seed, keep_history.")
         .method("step", (void (BSplineRegression::*)())    &BSplineRegression::step, "Run one sweep.")
         .method("step", (void (BSplineRegression::*)(int)) &BSplineRegression::step, "Run n sweeps.")
-        .method("get_current", &BSplineRegression::get_current)
-        .method("set_current", &BSplineRegression::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(BSplineRegression)
+        .method("set_current", &BSplineRegression::set_current,
+                "set_current(params): any subset of these keys. Parameters (loaded "
+                "into the joint block, natural scale): Intercept, sds (> 0), sigma "
+                "(> 0), z (length K_s). DATA (constructor names): y (length N) and Bsp "
+                "(the N x K_s basis, a matrix or its column-major vectorisation); a Bsp "
+                "write recomputes f and mu. N is dynamic and Bsp leads: Bsp may be "
+                "written alone with a new N (y_rep is resized and the stored draws are "
+                "discarded), then y with that N; step() raises while they differ. K_s "
+                "is fixed by the constructor's Bsp: a Bsp length that is not a "
+                "positive multiple of K_s raises. No read-only keys. Any other key is "
+                "ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (BSplineRegression::*)(const AI4BayesCode::state_map&) const)
                     &BSplineRegression::predict_at,
                 "predict_at(new_data), new_data = list() or list(Bsp = <N_new x K_s basis>): "
-                "f, mu and y_rep with one row per stored draw (keep_history = TRUE; "
-                "predict_at(list()) at the training Bsp), or one row from the current "
-                "state (keep_history = FALSE; predict_at(list()) returns y_rep only).")
+                "s, f, mu and y_rep with one row per stored draw (keep_history = TRUE) or "
+                "one row from the current state (keep_history = FALSE); list() predicts "
+                "at the training Bsp. Any other key is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (BSplineRegression::*)(const AI4BayesCode::state_map&, bool) const)
                     &BSplineRegression::predict_at,
@@ -656,25 +725,33 @@ PYBIND11_MODULE(BSplineRegression, m) {
         .def("step", (void (BSplineRegression::*)())    &BSplineRegression::step, "Run one sweep.")
         .def("step", (void (BSplineRegression::*)(int)) &BSplineRegression::step,
              pybind11::arg("n_steps"))
-        .def("get_current", &BSplineRegression::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(BSplineRegression)
         .def("set_current", &BSplineRegression::set_current,
-             pybind11::arg("params"))
+             pybind11::arg("params"),
+             "set_current(params): any subset of these keys. Parameters (loaded "
+             "into the joint block, natural scale): Intercept, sds (> 0), sigma "
+             "(> 0), z (length K_s). DATA (constructor names): y (length N) and Bsp "
+             "(the N x K_s basis, 2-D or its column-major vectorisation); a Bsp "
+             "write recomputes f and mu. N is dynamic and Bsp leads: Bsp may be "
+             "written alone with a new N (y_rep is resized and the stored draws are "
+             "discarded), then y with that N; step() raises while they differ. K_s "
+             "is fixed by the constructor's Bsp: a Bsp length that is not a "
+             "positive multiple of K_s raises. No read-only keys. Any other key is "
+             "ignored with one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (BSplineRegression::*)(const AI4BayesCode::state_map&, bool) const)
                  &BSplineRegression::predict_at,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
              "predict_at(new_data, last_draw_only=False), new_data = {} or "
-             "{'Bsp': vectorise(Bsp_new)} (N_new*K_s values, column-major): f, mu and "
-             "y_rep with one row per stored draw (keep_history=True and "
-             "last_draw_only=False; {} at the training Bsp), else one row from the "
-             "current state ({} returns y_rep only).")
+             "{'Bsp': vectorise(Bsp_new)} (N_new*K_s values, column-major): s, f, mu "
+             "and y_rep with one row per stored draw (keep_history=True and "
+             "last_draw_only=False), else one row from the current state; {} "
+             "predicts at the training Bsp. Any other key is ignored with one "
+             "warning.")
         .def("get_dag",     &BSplineRegression::get_dag)
         .def("get_history", &BSplineRegression::get_history)
-        .def("readapt_NUTS", (void (BSplineRegression::*)(int, bool, int, double)) &BSplineRegression::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(BSplineRegression)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(BSplineRegression);
 }
 #endif
@@ -726,13 +803,13 @@ int main() {
 
     // ---- simulate observations -------------------------------------------
     std::mt19937_64 sim_rng(123);
-    std::normal_distribution<double> eps(0.0, noise_sd);
+    std::normal_distribution<double> eps(0.0, noise_sd);   // N(mean 0, SD noise_sd), SD not variance; E[X] = 0
     arma::vec y(N);
     for (std::size_t n = 0; n < N; ++n) y[n] = truth[n] + eps(sim_rng);
 
     // ---- fit -------------------------------------------------------------
     BSplineRegression model(y, Bsp, /*rng_seed=*/7, /*keep_history=*/false);
-    model.step(800);   // warmup (1500-iter dense-metric pilot on first call)
+    model.step(800);   // warmup (the first call runs the dense-metric pilot)
 
     // Posterior mean of (Intercept, s = sds * z) over kept draws.
     const int M = 2000;

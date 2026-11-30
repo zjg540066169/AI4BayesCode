@@ -27,9 +27,9 @@
 //  (ii) Decorrelated posterior: sigma and tau are approximately
 //       posterior-independent under this parametrization (their
 //       conditional posteriors only weakly couple through sum_active
-//       beta^2). Modular NUTS mixes dramatically faster because the
-//       target of each block is stable instead of shifting with each
-//       update of the other.
+//       beta^2). Block-wise slice sampling mixes dramatically faster
+//       because the target of each block is stable instead of shifting
+//       with each update of the other.
 //  (iii) Jeffreys p(tau) ∝ 1/tau becomes the natural noninformative
 //       choice (tau is a scale parameter and Jeffreys is the
 //       scale-invariant prior). See skills/codegen.md Sec.2a.
@@ -73,15 +73,15 @@
 //  Under Jeffreys on tau with sigma-scaled slab, the conditional
 //  posterior of tau at sum_active gamma = 0 is improper, and even
 //  at k=1 with a small OLS coefficient the tau conditional is very
-//  flat -- so flat that NUTS's first-call step-size adaptation
-//  converges to an epsilon that becomes catastrophic once the joint
-//  chain settles into the true (larger sum_b2) active set. Both
-//  issues are ruled out by initializing at the top-k_screen most-
+//  flat. The flat case determines no tuning value: sigma and tau
+//  are univariate slice blocks, whose bracket is formed anew by
+//  stepping-out at every sweep, with no adapted step size. The
+//  improper case is ruled out by initializing at the top-k_screen most-
 //  correlated predictors: idx = argsort_top_k |X_j'y|, gamma_init
 //  set on those indices, beta_init = joint OLS on that subset.
 //  k_screen = min(3, p). This ensures (i) k >= 1 from iteration 1
-//  and (ii) tau's first-call warmup adapts against a representative
-//  posterior geometry. If the chain subsequently visits k=0 (rare),
+//  and (ii) the first sweep starts from a (k, sum_b2) close to the
+//  true active set. If the chain subsequently visits k=0 (rare),
 //  the tau_natural_log_density k=0 guard falls back to half-Normal(0,1)
 //  until a gamma_j=1 move is accepted.
 // ============================================================================
@@ -179,7 +179,7 @@ namespace constraints = AI4BayesCode::constraints;
 namespace {
 
 // ===========================================================================
-// NATURAL-SCALE log-density functions for NUTS blocks (sigma and tau).
+// NATURAL-SCALE log-density functions for the slice blocks (sigma and tau).
 // Jacobian (+log(param)) is added by constraints::positive::wrap -- these
 // functions MUST NOT include it.
 //
@@ -406,7 +406,7 @@ double spike_slab_propose_sample(std::mt19937_64& rng,
                                  const block_context& ctx) {
     const double sigma = ctx.at("sigma")[0];
     const double tau   = ctx.at("tau")[0];
-    std::normal_distribution<double> norm(0.0, sigma * tau);   // σ·τ standard dev
+    std::normal_distribution<double> norm(0.0, sigma * tau);   // N(mean 0, SD sigma*tau), SD not variance; E[X] = 0
     return norm(rng);
 }
 
@@ -462,7 +462,7 @@ double spike_slab_continuous_update(std::mt19937_64& rng,
     const double denom = xtx + 1.0 / tau2;
     const double mean  = xtr / denom;
     const double sd    = sigma / std::sqrt(denom);
-    std::normal_distribution<double> norm(mean, sd);
+    std::normal_distribution<double> norm(mean, sd);   // N(mean, SD sd), SD not variance; E[X] = mean
     return norm(rng);
 }
 
@@ -509,33 +509,24 @@ public:
         impl_->data().set("b_pi", arma::vec{b_pi_prior});
 
         // ---- Marginal-OLS screening for gamma_init / beta_init --------
-        // Two failure modes are ruled out here:
+        // Failure mode (1) is ruled out here; (2) does not arise:
         //
         //   (1) k=0 is a pathological state under Jeffreys on tau (its
         //       conditional becomes improper -- see the k=0 guard in
         //       tau_natural_log_density above). At least ONE predictor
         //       must be active from iteration 1.
         //
-        //   (2) The tau block's NUTS step size is adapted ONCE on the
-        //       first call to step(), against a FROZEN context
-        //       (gamma_init, beta_init, sigma_init). If that context is
-        //       degenerate (top-1 active with a small OLS coefficient
-        //       -> tiny sum_b2 -> very flat tau conditional), dual
-        //       averaging converges to an epsilon that becomes
-        //       CATASTROPHIC once the joint chain moves into the true
-        //       active set (where sum_b2 is large, k is 2-3, and the
-        //       tau conditional is tight). The runtime symptom is tau
-        //       wedging at its post-warmup value forever, because every
-        //       subsequent NUTS trajectory either diverges or U-turns
-        //       instantly. This is the exact "step-size adapted for the
-        //       wrong conditional" failure mode called out in
-        //       nuts_block.hpp's `n_warmup_per_step` note.
+        //   (2) A degenerate start (top-1 active with a small OLS
+        //       coefficient -> tiny sum_b2 -> very flat tau conditional)
+        //       determines no tuning value of later sweeps: sigma and
+        //       tau are univariate slice blocks; the bracket is formed
+        //       anew by stepping-out at every sweep, and no step size is
+        //       adapted.
         //
         // Fix: screen the top-k_screen predictors by |X_j' y| and
         // initialize their beta via JOINT OLS on that subset. This
-        // gives tau's first-call warmup a REPRESENTATIVE (k, sum_b2)
-        // context close to the true active set, so the adapted epsilon
-        // stays well-scaled after the chain equilibrates.
+        // starts the first sweep at k = k_screen >= 1, with a
+        // (k, sum_b2) context close to the true active set.
         const std::size_t k_screen = std::min<std::size_t>(3, p);
         std::vector<std::pair<double, std::size_t>> xty_abs(p);
         for (std::size_t j = 0; j < p; ++j) {
@@ -626,11 +617,10 @@ public:
         // eta kept current during sampling via
         // declare_invalidates("gamma_beta_rj", {"eta"}) (the rjmcmc
         // block writes beta), at the end of this constructor, and in
-        // set_current right after beta or X is written, so stateful
-        // predict_at(list()) (empty changed-set, no Pass-1 recompute) uses
-        // eta = X * beta of the current X and beta.
-        // Behaviour-preserving: same X*beta and same per-i normal draw
-        // order ⇒ bit-identical y_rep under a fixed predict RNG.
+        // set_current right after beta or X is written, so the stored eta
+        // is X * beta of the current X and beta. predict_at installs X,
+        // beta and sigma in `replaced`, so the walk recomputes eta from
+        // them on both paths.
         impl_->data().set("eta", arma::vec(N, arma::fill::zeros));
         impl_->data().register_refresher(
             "eta",
@@ -685,7 +675,7 @@ public:
                 // y_rep ⇒ bit-identical under a fixed predict RNG.
                 const arma::vec& eta       = d.get("eta");
                 const double     sigma_cur = d.get("sigma")[0];
-                std::normal_distribution<double> norm(0.0, 1.0);
+                std::normal_distribution<double> norm(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(eta.n_elem);
                 for (std::size_t i = 0; i < eta.n_elem; ++i)
                     y_rep[i] = eta[i] + sigma_cur * norm(rng);
@@ -802,15 +792,22 @@ public:
         // Within a sweep "sse" is refreshed after gamma_beta_rj; recompute it
         // here when construction or set_current may have changed y, X or beta.
         // It is recomputed here, before the first sweep, and not inside
-        // set_current, for two reasons: a check in set_current can throw
-        // after beta has been written, which would skip a refresh at the end
-        // of the call; and X and y can be set in separate set_current calls,
-        // so an SSE computed between them would combine X and y of different
-        // lengths (spike_slab_sse raises an error on that state). step(0)
+        // set_current, because X and y can be set in separate set_current
+        // calls, so an SSE computed between them would combine X and y of
+        // different lengths (spike_slab_sse raises an error on that state). step(0)
         // computes nothing and can run between the two calls. This deferral
         // is valid only for keys used inside step(), as "sse" is (by sigma's
         // density only); a key used by get_current() or predict_at() has to
         // be refreshed inside set_current.
+        // X may be written alone with a new N and y afterwards (set_current);
+        // while their N differ, no sweep runs.
+        if (n_steps > 0) {
+            const std::size_t N_X = impl_->data().get("X").n_elem / p_;
+            const std::size_t N_y = impl_->data().get("y").n_elem;
+            if (N_X != N_y)
+                ai4b::stop("X has %zu rows but y has length %zu; set X and y "
+                           "together before step()", N_X, N_y);
+        }
         if (n_steps > 0 && sse_stale_) {
             impl_->data().refresh_key("sse");
             sse_stale_ = false;
@@ -831,8 +828,23 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA keys under their constructor names,
+    /// in the encoding set_current takes: X (N x p, flattened column-major)
+    /// and y (length N).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");   // N * p, column-major
+            out["y"] = impl_->data().get("y");   // length N
+        }
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
-        sse_stale_ = true;   // y, X or beta may change below, even if a check throws
+        // A key outside this list changes nothing and gives one warning.
+        ai4b::warn_ignored_set_current_keys("SpikeSlabRJMCMC::set_current", params,
+            {"gamma", "beta", "sigma", "tau", "pi",   // parameters
+             "X", "y"});                              // DATA, constructor names
         // Backend-neutral I/O: every value is an arma::vec (frontend already
         // converted R list / Python dict). X arrives as a VECTORISED N*p
         // arma::vec, column-major (element (i,j) at index i + j*N), matching
@@ -843,27 +855,60 @@ public:
         auto* tu_blk = dynamic_cast<univariate_slice_sampling_block*>(&impl_->child(2));
         auto* rj_blk = dynamic_cast<rjmcmc_block*>(&impl_->child(3));
 
-        auto it_g = params.find("gamma");
-        auto it_b = params.find("beta");
-        const bool has_g = (it_g != params.end());
-        const bool has_b = (it_b != params.end());
-        if (has_g || has_b) {
+        const auto end      = params.end();
+        const auto it_g     = params.find("gamma");
+        const auto it_b     = params.find("beta");
+        const auto it_sigma = params.find("sigma");
+        const auto it_tau   = params.find("tau");
+        const auto it_pi    = params.find("pi");
+        const auto it_X     = params.find("X");
+        const auto it_y     = params.find("y");
+
+        // Every key is checked before the first write, so a call that raises
+        // changes nothing.
+        if (it_g != end && it_g->second.n_elem != p_)
+            ai4b::stop("SpikeSlabRJMCMC::set_current: gamma has length %d, "
+                       "expected p = %d", (int)it_g->second.n_elem, (int)p_);
+        if (it_b != end && (it_b->second.n_elem != p_ || !it_b->second.is_finite()))
+            ai4b::stop("SpikeSlabRJMCMC::set_current: beta must hold p = %d "
+                       "finite values (got length %d)", (int)p_,
+                       (int)it_b->second.n_elem);
+        if (it_sigma != end &&
+            !(it_sigma->second.n_elem == 1 && it_sigma->second[0] > 0.0))
+            ai4b::stop("SpikeSlabRJMCMC::set_current: sigma must be one value > 0");
+        if (it_tau != end &&
+            !(it_tau->second.n_elem == 1 && it_tau->second[0] > 0.0))
+            ai4b::stop("SpikeSlabRJMCMC::set_current: tau must be one value > 0");
+        if (it_pi != end &&
+            !(it_pi->second.n_elem == 1 && it_pi->second[0] > 0.0 &&
+              it_pi->second[0] < 1.0))
+            ai4b::stop("SpikeSlabRJMCMC::set_current: pi must be one value in (0, 1)");
+        // ---- X / y: canonical dynamic-N pattern (codegen_cpp.md Sec.7a).
+        // p is fixed (gamma / beta length); X (vectorised N*p, column-major)
+        // sets N, alone or with y; y alone has the current N.
+        std::size_t N_new = N_;
+        if (it_X != end) {
+            if (it_X->second.n_elem == 0 || it_X->second.n_elem % p_ != 0)
+                ai4b::stop("SpikeSlabRJMCMC::set_current: X has %d elements, "
+                           "not a positive multiple of p = %d; construct a new "
+                           "model to change p", (int)it_X->second.n_elem, (int)p_);
+            N_new = it_X->second.n_elem / p_;
+        }
+        if (it_y != end && it_y->second.n_elem != N_new)
+            ai4b::stop("SpikeSlabRJMCMC::set_current: y has length %d, N = %d "
+                       "(the row count of X; set X first to change N)",
+                       (int)it_y->second.n_elem, (int)N_new);
+
+        // Writes. y, X or beta may change, so step() recomputes "sse" before
+        // the next sweep.
+        sse_stale_ = true;
+        if (it_g != end || it_b != end) {
             arma::vec g_new = impl_->data().get("gamma");
             arma::vec b_new = impl_->data().get("beta");
-            if (has_g) {
-                const arma::vec& gv = it_g->second;
-                if (static_cast<std::size_t>(gv.n_elem) != p_)
-                    ai4b::stop("set_current: gamma length mismatch");
+            if (it_g != end)
                 for (std::size_t j = 0; j < p_; ++j)
-                    g_new[j] = (gv[j] >= 0.5) ? 1.0 : 0.0;
-            }
-            if (has_b) {
-                const arma::vec& bv = it_b->second;
-                if (static_cast<std::size_t>(bv.n_elem) != p_)
-                    ai4b::stop("set_current: beta length mismatch");
-                for (std::size_t j = 0; j < p_; ++j)
-                    b_new[j] = bv[j];
-            }
+                    g_new[j] = (it_g->second[j] >= 0.5) ? 1.0 : 0.0;
+            if (it_b != end) b_new = it_b->second;
             for (std::size_t j = 0; j < p_; ++j)
                 if (g_new[j] == 0.0) b_new[j] = 0.0;
             arma::vec cat(2 * p_);
@@ -874,64 +919,28 @@ public:
             rj_blk->set_current(cat);
             impl_->data().set("gamma", g_new);
             impl_->data().set("beta",  b_new);
-            // eta = X * beta is used by predict_at, so it is recomputed here,
-            // right after beta is written and before any check below can
-            // throw.
-            impl_->data().refresh_key("eta");
         }
-        auto it_sigma = params.find("sigma");
-        if (it_sigma != params.end()) {
+        if (it_sigma != end) {
             const double sg = it_sigma->second[0];
-            if (!(sg > 0.0)) ai4b::stop("sigma must be > 0");
             sg_blk->set_current(arma::vec{sg});
             impl_->data().set("sigma", arma::vec{sg});
         }
-        auto it_tau = params.find("tau");
-        if (it_tau != params.end()) {
+        if (it_tau != end) {
             const double tu = it_tau->second[0];
-            if (!(tu > 0.0)) ai4b::stop("tau must be > 0");
             tu_blk->set_current(arma::vec{tu});
             impl_->data().set("tau", arma::vec{tu});
         }
-        auto it_pi = params.find("pi");
-        if (it_pi != params.end()) {
+        if (it_pi != end) {
             const double pv = it_pi->second[0];
-            if (!(pv > 0.0 && pv < 1.0))
-                ai4b::stop("pi must be in (0, 1)");
             pi_blk->set_current(arma::vec{pv});
             impl_->data().set("pi", arma::vec{pv});
         }
-        // ---- X / y branches: canonical dynamic-N pattern
-        // (codegen_cpp.md Sec.7a; system_design.md Sec.7 rules 4 + 6).
-        // p is strict (gamma/beta length); N is dynamic and updated
-        // atomically with X. y_rep refresher reads N from X.n_elem/p.
-        // X is a vectorised N*p column-major arma::vec; p_ is fixed, so
-        // N_new = x_flat.n_elem / p_.
-        auto it_X = params.find("X");
-        auto it_y = params.find("y");
-        const bool has_X_in = (it_X != params.end());
-        const bool has_y_in = (it_y != params.end());
         // N before this call, and whether the X branch below clears the
         // history; the warning about the clear is the last statement.
         const std::size_t N_old = N_;
         bool history_cleared = false;
-        if (has_X_in) {
-            const arma::vec& x_flat = it_X->second;
-            if (p_ == 0 || x_flat.n_elem % p_ != 0)
-                ai4b::stop("set_current: X must be a vectorised N*p "
-                           "(column-major) arma::vec; p is fixed by "
-                           "internal block state at p = %zu. Reconstruct "
-                           "to change p.", p_);
-            const std::size_t N_new = x_flat.n_elem / p_;
-            if (has_y_in) {
-                const arma::vec& y_chk = it_y->second;
-                if (static_cast<std::size_t>(y_chk.n_elem) != N_new)
-                    ai4b::stop("set_current: X has %zu rows but y has "
-                               "length %zu.", N_new,
-                               (std::size_t)y_chk.n_elem);
-            }
-            impl_->data().set("X", x_flat);
-            impl_->data().refresh_key("eta");   // of this X: N_new entries
+        if (it_X != end) {
+            impl_->data().set("X", it_X->second);
             if (N_new != N_) {
                 impl_->data().set("y_rep",
                                   arma::vec(N_new, arma::fill::zeros));
@@ -948,22 +957,18 @@ public:
             }
             N_ = N_new;
         }
-        if (has_y_in) {
-            const arma::vec& y_new = it_y->second;
-            if (y_new.n_elem != N_)
-                ai4b::stop("set_current: y length %zu != current N = %zu",
-                           (std::size_t)y_new.n_elem, N_);
-            impl_->data().set("y", y_new);
-        }
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        // eta = X * beta of the written X and beta (declared refreshed after
+        // set_current); the same refresher as in step(), so an unchanged
+        // value is recomputed bit-identically.
+        if (it_g != end || it_b != end || it_X != end)
+            impl_->data().refresh_key("eta");
         // Raised after every write above: under R, Rcpp::warning calls
         // Rf_warning, which under options(warn = 2) or a
         // tryCatch(warning = ...) handler ends the call by a longjmp, so no
         // statement after it runs.
         if (history_cleared) {
-            // Non-fatal warning. backend_neutral.hpp's installed R
-            // copy only guarantees ai4b::stop (not ai4b::warning),
-            // so guard the warning by backend: Rcpp::warning under R
-            // (identical to the original behavior), stderr under
+            // Non-fatal warning: Rcpp::warning under R, stderr under
             // pybind/standalone.
 #ifdef AI4BAYESCODE_RCPP_MODULE
             Rcpp::warning("set_current: X row count changed from "
@@ -992,107 +997,78 @@ public:
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input (only "X") is ignored, with
+        // one warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("SpikeSlabRJMCMC::predict_at", new_data,
+                                        inputs);
 
         // Backend-neutral I/O. Supports:
-        //   predict_at({})              -> posterior-predictive y_rep
-        //   predict_at({"X" = X_new})   -> y_rep at new covariates
+        //   predict_at({})              -> eta and posterior-predictive y_rep
+        //                                  at the training X
+        //   predict_at({"X" = X_new})   -> eta and y_rep at new covariates
         //
         //   * INPUT  : new_data["X"] is a VECTORISED N_new*p arma::vec,
         //              column-major (element (i,j) at index i + j*N_new),
         //              matching how X is stored in data() (arma::vectorise of
-        //              the N x p design). R/Python callers pass
-        //              as.vector(X_new) / X_new flattened column-major.
-        //   * OUTPUT : every key is an arma::mat. keep_history = FALSE returns
-        //              1-row matrices (single predict at current draw);
-        //              keep_history = TRUE returns n_draws-row matrices
-        //              (posterior predictive over all draws).
+        //              the N x p design). R/Python callers pass the N_new x p
+        //              matrix (its column count is checked by predict_at_r /
+        //              predict_at_py) or X_new flattened column-major.
+        //   * OUTPUT : every key is an arma::mat. keep_history = FALSE, or
+        //              last_draw_only = TRUE, returns 1-row matrices (the
+        //              current draw); keep_history = TRUE returns n_draws-row
+        //              matrices, row d from stored draw d.
 
-        // ---- Parse X input once (shared across both modes) ----------------
-        bool has_X = !new_data.empty();
-        arma::vec x_flat;
-        if (has_X) {
-            for (const auto& kv : new_data) {
-                if (kv.first != "X")
-                    ai4b::stop("SpikeSlabRJMCMC::predict_at: unknown key '%s'. "
-                               "Valid keys: 'X' (or empty map/list).",
-                               kv.first.c_str());
-            }
-            auto it_X = new_data.find("X");
-            x_flat = it_X->second;
-            if (p_ == 0 || x_flat.n_elem % p_ != 0) {
-                ai4b::stop("SpikeSlabRJMCMC::predict_at: X must be a vectorised "
-                           "N_new*p (column-major) arma::vec; training X has "
-                           "p = %zu columns.", p_);
-            }
-        }
+        // Data input X: the supplied value, else the training X.
+        block_context data_in;
+        data_in["X"] = impl_->data().get("X");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        const arma::vec& x_flat = data_in.at("X");
+        if (x_flat.n_elem == 0 || x_flat.n_elem % p_ != 0)
+            ai4b::stop("SpikeSlabRJMCMC::predict_at: X has %d elements, not a "
+                       "positive multiple of p = %d (vectorised N_new*p, "
+                       "column-major)", (int)x_flat.n_elem, (int)p_);
 
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            // ---- Stateful mode: single predict at current draw ------------
+            // ---- Single-draw path: the current beta and sigma -------------
             // X is installed also when not supplied (the training X), so the
-            // predict DAG recomputes eta = X beta and returns it with y_rep.
-            block_context replaced;
-            replaced["X"] = has_X ? x_flat : impl_->data().get("X");
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            // predict DAG recomputes eta = X beta and draws y_rep from it.
+            block_context replaced = data_in;
+            for (const char* k : {"beta", "sigma"})
+                replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // ---- History mode: loop over all posterior draws ------------------
-        // We bypass composite_block::predict_at here because `beta` is a
-        // sub-output of the rjmcmc block (block name "gamma_beta_rj", which
-        // writes both `gamma` and `beta` to shared_data). composite_block's
-        // input-validation only accepts (data_input keys ∪ block names) as
-        // valid `replaced` keys, so `replaced["beta"]` is rejected. The
-        // semantically correct pattern (mirrors ARDLasso) is to read the
-        // sampled history directly and compute y_rep manually per draw.
-        AI4BayesCode::history_map hist = impl_->get_history();
-        if (!hist.count("beta") || !hist.count("sigma")) {
-            ai4b::stop("SpikeSlabRJMCMC::predict_at: use_history requires "
-                       "beta and sigma history, but get_history() lacks them. "
-                       "Did you forget to construct with keep_history = TRUE?");
-        }
-        const arma::mat& beta_hist  = hist.at("beta");   // n_draws × p
-        const arma::mat& sigma_hist = hist.at("sigma");  // n_draws × 1
-        const std::size_t n_draws   = beta_hist.n_rows;
-        if (sigma_hist.n_rows != n_draws) {
+        // ---- History path: row d from stored draw d -----------------------
+        // beta (a sub-output of the rjmcmc block "gamma_beta_rj") is a
+        // declared predict-DAG source and sigma a block name, so
+        // composite_block::predict_at accepts both in `replaced` and recomputes
+        // eta = X beta_d and y_rep = eta + sigma_d * N(0, 1) for each draw.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& beta_hist  = hist.at("beta");    // n_draws x p
+        const arma::mat& sigma_hist = hist.at("sigma");   // n_draws x 1
+        const arma::uword n_draws   = beta_hist.n_rows;
+        if (sigma_hist.n_rows != n_draws)
             ai4b::stop("SpikeSlabRJMCMC::predict_at: inconsistent history "
-                       "sizes (beta n_draws=%zu, sigma n_draws=%zu)",
-                       (std::size_t)beta_hist.n_rows,
-                       (std::size_t)sigma_hist.n_rows);
-        }
-
-        // Pick X for this prediction round (training X by default, new X if
-        // user supplied one). shared_data stores X as a column-major flat
-        // arma::vec of length N*p.
-        const arma::vec& X_use = has_X ? x_flat : impl_->data().get("X");
-        const std::size_t N_pred = X_use.n_elem / p_;
-
-        // eta and y_rep matrices: n_draws × N_pred. For each draw d:
-        //   eta[d, i]   = sum_j X[i + j*N_pred] * beta_d[j]   (predict-DAG node)
-        //   y_rep[d, i] = eta[d, i] + sigma_d * N(0,1)
-        arma::mat eta_mat(n_draws, N_pred), yrep_mat(n_draws, N_pred);
-        std::normal_distribution<double> norm01(0.0, 1.0);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double sigma_d = sigma_hist(d, 0);
-            for (std::size_t i = 0; i < N_pred; ++i) {
-                double xb = 0.0;
-                for (std::size_t j = 0; j < p_; ++j) {
-                    xb += X_use[i + j * N_pred] * beta_hist(d, j);
-                }
-                eta_mat(d, i)  = xb;
-                yrep_mat(d, i) = xb + sigma_d * norm01(predict_rng_);
+                       "sizes (beta n_draws = %d, sigma n_draws = %d)",
+                       (int)beta_hist.n_rows, (int)sigma_hist.n_rows);
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced = data_in;
+            replaced["beta"]  = beta_hist.row(d).t();
+            replaced["sigma"] = sigma_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-
-        out.emplace("eta",   std::move(eta_mat));
-        out.emplace("y_rep", std::move(yrep_mat));
         return out;
     }
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -1155,12 +1131,26 @@ RCPP_MODULE(SpikeSlabRJMCMC_module) {
             "conditional on tau at k = 0.")
         .method("step", (void (SpikeSlabRJMCMC::*)())    &SpikeSlabRJMCMC::step, "Run one sweep.")
         .method("step", (void (SpikeSlabRJMCMC::*)(int)) &SpikeSlabRJMCMC::step, "Run n sweeps.")
-        .method("get_current", &SpikeSlabRJMCMC::get_current)
-        .method("set_current", &SpikeSlabRJMCMC::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(SpikeSlabRJMCMC)
+        .method("set_current", &SpikeSlabRJMCMC::set_current,
+                "set_current(list(...)): any subset, in any order, of the "
+                "parameters gamma (length p, 0/1; beta_j is set to 0 where "
+                "gamma_j = 0), beta (length p), sigma (> 0), tau (> 0) and pi "
+                "(in (0, 1)), and the DATA X (N x p, flattened column-major) "
+                "and y (length N). N is dynamic and X leads: X may be written "
+                "alone with a new N (which clears the history when "
+                "keep_history = TRUE), y afterwards with that N; step() "
+                "raises while the two differ. p is fixed at construction. "
+                "There are no read-only keys and no STRUCTURE arguments. Any "
+                "other key is ignored with one warning; every value is "
+                "checked before the first write.")
         .method("predict_at",
                 (AI4BayesCode::history_map (SpikeSlabRJMCMC::*)(Rcpp::List) const)
                     &SpikeSlabRJMCMC::predict_at_r,
-                "Predict at new_data. Unchanged.")
+                "predict_at(list(X = X_new)): eta = X beta and y_rep, one row "
+                "per stored draw (keep_history = TRUE) or one row from the "
+                "current draw; list() uses the training X. A key other than X "
+                "is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (SpikeSlabRJMCMC::*)(Rcpp::List, bool) const)
                     &SpikeSlabRJMCMC::predict_at_r,
@@ -1204,8 +1194,8 @@ int main() {
 
     // -------- Simulate standardized design + Gaussian noise -------------
     std::mt19937_64 sim_rng(20260621u);
-    std::normal_distribution<double> gen_x(0.0, 1.0);
-    std::normal_distribution<double> gen_e(0.0, sigma_true);
+    std::normal_distribution<double> gen_x(0.0, 1.0);          // N(mean 0, SD 1), SD not variance; E[X] = 0
+    std::normal_distribution<double> gen_e(0.0, sigma_true);   // N(mean 0, SD sigma_true), SD not variance; E[X] = 0
 
     arma::mat X(N, p);
     for (std::size_t i = 0; i < N; ++i)
@@ -1319,8 +1309,19 @@ PYBIND11_MODULE(SpikeSlabRJMCMC, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (SpikeSlabRJMCMC::*)())    &SpikeSlabRJMCMC::step, "Run one sweep.")
         .def("step", (void (SpikeSlabRJMCMC::*)(int)) &SpikeSlabRJMCMC::step, pybind11::arg("n_steps"))
-        .def("get_current",  &SpikeSlabRJMCMC::get_current)
-        .def("set_current",  &SpikeSlabRJMCMC::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(SpikeSlabRJMCMC)
+        .def("set_current",  &SpikeSlabRJMCMC::set_current, pybind11::arg("params"),
+             "set_current({...}): any subset, in any order, of the "
+             "parameters gamma (length p, 0/1; beta_j is set to 0 where "
+             "gamma_j = 0), beta (length p), sigma (> 0), tau (> 0) and pi "
+             "(in (0, 1)), and the DATA X (N x p, flattened column-major) "
+             "and y (length N). N is dynamic and X leads: X may be written "
+             "alone with a new N (which clears the history when "
+             "keep_history = TRUE), y afterwards with that N; step() "
+             "raises while the two differ. p is fixed at construction. "
+             "There are no read-only keys and no STRUCTURE arguments. Any "
+             "other key is ignored with one warning; every value is "
+             "checked before the first write.")
         .def("predict_at",
              &SpikeSlabRJMCMC::predict_at_py,
              pybind11::arg("new_data"),

@@ -8,7 +8,13 @@
 //    C1  set_current with an empty value for mu and for sigma throws and
 //        leaves get_current() unchanged (bit for bit);
 //    C2  set_current of mu = 2.5 and sigma = 1.5 is reported by
-//        get_current() (relative tolerance 1e-12).
+//        get_current() (relative tolerance 1e-12);
+//    C3  set_current of the DATA key y with another length: get_current(true)
+//        reports it, the history is cleared, and after step(3) predict_at({})
+//        returns y_rep with 3 rows of the new length;
+//    C4  a set_current key and a predict_at key that the model does not
+//        accept are ignored (no throw); the accepted key of the same
+//        set_current call is applied.
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -81,6 +87,34 @@ int main() {
             loaded = std::abs(v[i] - kv.second[i]) <= 1e-12 * std::max(1.0, std::abs(kv.second[i]));
     }
     check(loaded, "C2 the loaded values are reported by get_current()");
+
+    GaussianLocationScale m3(y, 11, true);
+    m3.step(4);
+    const arma::vec y2 = y.subvec(0, 29) + 1.0;
+    AI4BayesCode::state_map s3;
+    s3["y"] = y2;
+    m3.set_current(s3);
+    bool ok3 = same_bits(m3.get_current(true).at("y"), y2) &&
+               m3.get_history().at("mu").n_rows == 1;   // cleared: the current draw only
+    m3.step(3);
+    const arma::mat yr = m3.predict_at(AI4BayesCode::state_map{}).at("y_rep");
+    std::printf("C3 set_current(y of length 30): y_rep %u x %u\n",
+                static_cast<unsigned>(yr.n_rows), static_cast<unsigned>(yr.n_cols));
+    check(ok3 && yr.n_rows == 3 && yr.n_cols == 30,
+          "C3 y with a new length lands, clears the history and sizes y_rep");
+
+    AI4BayesCode::state_map s4;
+    s4["no_such_key"] = arma::vec{1.0};
+    s4["mu"] = arma::vec{0.5};
+    AI4BayesCode::state_map nd4;
+    nd4["x"] = arma::vec{1.0, 2.0, 3.0};
+    bool threw4 = false;
+    AI4BayesCode::history_map pr4;
+    try { m3.set_current(s4); pr4 = m3.predict_at(nd4, true); }
+    catch (const std::exception&) { threw4 = true; }
+    check(!threw4 && m3.get_current().at("mu")[0] == 0.5 && pr4.size() == 1 &&
+          pr4.count("y_rep") && pr4.at("y_rep").n_rows == 1 && pr4.at("y_rep").n_cols == 30,
+          "C4 unknown set_current / predict_at keys are ignored; mu of the same call is applied");
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

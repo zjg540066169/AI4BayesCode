@@ -13,13 +13,13 @@
  *  the conditional posterior on a positive scalar is exactly Gamma
  *  (shape, rate). Common cases:
  *
- *    - DP concentration α with α ~ Gamma(a, b) prior, under the
- *      TRUNCATED stick-breaking representation:
- *        p(α | V_1, ..., V_{T-1}) ~ Gamma(a + T - 1,
- *                                         b - Σ_{k=1}^{T-1} log(1 - V_k))
- *      (closed-form alternative to NUTS on log α; see
- *      examples/DPGaussianMixture.cpp for the NUTS path that this
- *      block can replace.)
+ *    - Poisson rate λ with λ ~ Gamma(a, b) prior:
+ *        p(λ | y_1, ..., y_n) ~ Gamma(a + Σ y_i, b + n)
+ *      NOT for the DP concentration α under truncated stick-breaking:
+ *      the draw conditional on stick_V, Gamma(a + T - 1,
+ *      b - Σ_{k=1}^{T-1} log(1 - V_k)), gave rank R-hat ~1.42; the BNP
+ *      examples use univariate_slice_sampling_block on the Antoniak
+ *      (k, n) marginal (examples/DPGaussianMixture.cpp).
  *
  *    - Precision λ in Normal-Gamma cluster prior (already handled
  *      vectorised across K clusters by normal_gamma_cluster_gibbs_block).
@@ -47,36 +47,23 @@
  *  carries a comment reaffirming the parameterisation explicitly.
  *  This is the most common silent-bug source in conjugate-Gibbs code.
  *
- *  USAGE (DP concentration α under truncated stick-breaking)
- *  ---------------------------------------------------------
+ *  USAGE (Poisson rate λ with a Gamma(a, b) prior)
+ *  -----------------------------------------------
  *     gamma_gibbs_block_config cfg;
- *     cfg.name          = "alpha";
+ *     cfg.name          = "lambda";
  *     cfg.initial_value = a_prior / b_prior;   // prior mean
  *     cfg.params_fn     = [](const block_context& ctx) -> gamma_params {
- *         const arma::vec& V = ctx.at("stick_V");
- *         const double a_pr  = ctx.at("a_alpha")[0];
- *         const double b_pr  = ctx.at("b_alpha")[0];
- *         const std::size_t T = V.n_elem;          // = K_trunc
- *         double Tsum = 0.0;
- *         for (std::size_t k = 0; k + 1 < T; ++k) {
- *             const double w = 1.0 - V[k];
- *             if (!(w > 0.0) || !std::isfinite(w))
- *                 // Conservative: pin to prior on a bad partition state.
- *                 return gamma_params{ a_pr, b_pr };
- *             Tsum += std::log(w);
- *         }
- *         // Posterior under truncated SBP:
- *         //   shape_n = a_prior + (T - 1)
- *         //   rate_n  = b_prior - Σ log(1 - V_k)        (note: -Σ log(1-V) > 0)
- *         return gamma_params{ a_pr + static_cast<double>(T - 1),
- *                              b_pr - Tsum };
+ *         const arma::vec& y = ctx.at("y");        // counts y_1, ..., y_n
+ *         const double a_pr  = ctx.at("a_lambda")[0];
+ *         const double b_pr  = ctx.at("b_lambda")[0];
+ *         // Posterior: shape_n = a_prior + Σ y_i, rate_n = b_prior + n;
+ *         //   E[λ] = shape_n / rate_n
+ *         return gamma_params{ a_pr + arma::accu(y),
+ *                              b_pr + static_cast<double>(y.n_elem) };
  *     };
  *     impl_->add_child(std::make_unique<gamma_gibbs_block>(std::move(cfg)));
  *
- *  This is a STATISTICALLY EQUIVALENT replacement for the
- *  alpha_natural_log_density + nuts_block path used in DPGaussianMixture.cpp.
- *  Speed difference is small (1-D NUTS is fast already), but the Gibbs
- *  draw is exact iid (no warmup / no autocorrelation on α).
+ *  The draw is exact given ctx: no warmup, no step size.
  *
  *  AI RULE COMPLIANCE
  *  ==================

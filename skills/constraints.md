@@ -30,7 +30,16 @@ description: |
 
 ## Usage pattern
 
-Every constraint provides three functions: `constrain`, `unconstrain`, `wrap`.
+Zero-parameter kinds provide `constrain(x)`, `unconstrain(x)` and
+`wrap(theta_unc, grad, inner)` (`real`: `wrap` only). Parameterised kinds take
+their parameters after `x` in `constrain` / `unconstrain` and after `grad` in
+`wrap` -- `lower_bounded`: `lo`; `upper_bounded`: `up`; `interval`: `lo, up`;
+`offset_multiplier`: `off, mult`; `stochastic_column`: `N` -- e.g.
+`constraints::interval::wrap(theta_unc, grad, lo, up, inner)`; set
+`cfg.constrain = constraints::<kind>::constrain_fn(<parameters>)` and
+`cfg.unconstrain = constraints::<kind>::unconstrain_fn(<parameters>)`
+(`stochastic_column` has neither: assign lambdas that call `constrain(x, N)` /
+`unconstrain(x, N)`).
 
 ```cpp
 // In nuts_block_config:

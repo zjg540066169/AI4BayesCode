@@ -57,6 +57,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -276,7 +277,10 @@ public:
 
   // Replace the live forest with one parsed from `s` (validated).  Throws
   // std::invalid_argument on any structural problem (mirrors the old
-  // Rcpp::stop checks 1-14).
+  // Rcpp::stop checks 1-14).  The trees are parsed and checked in a scratch
+  // forest and copied into the live forest only after every check passes,
+  // so a rejected snapshot leaves the forest, its split counts and the fit
+  // unchanged.
   void set_tree(const std::string& str) {
     if (str.empty())
       throw std::invalid_argument("bart_model::set_tree: input is empty");
@@ -291,10 +295,39 @@ public:
     const std::size_t T = (std::size_t)T_signed;
     const xinfo& xi = bm.getxinfo();
     const int depth_max = 50;
+    std::vector<tree> new_trees(T);
     for (std::size_t t = 0; t < T; ++t) {
       if (is.eof())
         throw std::invalid_argument("bart_model::set_tree: stream ended early");
-      tree& current = bm.gettree(t);
+      // The node list is checked before tree's operator>> builds the tree
+      // from it: for an empty list operator>> accesses element 0, it links
+      // node k through the pointer of node k / 2, which is null unless k / 2
+      // is listed before k, and a node with a left child and no right child
+      // makes getnodes() and ~tree() dereference the null right child.
+      const std::istream::pos_type tree_pos = is.tellg();
+      std::size_t nn = 0;
+      if (!(is >> nn))
+        throw std::invalid_argument("bart_model::set_tree: failed to parse a tree");
+      if (nn == 0)
+        throw std::invalid_argument("bart_model::set_tree: a tree has no nodes");
+      std::set<std::size_t> ids;
+      for (std::size_t i = 0; i < nn; ++i) {
+        node_info ni;
+        if (!(is >> ni.id >> ni.v >> ni.c >> ni.theta))
+          throw std::invalid_argument("bart_model::set_tree: failed to parse a tree");
+        if (i == 0 && ni.id != 1)
+          throw std::invalid_argument("bart_model::set_tree: first node id is not 1");
+        if (i > 0 && (ni.id == 0 || ids.count(ni.id) != 0))
+          throw std::invalid_argument("bart_model::set_tree: node id is 0 or repeated");
+        if (i > 0 && ids.count(ni.id / 2) == 0)
+          throw std::invalid_argument("bart_model::set_tree: parent of a node is not listed before it");
+        ids.insert(ni.id);
+      }
+      for (const std::size_t id : ids)
+        if (id > 1 && ids.count(id ^ 1) == 0)
+          throw std::invalid_argument("bart_model::set_tree: node has exactly one child");
+      is.seekg(tree_pos);
+      tree& current = new_trees[t];
       if (!(is >> current))
         throw std::invalid_argument("bart_model::set_tree: failed to parse a tree");
       std::string sep;
@@ -327,6 +360,7 @@ public:
     std::string trailing;
     if (is >> trailing)
       throw std::invalid_argument("bart_model::set_tree: unexpected trailing content");
+    for (std::size_t t = 0; t < T; ++t) bm.gettree(t) = new_trees[t];
     bm.recount_nv();   // split counts of the loaded forest
     bm.refresh_allfit();
   }

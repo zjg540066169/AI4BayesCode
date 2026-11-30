@@ -11,9 +11,9 @@
 //        throws and leaves the block's labels and the shared x unchanged;
 //    C3  set_current with a valid x and beta < 0 throws and leaves x
 //        unchanged;
-//    C4  the error for an x entry outside 0..Q-1 after rounding is
-//        std::invalid_argument, the exception of
-//        ising_cluster_block::set_current.
+//    C4  the error for an x entry outside 0..Q-1 after rounding is raised
+//        by ai4b::stop (std::runtime_error under the standalone backend) and
+//        names the entry of x.
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -95,11 +95,15 @@ int main() {
     check(t2 && c3, "C3 a set_current that fails on beta leaves x unchanged");
 
     {
-        bool invalid_argument = false;
+        bool runtime_error = false, names_x = false;
         try { m.set_current(b1); }
-        catch (const std::invalid_argument&) { invalid_argument = true; }
+        catch (const std::runtime_error& e) {
+            runtime_error = true;
+            names_x = std::string(e.what()).find("x[") != std::string::npos;
+        }
         catch (const std::exception&) {}
-        check(invalid_argument, "C4 an x entry outside 0..Q-1 throws std::invalid_argument");
+        check(runtime_error && names_x,
+              "C4 an x entry outside 0..Q-1 raises ai4b::stop (std::runtime_error) naming x");
     }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

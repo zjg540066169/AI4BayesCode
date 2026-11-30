@@ -25,7 +25,8 @@
 //        untouched twin); no change for the current node sequence
 //    W5  a non-empty initial_order is an error that points to
 //        set_current(list(order = ..., order_party = ...))
-//    W6  invalid input is an error and leaves the state unchanged
+//    W6  invalid input is an error and leaves the state unchanged; the
+//        read-only key log_score alone is no error and changes nothing
 //    W7  get_history(): "order" is 1-based, as in get_current(): with
 //        keep_history, the keys are order and order_log_score (as in
 //        1.1.2), row t of order equals get_current()$order after sweep t
@@ -428,13 +429,16 @@ void W6_invalid_input() {
     arma::vec out = ord; out[0] = n + 1.0;
     p.clear(); p["order"] = out; p["order_party"] = arma::vec{n};
     expect_error(p);                                            // node out of range
-    p.clear(); p["order"] = ord; p["order_party"] = arma::vec{n};
-    p["log_score"] = arma::vec{0.0};
-    expect_error(p);                                            // derived key
     check(errors == cases && changed == 0,
           "W6 invalid (order, order_party) input: an error, state unchanged",
           "errors = " + std::to_string(errors) + " of " + std::to_string(cases)
           + ", changed = " + std::to_string(changed));
+    // log_score is a read-only key of get_current(): alone, no error and no
+    // change.
+    p.clear(); p["log_score"] = arma::vec{0.0};
+    const std::string e_ro = error_of([&] { m->set_current(p); });
+    check(e_ro.empty() && same_current(m->get_current(), before),
+          "W6 log_score alone (read-only): no error, state unchanged", e_ro);
     // max_parents = 0: every partition with two or more elements has
     // log-score -inf.
     auto z = make_model(13, 0), z_twin = make_model(13, 0);

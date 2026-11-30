@@ -83,8 +83,11 @@ cfg.log_lik = [data](const arma::vec& x, const block_context& ctx) -> double {
 cfg.sum_to_zero  = true;               // for ICAR-style improper priors
 cfg.initial_x    = arma::vec(N, arma::fill::zeros);
 
-// Typical composite: pair with one or more nuts_block for hyperparameters
-// (location intercept on the real line, log-precision on the positive line).
+// Typical composite: pair with one joint_nuts_block over the hyperparameters
+// (location intercept REAL, precision kappa POSITIVE). Its log-density must
+// include log p(x | kappa) = 0.5 rank(Q_base) log kappa - 0.5 kappa x'Q_base x
+// and list x in its dependencies; the elliptical step accepts on log_lik
+// alone, so no other block contains this term.
 ```
 
 **Reference templates:** TBD (v1.3 roadmap). Until shipped, use the

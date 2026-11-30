@@ -101,8 +101,7 @@ phase loads exactly ONE `block_design_skills/<phase>.md` module on entry.
  is never selected). Run the **ADVISORY** "do we even need a new block?"
  novelty/benchmark info (enabling, never blocking),
  then **classify target geometry** + the sampler-correctness gate
- (the custom-block Exception taxonomy =
- `codegen_priors Sec.2b` Exception 4 / Check #17). Geometry violations
+ (the Check #17 ban on inline distribution samplers). Geometry violations
  pass every runtime diagnostic silently -- they are caught HERE or never.
  Phase ENDS with a **mandatory structured confirm gate** (env ask mechanism -- `AskUserQuestion` in Claude Code, markdown labeled-option fallback elsewhere) on
  the captured spec -- a HARD STOP: present the spec, then confirm; NO DESIGN
@@ -261,7 +260,8 @@ each module -- they live in `start.md` Sec.0 and are inherited here:
  chat -- clearly set off in a `>` blockquote / fenced code block / **bold** so it is easy to
  read -- THEN fire the structured ask (env mechanism: `AskUserQuestion` in Claude Code, markdown fallback elsewhere) with SHORT options (`Use it (default) / Refine -- tell me
  the change / Other`). Do NOT cram the full artifact into an option's description (it renders
- as small grey text that is hard to read). The option names the CHOICE; the chat body carries
+ as small grey text that is hard to read). Which text counts as the chat body: `start.md` Sec.0
+ "Shown = reply text". The option names the CHOICE; the chat body carries
  the CONTENT to review.
 
 - **INTERACTION FEEDBACK -- keep the user oriented, never a black box.** At
@@ -300,7 +300,9 @@ each module -- they live in `start.md` Sec.0 and are inherited here:
  **no "Check #11.7"**; the dense metric is **diagnostic-driven
  escalation** (start diagonal, measure, escalate -- NOT a dimension
  threshold); a **CENTERED scale-governed effect is a hard Check #24(a)
- FAIL** (non-centered reparam mandatory, no centered+dense escape hatch);
+ FAIL** unless the 20 lines above the code that declares that level contain
+ a `// Sampling note: <reason>` line stating the data property
+ (non-centered reparam the default, no centered+dense escape hatch);
  **`use_three_phase_warmup` defaults false**. Do not re-introduce a
  cleared contradiction.
 
@@ -326,8 +328,8 @@ it `Depends:` on). That is WHY vendored code goes in the block's own folder, not
  vendor/<lib>/ # OPTIONAL pinned third-party source + its LICENSE -- travels WITH the bundle
 ```
 
-It is **inside** the AI4BayesCode tree (developing a block IS system
-development) but in its own subdir, separate from vetted core `include/`.
+It is in the USER's project (`./blocks_local/`, resolved against the
+working directory), in its own subdir, separate from vetted core `include/`.
 The core->package sync does NOT package `blocks_local/` into `inst/` (MVP):
 local is a development area; "shipping a block" is the FUTURE registry
 path (`contrib.md`).
@@ -362,6 +364,7 @@ needs -- cite via "system_design Sec.N", resolves through
 | per-family conventions + the metric (diagonal/dense) + warmup decision | `families.md` | Sec.13 |
 | new-block 7-step lifecycle + pre-merge checklist + anti-patterns | `lifecycle.md` | Sec.14-Sec.17 |
 | VI architectural extension | `vi.md` | Sec.18 |
+| wrapper member-function contract (what validator R1 checks) | `skills/stateful_interface.md` | -- |
 
 ---
 

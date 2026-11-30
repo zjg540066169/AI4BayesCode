@@ -14,15 +14,17 @@
 //  The values are recomputed with loops in this test (relative tolerance
 //  1e-12). Centred: the mean of (y_rep - mu_fixed - u[g]) / sigma lies
 //  within 5 / sqrt(N) of 0.
-//  predict_at(new_data) with g_idx (0-based):
-//    C4  a negative, non-integer or NaN entry, a length other than the rows
-//        of X, or (without X) other than N throws; g_idx of length N without
-//        X, and entries >= G with X, are accepted;
-//    C5  history mode with entries >= G: y_rep of draw d equals
+//  predict_at(new_data) with g_idx_1based (1-based; below, g = label - 1):
+//    C4  an entry below 1, a non-integer or NaN entry, a length other than
+//        the rows of X, or (without X) other than N throws; g_idx_1based of
+//        length N without X, and labels > G with X, are accepted;
+//    C5  history mode with labels > G: y_rep of draw d equals
 //        alpha_d + X beta_d + u + sigma_d * e bit for bit, where u =
 //        tau_d * z_u_d[g] for g < G and, for g >= G, u = tau_d * z drawn at
 //        the first row of g in draw d and reused for its later rows; z and e
-//        come from an engine seeded as predict_rng_, in row order;
+//        come from an engine seeded as predict_rng_, in row order, through a
+//        new N(0, 1) distribution object per draw (one impl_->predict_at
+//        call of the y_rep refresher per draw);
 //    C6  the single-draw path follows the same rule at the current state
 //        (mu_fixed + u + sigma * e, u = tau * z once per new group).
 // ============================================================================
@@ -103,11 +105,11 @@ double derived_error(const HierarchicalLM_joint& m) {
 double yrep_z(const HierarchicalLM_joint& m) {
     const arma::mat yr = m.predict_at(AI4BayesCode::state_map{}).at("y_rep");
     const arma::vec mu = mu_ref(m), u = u_ref(m);
-    const arma::vec& g = data_of(m).get("g_idx");
+    const arma::vec& g = data_of(m).get("g_idx_1based");   // 1-based
     const double sigma = data_of(m).get("sigma")[0];
     double s = 0.0;
     for (std::size_t n = 0; n < mu.n_elem; ++n)
-        s += (yr[n] - mu[n] - u[static_cast<std::size_t>(g[n])]) / sigma;
+        s += (yr[n] - mu[n] - u[static_cast<std::size_t>(g[n]) - 1]) / sigma;
     return s / std::sqrt(static_cast<double>(mu.n_elem));
 }
 
@@ -162,11 +164,12 @@ int main() {
     const std::uint64_t pred_xor = 0x9E3779B97F4A7C15ULL;   // predict_rng_ seed
     const arma::mat X5 = X.rows(0, 4);
     const arma::vec Xf5 = arma::vectorise(X5);
+    // g5: the 0-based groups of the five rows; predict_at takes g5 + 1.
     const arma::vec g5{0.0, static_cast<double>(G), static_cast<double>(G + 1),
                        static_cast<double>(G), 3.0};
     AI4BayesCode::state_map nd5;
     nd5["X"] = Xf5;
-    nd5["g_idx"] = g5;
+    nd5["g_idx_1based"] = g5 + 1.0;
 
     // C4
     {
@@ -182,20 +185,20 @@ int main() {
         auto with_X = [&](const arma::vec& g) {
             AI4BayesCode::state_map nd;
             nd["X"] = arma::vectorise(X.rows(0, 2));
-            nd["g_idx"] = g;
+            nd["g_idx_1based"] = g;
             return nd;
         };
         AI4BayesCode::state_map short_no_X, full_no_X;
-        short_no_X["g_idx"] = arma::vec{0.0, 1.0, 2.0};
-        full_no_X["g_idx"] = gidx - 1.0;
-        const bool rejects = throws(with_X(arma::vec{0.0, -1.0, 2.0})) &&
-                             throws(with_X(arma::vec{0.0, 1.5, 2.0})) &&
-                             throws(with_X(arma::vec{0.0, NAN, 2.0})) &&
-                             throws(with_X(arma::vec{0.0, 1.0})) && throws(short_no_X);
+        short_no_X["g_idx_1based"] = arma::vec{1.0, 2.0, 3.0};
+        full_no_X["g_idx_1based"] = gidx;
+        const bool rejects = throws(with_X(arma::vec{1.0, 0.0, 3.0})) &&
+                             throws(with_X(arma::vec{1.0, 2.5, 3.0})) &&
+                             throws(with_X(arma::vec{1.0, NAN, 3.0})) &&
+                             throws(with_X(arma::vec{1.0, 2.0})) && throws(short_no_X);
         const bool accepts = !throws(full_no_X) && !throws(nd5);
         check(rejects && accepts,
-              "C4 g_idx: negative, non-integer, NaN and wrong lengths throw; N entries "
-              "without X and entries >= G are accepted");
+              "C4 g_idx_1based: entries below 1, non-integer, NaN and wrong lengths "
+              "throw; N entries without X and labels > G are accepted");
     }
 
     // C5: history mode, groups >= G.
@@ -212,9 +215,11 @@ int main() {
         const arma::mat& YR = P.at("y_rep");
         bool bits = YR.n_rows == A.n_rows && YR.n_cols == 5 && A.n_rows == 12;
         std::mt19937_64 r(static_cast<std::uint64_t>(21) ^ pred_xor);
-        std::normal_distribution<double> z01(0.0, 1.0);
         std::unordered_map<std::size_t, double> u_new;
         for (std::size_t d = 0; bits && d < A.n_rows; ++d) {
+            // A new distribution object per draw: the y_rep refresher builds
+            // one in each impl_->predict_at call.
+            std::normal_distribution<double> z01(0.0, 1.0);
             u_new.clear();
             for (std::size_t i = 0; i < 5; ++i) {
                 double xb = 0.0;
@@ -234,7 +239,7 @@ int main() {
                 bits = bits && std::memcmp(&yr, &out, sizeof(double)) == 0;
             }
         }
-        std::printf("C5 history predict_at with g_idx = {0, G, G+1, G, 3}: %u x %u, replay %s\n",
+        std::printf("C5 history predict_at with g_idx_1based = {1, G+1, G+2, G+1, 4}: %u x %u, replay %s\n",
                     static_cast<unsigned>(YR.n_rows), static_cast<unsigned>(YR.n_cols),
                     bits ? "bit-identical" : "DIFFERS");
         check(bits, "C5 history mode draws u ~ N(0, tau_d^2) once per new group and draw");
@@ -267,7 +272,7 @@ int main() {
             const double out = YR(0, i);
             bits = bits && std::memcmp(&yr, &out, sizeof(double)) == 0;
         }
-        std::printf("C6 single-draw predict_at with g_idx = {0, G, G+1, G, 3}: replay %s\n",
+        std::printf("C6 single-draw predict_at with g_idx_1based = {1, G+1, G+2, G+1, 4}: replay %s\n",
                     bits ? "bit-identical" : "DIFFERS");
         check(bits, "C6 the single-draw path draws u ~ N(0, tau^2) once per new group");
     }

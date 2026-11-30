@@ -149,6 +149,33 @@ inline void warn_ignored_predict_keys(const std::string& where, const Map& new_d
 }
 
 // ----------------------------------------------------------------------------
+// warn_ignored_set_current_keys(): for a set_current that ignores the keys it
+// does not accept (1.1.3 ignored them without a message): one warning naming
+// each ignored key and listing the accepted keys (parameters, data keys and
+// the read-only keys of get_current()). The ignored keys change nothing.
+// ----------------------------------------------------------------------------
+template <class Map>
+inline void warn_ignored_set_current_keys(const std::string& where, const Map& params,
+                                          std::vector<std::string> accepted) {
+    std::vector<std::string> ignored;
+    for (const auto& kv : params)
+        if (std::find(accepted.begin(), accepted.end(), kv.first) == accepted.end())
+            ignored.push_back(kv.first);
+    if (ignored.empty()) return;
+    std::sort(ignored.begin(), ignored.end());
+    std::sort(accepted.begin(), accepted.end());
+    accepted.erase(std::unique(accepted.begin(), accepted.end()), accepted.end());
+    auto quoted = [](const std::vector<std::string>& v) {
+        if (v.empty()) return std::string("none");
+        std::string out;
+        for (std::size_t j = 0; j < v.size(); ++j) out += (j ? ", '" : "'") + v[j] + "'";
+        return out;
+    };
+    warning(where + ": ignored key(s) " + quoted(ignored) +
+            ", which set_current does not accept. Accepted keys: " + quoted(accepted) + ".");
+}
+
+// ----------------------------------------------------------------------------
 // lgammafn(): log-gamma. R::lgammafn(x) == std::lgamma(x) for x > 0.
 // ----------------------------------------------------------------------------
 inline double lgammafn(double x) { return std::lgamma(x); }

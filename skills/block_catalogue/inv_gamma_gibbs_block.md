@@ -2,14 +2,17 @@
 
 **Reference example:** NONE shipped, and none planned -- this block is
 intentionally library-only because it is DISCOURAGED as default (see
-below). The preferred pattern for scale parameters is Jeffreys on
-`nuts_block` with inline k=0 half-Normal(0,1) fallback; see
+below). The preferred pattern for an observation-noise scale (a
+group-level scale takes half-Normal(0, A), `codegen_priors.md` Sec.2a)
+is Jeffreys on
+`univariate_slice_sampling_block` with inline k=0 half-Normal(0,1) fallback; see
 `examples/SpikeSlabRJMCMC.cpp` tau block for the reference template.
 
 WARNING **STRONGLY DISCOURAGED AS DEFAULT.** See `codegen_priors.md` Sec.2a "Variance
 / scale parameter prior discipline (Gelman 2006)": the default prior
-for variance/scale is Jeffreys `p(sigma) prop.to 1/sigma` implemented via
-`nuts_block` + `constraints::positive::wrap`, NOT InverseGamma.
+for an observation-noise variance/scale is Jeffreys `p(sigma) prop.to 1/sigma`
+(half-Normal for a group-level scale) implemented via
+`univariate_slice_sampling_block` + `constraints::positive::wrap`, NOT InverseGamma.
 `Gamma(epsilon, epsilon)` as "noninformative" is the specific prior Gelman 2006
 Bayesian Analysis 1(3):515-533 refuted.
 
@@ -25,12 +28,12 @@ inline per Check #16):
   is deliberately informative to resolve an identifiability issue).
 
 **If you are tempted to use this block, first reconsider whether your
-goal is actually better served by `nuts_block` with Jeffreys
+goal is actually better served by `univariate_slice_sampling_block` with Jeffreys
 `p(sigma) prop.to 1/sigma` on the natural scale.** Most of the time, yes.
 The pattern in `examples/SpikeSlabRJMCMC.cpp` is the canonical
 template:
-- sigma: `nuts_block` with Jeffreys prior
-- tau  : `nuts_block` with Jeffreys prior + k=0 fallback to
+- sigma: `univariate_slice_sampling_block` with Jeffreys prior
+- tau  : `univariate_slice_sampling_block` with Jeffreys prior + k=0 fallback to
   half-Normal(0, 1) pin (inside the natural-scale log-density)
 under the Ishwaran & Rao 2005 sigma-scaled slab
 (`beta_j | gamma_j=1, sigma, tau ~ N(0, sigma^2 tau^2)`).
@@ -54,8 +57,9 @@ cfg.params_fn     = [N](const block_context& ctx) {
 };
 ```
 
-**Parameterization:** shape-RATE. To sample, the block draws
-g ~ Gamma(shape, 1/rate) internally and inverts.
+**Parameterization:** the `rate` field is the IG SCALE of the
+`codegen_priors.md` parameterization table (pdf ~ x^(-shape-1)
+exp(-rate/x), E = rate/(shape-1)); a user rate r enters as 1/r.
 
 **When to use:** any scalar with a closed-form InverseGamma
 conditional -- sigma^2 in Gaussian regression, tau^2 in a slab prior,

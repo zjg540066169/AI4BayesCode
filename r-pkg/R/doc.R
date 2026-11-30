@@ -139,14 +139,20 @@
     # `readapt_NUTS`, the two overloaded methods every sampler has, were the
     # exact two missing from the returned $methods while the printed card
     # listed them. Match up to the optional trailing docstring instead.
-    m <- gregexpr('\\.method\\(\\s*"([^"]+)"\\s*,[^;]*?(?:,\\s*"((?:[^"\\\\]|\\\\.)*)")?\\s*\\)',
+    # The docstring may be written as adjacent C++ string literals
+    # ("a" "b" spread over lines), which the compiler joins; they are matched
+    # as one run and joined below.
+    m <- gregexpr('\\.method\\(\\s*"([^"]+)"\\s*,[^;]*?(?:,\\s*(?:"(?:[^"\\\\]|\\\\.)*"\\s*)+)?\\s*\\)',
                   src, perl = TRUE)
     hits <- regmatches(src, m)[[1]]
     out <- list()
     for (h in hits) {
         nm  <- sub('.*\\.method\\(\\s*"([^"]+)".*', "\\1", h)
-        doc <- if (grepl(',\\s*"', sub('^[^,]*,[^,]*', "", h)))
-                   sub('.*,\\s*"((?:[^"\\\\]|\\\\.)*)".*', "\\1", h) else ""
+        run <- regmatches(h, regexec(',\\s*((?:"(?:[^"\\\\]|\\\\.)*"\\s*)+)\\)$', h, perl = TRUE))[[1]]
+        doc <- if (length(run) == 2L && grepl(',\\s*"', sub('^[^,]*,[^,]*', "", h))) {
+            lits <- regmatches(run[2L], gregexpr('"(?:[^"\\\\]|\\\\.)*"', run[2L], perl = TRUE))[[1]]
+            paste(substr(lits, 2L, nchar(lits) - 1L), collapse = "")
+        } else ""
         out[[nm]] <- gsub('\\\\"', '"', doc)
     }
     out
@@ -202,9 +208,9 @@
 # Friendly fallback descriptions for the canonical interface methods.
 .ai4b_canonical_methods <- list(
     step         = "step(n_steps)            advance the sampler n_steps iterations",
-    get_current  = "get_current()            current draw of each parameter -> named list",
-    set_current  = "set_current(params)      set the current draw (named list)",
-    predict_at   = "predict_at(new_data)     posterior prediction at new_data",
+    get_current  = "get_current()            current draw of each parameter -> named list; get_current(TRUE) also returns the data keys",
+    set_current  = "set_current(params)      set the current draw (named list); a key it does not accept is ignored with a warning",
+    predict_at   = "predict_at(new_data)     posterior prediction at new_data; an undeclared key is ignored with a warning",
     get_dag      = "get_dag()                model DAG (feed to ai4bayescode_plot_dag)",
     get_history  = "get_history()            draws since construction or the last clear_history() (needs keep_history=TRUE)",
     clear_history = "clear_history()          discard the stored draws; the current state and tuning are kept",
@@ -218,7 +224,8 @@
 # names do not appear as .method("...") in a model's source.
 .ai4b_macro_methods <- list(
     AI4BAYESCODE_BIND_KERNEL_CONTROL = c("freeze", "unfreeze", "get_frozen", "clear_history"),
-    AI4BAYESCODE_BIND_READAPT_NUTS   = "readapt_NUTS"
+    AI4BAYESCODE_BIND_READAPT_NUTS   = "readapt_NUTS",
+    AI4BAYESCODE_BIND_GET_CURRENT    = "get_current"
 )
 
 #' Print a usage card for an AI4BayesCode sampler

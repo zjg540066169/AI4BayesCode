@@ -53,23 +53,11 @@ import numpy as np
 # predict_at keys that differ from the declared data inputs or from the
 # constructor argument names. Each entry maps the constructor arguments
 # (v(name) returns the value passed for that C++ parameter) to new data.
-NEWDATA = {
-    # Declared inputs y0 = (S0, I0, R0) and t_obs.
-    "ODE_SIR": lambda v: {"y0": [v("S0"), v("I0"), v("R0")], "t_obs": v("t_obs")},
-    # predict_at takes a 0-based g_idx; the constructor takes g_idx_1based.
-    "HierarchicalLM_joint": lambda v: {"X": v("X"),
-                                       "g_idx": np.asarray(v("g_idx_1based")) - 1},
-    "HierarchicalLM_MultivariateRE": lambda v: {"X": v("X"), "group_idx": v("group")},
-    # No declared data inputs; predict_at evaluates S(t) at query times t
-    # (and frailty group g, 0-based).
-    "PehSurvival": lambda v: {"t": v("t")},
-    "PehSharedFrailty": lambda v: {"t": v("t"), "g": 0.0},
-}
+# Empty: every shipped example declares its data inputs under the
+# constructor argument names.
+NEWDATA: dict = {}
 # Examples whose (c) is skipped although data inputs are declared.
-NEWDATA_SKIP = {
-    "HSGPRegression": "data input 'phi' is the basis matrix the constructor "
-                      "computes from x; no constructor argument holds it",
-}
+NEWDATA_SKIP: dict = {}
 
 ALL_CHECKS = ("build", "a", "b", "c", "d", "a_kt", "b_kt", "d_kt")
 

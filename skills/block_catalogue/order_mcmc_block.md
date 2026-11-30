@@ -91,11 +91,12 @@ BiDAG 1.00000). **Outcome (A): our code converges to the same
 target as the reference.**
 
 **Reference template:** `examples/OrderMCMCBN.cpp` -- Tier A R
-wrapper (`new(OrderMCMCBN, D, cardinalities, structure_prior,
+wrapper (`new(OrderMCMCBN, data, cardinalities, structure_prior,
 bdeu_alpha, max_parents, candidate_top_C, family_cache_F,
 gamma_prune_nats, prob_adjacent_swap, initial_order, rng_seed,
 keep_history)` -- `structure_prior` is the 3rd argument and is
-REQUIRED: `"uniform"` or `"fk_eq2"`)
+REQUIRED: `"uniform"` or `"fk_eq2"`; `initial_order` must be empty,
+`numeric(0)`)
 with the core-6 R state contract (step / get_current /
 set_current / predict_at / get_dag / get_history) plus the kernel-control
 category (freeze / unfreeze / get_frozen / clear_history) per interface.md Sec.1.
@@ -122,7 +123,7 @@ category (freeze / unfreeze / get_frozen / clear_history) per interface.md Sec.1
   (Markov-equivalent DAGs receive different prior weights). The
   algorithm faithfully recovers the **skeleton** (7 / 7 vs
   bnlearn on ASIA) but may flip directions within an equivalence
-  class. Fix: set `cfg.method = method_t::partition` (Kuipers-Moffa
+  class. Fix: set `cfg.method = order_mcmc_block_config::method_t::partition` (Kuipers-Moffa
   2017 partition MCMC, SHIPPED) -- it samples over labelled partitions
   and removes this bias.
 
@@ -172,7 +173,7 @@ cfg.initial_order     = arma::uvec();  // method = order: empty = random,
 cfg.init_rng_seed     = 42;
 ```
 
-**Block state and loaders.** `cfg.method = method_t::partition` (the
+**Block state and loaders.** `cfg.method = order_mcmc_block_config::method_t::partition` (the
 default): the state is a labelled partition. `current()` / the `<name>`
 output is its node sequence, element 0 first (a node's parents lie in later
 elements, so children come before parents and the reversed sequence lists
@@ -186,7 +187,7 @@ equals `current()` on a partition with two or more elements, or on the
 one-element partition when n = 1 (the element sizes are those of the
 current partition), and throws `std::invalid_argument` otherwise, also,
 for n >= 2, whenever the current partition is the one-element partition.
-`cfg.method = method_t::order`: the state is an order, `set_current(v)`
+`cfg.method = order_mcmc_block_config::method_t::order`: the state is an order, `set_current(v)`
 loads it, and `<name>_log_score` is log P(D | order).
 
 **Block history.** With `keep_history`, each `step()` and each held sweep
@@ -220,7 +221,7 @@ T x n*n matrix of doubles on each call (n = 20, T = 40000: 128 MB).
   same posterior.
 
 **Six-method R contract** (Tier A `OrderMCMCBN`, which runs the default
-partition method):
+partition method; key rules: `skills/stateful_interface.md`):
 - `step(M)` -- M sweeps (one partition-MCMC move each).
 - `get_current()` -- `list(order = partition node sequence (1-based,
   element 0 first: children before parents, so rev(order) lists parents
@@ -231,9 +232,15 @@ partition method):
   alone loads nothing: it is accepted only when it equals the current
   node sequence of a partition with two or more elements, and is an
   error otherwise (always on a new model). Derived `sampled_DAG` /
-  `log_score` are read-only (rejected on input).
-- `initial_order` must be `numeric(0)`; a non-empty value is an error
-  that points to `set_current(list(order = ..., order_party = ...))`.
+  `log_score` are read-only: accepted, with no state change and no
+  warning, so `set_current(get_current())` round-trips.
+- DATA: `data` (N x n, flattened column-major) is accepted by
+  `set_current` and returned by `get_current(TRUE)`; the STRUCTURE
+  arguments `cardinalities` and `structure_prior` are fixed at
+  construction (`set_current` ignores them with one warning; validator
+  R1 set_current (1)-(4)).
+- The chain starts from the one-element partition;
+  `set_current(list(order = ..., order_party = ...))` loads another one.
 - `freeze()` / `unfreeze()` accept `"order_party"` as a name of the
   `"order"` block, so `ai4bayescode_new_frozen(OrderMCMCBN, ..., fixed =
   list(order = ..., order_party = ...))` (Python: `new_frozen(...,

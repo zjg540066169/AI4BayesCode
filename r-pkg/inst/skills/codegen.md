@@ -38,8 +38,11 @@ per session.
   block-selection / Gibbs discipline / discrete-variable decision
   tree content right now.
 - `codegen_cpp.md` -- load only when entering the C++ emission step
-  (Sec.4 workflow, step 8).
+  (Sec.4 workflow, step 5).
   Skip until then.
+- `stateful_interface.md` -- load with `codegen_cpp.md`, and read it
+  immediately before writing the wrapper class (Sec.4 workflow, step 9);
+  it is the member-function contract that the validator's R1 checks.
 - `codegen_r_runner.md` -- load only when emitting the R runner file
   (AFTER the `.cpp` is written).
 - `block_catalogue/index.md`, `validator.md`, `system_design.md`,
@@ -64,6 +67,7 @@ runtime (see `start.md` Sec.0 "Concrete mechanism per environment"):
 
 - **In Claude Code** -- `AskUserQuestion` is the ONLY way: no markdown option
   bullets, no numbered lists, no "(a) / (b) / (c)" prose, no yes/no in chat.
+  Review content still goes in reply text above the call (`start.md` Sec.0 "Shown = reply text").
 - **In any environment WITHOUT a structured-question tool** (Codex Default mode,
   Gemini CLI, plain ChatGPT, generic chat UIs) -- use the markdown labeled-option
   fallback from `start.md` Sec.0; the user replies with the option letter. NEVER
@@ -103,7 +107,7 @@ environment: same invariants, <=4 questions per batch, with an explicit
 
 ---
 
-## 0b. Math rendering -- display blocks + plain ASCII, NEVER Unicode or inline `$...$`
+## 0b. Math rendering -- display blocks + ASCII input, NEVER inline `$...$`
 
 **The ASCII constraint is on INPUT, not on output. This is not a style
 preference -- it is physically what the user can type.** The audience is
@@ -212,6 +216,8 @@ $$
 **HARD STOP -- confirm the model FIRST.** Do NOT ask ANY upfront question below (#1-#8) -- not even
 the model-independent backend / folder / class / path -- until the user confirms the model.
 Printing the block and continuing is NOT the gate; you MUST fire the structured ask and WAIT.
+Firing the ask without the printed block is not the gate either: at every firing, including after
+(b), the `$$` block is reply text above the call (`start.md` Sec.0 "Shown = reply text").
 (Why first: don't make the user answer config questions before you've shown you even read their
 model right.) Prior *completion* (filling `(prior: to be chosen)`) and the full-spec sign-off come
 later, at Sec.2 and Sec.3. **Once the model is confirmed**, ask the upfront questions:
@@ -227,8 +233,9 @@ later, at Sec.2 and Sec.3. **Once the model is confirmed**, ask the upfront ques
    > Your sampler will be able to run from R, Python, and C++ either way. Which
    > language would you like the ready-to-run example written in?
    > - R (default) -- a short .R script that runs the sampler and shows diagnostics.
-   > - Python -- the same as a .py script (needs Python >= 3.11 and pybind11 >= 2.13;
-   >   on Windows also Rtools or MSYS2 for the compiler).
+   > - Python -- the same as a .py script (needs Python >= 3.11 and pybind11 >= 2.13,
+   >   and R with the AI4BayesCode R package for the checks; on Windows also Rtools
+   >   or MSYS2 for the compiler).
    > - Both R and Python -- an example in each.
    > - C++ only -- just the .cpp file and its built-in demo; no R or Python script.
 
@@ -492,7 +499,9 @@ these rounds (proceed? / more changes?) MUST carry a standing option:
 > **(c) Show me the current model summary (formulas + DAG + table)**
 
 so the user can always pull the confirmation display back up;
-choosing it re-renders the summary and re-fires the gate.
+choosing it re-renders the summary and re-fires the gate. After that choice the reply starts
+with (a) formulas, (b) DAG and (c) table in full, then the question (`start.md` Sec.0
+"Shown = reply text").
 
 ### Ship the runtime validation code? (ask in this same pre-generation round)
 
@@ -529,7 +538,9 @@ and the Sec.6b autodiff-verify file). A future codegen agent that reads
 "default: no validation" as "do not validate" has broken the
 system's core guarantee.
 
-Deliverable on PASS:
+Deliverable on PASS (in both cases the delivery reply shows the
+validation results table, `start.md` Sec.0 "The delivery reply shows the
+validation results"):
 - **No (default):** the production `<ClassName>.cpp` (which already
   contains zero validation code) **plus a clean usage example**
   `example_<ClassName>.R` / `.py`.
@@ -552,7 +563,7 @@ Deliverable on PASS:
   is DELETED on PASS (same rule as the smoke test). It is never copied
   into the delivered example.
 - **Yes:** ship the full `run_<ClassName>.R` Layer-3 runner
-  (the `codegen_r_runner.md` template) as today.
+  (the `codegen_r_runner.md` template) as today (not for the C++-only backend).
 
 **RUNNER DIAGNOSIS GATE (hard -- applies to BOTH deliverables).**
 Codegen LLMs reliably write their OWN `run_chain` (a `clear_history()` /
@@ -596,8 +607,8 @@ from `rhat_summary`, and summaries + plots from the shipped
 reimplementation, never a generated factory or chain driver.
 Do NOT deliver until all four greps agree.
 
-On FAIL within `max_attempts`: stop-and-report (per "Generation
-attempt budget" above) -- do NOT silently ship the usage example.
+When attempt N (= `max_attempts`) still FAILs: stop-and-report (per
+Sec.1 #8) -- do NOT silently ship the usage example.
 The minimal-example deliverable is produced ONLY on a validator
 PASS. Treat silence / no answer as the default (No / minimal
 example). Orthogonal to `max_attempts` (that caps attempts; this
@@ -743,7 +754,9 @@ don't re-derive it here -- this gate confirms the COMPLETE spec now that priors 
 (with the DAG + summary table). If priors were already complete (no Sec.2 elicitation ran), this is
 simply the next gate after Step 0; if priors were just elicited in Sec.2, focus the user on the
 priors + wiring
-added since the Sec.1 confirm. After presenting all three, ask the user:
+added since the Sec.1 confirm. Present the three parts as reply text (`start.md` Sec.0 "Shown =
+reply text"): before the question, check that (a) the `$$` formulas, (b) the DAG and (c) the
+table are all in the reply, and write any missing part first. After presenting all three, ask the user:
 
 > "Does this match your intended model? If anything is wrong -- priors,
 > likelihood, parameter constraints, dependencies, or the sampling plan
@@ -892,6 +905,9 @@ to mean-field and warn.
 
 #### Step 3: Assignment confirmation
 
+Write the assignment list below as reply text first; the `AskUserQuestion` call carries only the
+question and the two options (`start.md` Sec.0 "Shown = reply text").
+
 **`AskUserQuestion` (REQUIRED):**
 
 > "VI block assignment (codegen recommendation):
@@ -1028,7 +1044,8 @@ the structured picker UI. Three firm rules:
     inclusion indicator; pure continuous prior with heavy tails plus
     a spike near zero. Use when the user actually wants shrinkage
     without exact zeros or per-coefficient inclusion probabilities.
-    See `examples/ARDLasso.cpp` and the horseshoe variant.
+    Write it as one `joint_nuts_block` with the non-centred Form G recipe
+    (`joint_nuts_failure.md`); `examples/ARDLasso.cpp` is legacy, not a template.
   Never silently pick one -- every spike-and-slab generation must
   resolve this question via `AskUserQuestion` first.
 - (Add future optional-mode triggers here as the block catalogue
@@ -1037,6 +1054,9 @@ the structured picker UI. Three firm rules:
    applies to every new flag, and the same "use `AskUserQuestion`,
    never an inline bullet list" rule applies to every new
    clarifying question.)
+
+If an answer here or in the VI sub-flow changes a prior or the block plan,
+re-render the Sec.3 summary and confirm again before code.
 
 ---
 
@@ -1096,8 +1116,9 @@ the structured picker UI. Three firm rules:
    and runs the AD-twin in its own scratch directory (`codegen_cpp.md
    Sec.6b`, `validator.md` Sec.0); the generator writes no verification
    file.
-9. **Assemble the composite in the constructor.** See
-   `codegen_cpp.md Sec.7`.
+9. **Read `skills/stateful_interface.md`, then assemble the composite in
+   the constructor** and write the constructor and every member function
+   to that contract. See `codegen_cpp.md Sec.7`.
 10. **Emit the `.R` / `.py` runner.** See `codegen_r_runner.md` /
     `codegen_python_runner.md` for the runner template + Layer 3 wiring.
     Write it, never run it: only the validator runs it, in L3, after its
@@ -1294,7 +1315,8 @@ run, and produce reasonable samples out of the box.
   live only in the validator's own scratch directory and are deleted
   before it returns (`validator.md` Sec.0.3). The final deliverable to
   the user workspace is *only* the production `<ClassName>.cpp` and one
-  R / Python file -- `example_<ClassName>` by default, `run_<ClassName>`
+  R / Python file per chosen language (none for C++ only) --
+  `example_<ClassName>` by default, `run_<ClassName>`
   only if the user opted in; any extra file or folder
   confuses users into thinking it's part of their output.
 - **Never leave a `smoke_<ClassName>.R` / `smoke_test.R` file behind
@@ -1341,22 +1363,32 @@ run, and produce reasonable samples out of the box.
   for non-BNP unknown-K use `rjmcmc_block` with
   `examples/SpikeSlabRJMCMC.cpp` as template; or decline. See
   `skills/system_design.md` Sec.11 for the measure-theory reason.
-- **The `set_current(Rcpp::List)` dispatcher on every BART-based
+- **The `set_current(state_map)` dispatcher on every BART-based
   wrapper (BartNoise, GBart*, and anything you derive from them)
   already accepts the following keys -- USE them in generated R
   runners when the model nests BART inside an outer Gibbs:**
-  - BartNoise: `X` (imputed design), `y` (working residual), `sigma`,
-    or any combination. Rejects only `f_bart`.
+  - BartNoise: `X` (DATA, imputed design), `y` (DATA, working residual),
+    `sigma` (parameter), or any combination. `f_bart` is accepted and
+    inert (read-only).
   - GBartPoisson / GBartLogistic / GBartHeteroscedastic:
-    `X` and `y`, or any combination. Rejects only `r` (tree forest
-    has no unique inverse).
-  - GBartMultinomial: `X` and `y`, or any combination. Rejects
-    `r_j` for each non-reference category j.
+    `X` and `y` (DATA), `phi` (Heteroscedastic, parameter), or any
+    combination. `r` and `rate` (Poisson), `r` and `p` (Logistic), `r`
+    and `mean` (Heteroscedastic) are accepted and inert (read-only: the
+    tree forest has no unique inverse).
+  - GBartMultinomial: `X` and `y` (DATA), `log_phi_aug` (parameter), or
+    any combination. `r` (the non-reference categories' forest outputs)
+    and `probs` are accepted and inert (read-only).
   - For unshipped GBart variants (NB / AFT / beta / gamma_shape /
     beta_binomial) composed from `genbart_block + genbart::lik::*`,
-    follow the same `X` / `y` rule. Likelihood-cached fields like
-    `delta` (censoring indicator) are fixed training data per the
-    likelihood subclass contract.
+    follow the same `X` / `y` rule. A likelihood-cached DATA argument
+    such as `delta` (censoring indicator) is accepted too: its setter
+    writes every copy `step()` uses, the likelihood's copy included
+    (`set_delta` of the AFT likelihoods).
+
+  Every read-only key of `get_current()` is accepted with no state
+  change and no warning; any other key is ignored with one warning
+  (`skills/stateful_interface.md` Sec.4.2-4.4).
+
   Unified pattern (applies to every stateful module, BART or not):
   ```r
   for (iter in seq_len(n_iter)) {
@@ -1373,7 +1405,7 @@ run, and produce reasonable samples out of the box.
   `readapt_NUTS` on any wrapper whose composite contains a NUTS-family
   child; plus BART-family `get_tree` / `set_tree` / `get_tree_history`
   on any wrapper with a BART/genBART/softBART child). See
-  `interface.md Sec.1` for the exact formula. If you need to ADD a
+  `skills/stateful_interface.md` for the exact contract. If you need to ADD a
   new BART-family block (not compose an existing one), that is a
   system-design task and you should not be the agent doing it -- the
   design contract lives in `skills/system_design.md` (a separate
@@ -1400,11 +1432,12 @@ run, and produce reasonable samples out of the box.
   RStudio click-run / knitr, and the resulting code is hard for
   non-CS users to read and debug.
   **Instead: emit HARDCODED RELATIVE PATHS** that the codegen agent
-  already knows at generation time (e.g. `"AI4BayesCode"` and
-  `"<folder>/<ClassName>.cpp"`). The runner assumes the R session's
-  cwd is the project root; document that assumption in a top-of-file
-  comment. If the user invokes from a different cwd, they get a clear
-  filesystem error and an obvious fix (`setwd()` or edit two paths).
+  already knows at generation time (e.g. `"<ClassName>.cpp"`). The
+  runner assumes the R session's cwd is the output folder (the folder
+  that holds `<ClassName>.cpp` and the runner); document that assumption
+  in a top-of-file comment. If the user invokes from a different cwd,
+  they get a clear filesystem error and an obvious fix (`setwd()` or
+  edit the path).
   See `codegen_r_runner.md Sec.9` for the exact template.
 - **Never expose per-parameter initial values as constructor arguments**
   (e.g. `mu_init`, `sigma_init`, `theta_init`). Initial values must be
@@ -1435,8 +1468,10 @@ run, and produce reasonable samples out of the box.
   inputs as function arguments -- never close over `y_obs` / `X_obs`
   / etc. from the script's outer scope.** Signature:
   `run_chain_<ClassName> <- function(<data_args>, seed, n_burnin, n_keep) { ... }`
-  with `<data_args>` filled in to match the constructor's data inputs
-  in the same order (e.g., `y, X` or `y, X, group, J`). Inside the
+  with `<data_args>` filled in to match the constructor's DATA and
+  STRUCTURE arguments (`skills/stateful_interface.md` Sec.1.1) in the
+  same order (e.g., `y, X` or `y, X, group, J`, with `J` a STRUCTURE
+  argument). Inside the
   body, pass the SAME argument names to `new(<ClassName>, ...)`. Why
   the name: a runner/example may be sourced alongside others in one
   session; a model-specific name prevents clobbering. Why args-not-
@@ -1503,12 +1538,14 @@ run, and produce reasonable samples out of the box.
   mixture, heteroscedastic Normal, AFT Logistic). Every other example,
   including the joint-NUTS examples (`IRT1PL_joint`,
   `HierarchicalLM_joint`, `LinearRegJointMixed`), registers y_rep.
-- **`predict_at` follows the declared predict DAG.** It accepts exactly
-  the declared data inputs (any other key raises an error) and, with every
+- **`predict_at` follows the declared predict DAG.** It uses the declared
+  data inputs; any other key is ignored with ONE warning
+  (`ai4b::warn_ignored_predict_keys`, both arities, both paths, never an
+  error) and, with every
   data input at its training value (`predict_at(list())`), returns exactly
   the computed nodes of the predict DAG, in history mode and with
-  `last_draw_only = TRUE` (`codegen_cpp.md` "predict_at method",
-  Critical #3; validator Check #6).
+  `last_draw_only = TRUE` (`skills/stateful_interface.md` Sec.5;
+  `codegen_cpp.md` "predict_at method", Critical #3; validator Check #6).
 - **Always emit a `mutable std::mt19937_64 predict_rng_` in the
   wrapper**, seeded once in the constructor with
   `rng_seed ^ 0x9E3779B97F4A7C15ULL`, and pass it to every

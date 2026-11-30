@@ -56,10 +56,10 @@
 //   set.seed(20260621)
 //   N <- 800L; p <- 3L                       # N >> p: beta well-identified
 //   beta_true <- c(-0.4, 1.2, -0.8)
-//   X <- cbind(1, matrix(rnorm(N * (p - 1)), N, p - 1))   # intercept + 2 covars
+//   X <- cbind(1, matrix(rnorm(N * (p - 1)), N, p - 1))   # intercept + 2 covars iid N(mean 0, SD 1); E = 0
 //   eta <- as.numeric(X %*% beta_true)
-//   y <- as.numeric(runif(N) < pnorm(eta))   # y ~ Bernoulli(Phi(X beta))
-//   X_test <- cbind(1, matrix(rnorm(5 * (p - 1)), 5, p - 1))  # 5 held-out rows
+//   y <- as.numeric(runif(N) < pnorm(eta))   # U(0, 1) < Phi(eta): y ~ Bernoulli(Phi(X beta)); E[y] = Phi(eta)
+//   X_test <- cbind(1, matrix(rnorm(5 * (p - 1)), 5, p - 1))  # 5 held-out rows, iid N(mean 0, SD 1); E = 0
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
 //       function(seed) new(ProbitRegression, X, y, rng_seed = seed, keep_history = TRUE),
@@ -76,9 +76,9 @@
 //   rng = np.random.default_rng(20260621)
 //   N, p = 800, 3                            # N >> p: beta well-identified
 //   beta_true = np.array([-0.4, 1.2, -0.8])
-//   X = np.column_stack([np.ones(N), rng.standard_normal((N, p - 1))])
-//   y = (X @ beta_true + rng.standard_normal(N) > 0).astype(float)  # probit latent DGP = Bernoulli(Phi(Xb))
-//   X_test = np.column_stack([np.ones(5), rng.standard_normal((5, p - 1))])  # 5 held-out rows
+//   X = np.column_stack([np.ones(N), rng.standard_normal((N, p - 1))])  # intercept + iid N(mean 0, SD 1); E = 0
+//   y = (X @ beta_true + rng.standard_normal(N) > 0).astype(float)  # latent noise N(mean 0, SD 1): y ~ Bernoulli(Phi(Xb)); E[y] = Phi(Xb)
+//   X_test = np.column_stack([np.ones(5), rng.standard_normal((5, p - 1))])  # 5 held-out rows, iid N(mean 0, SD 1); E = 0
 //   Mod = AI4BayesCode.example("ProbitRegression")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
@@ -218,15 +218,16 @@ public:
           impl_(std::make_unique<composite_block>("ProbitRegression")),
           keep_history_(keep_history)
     {
-        if (X.n_rows == 0) throw std::runtime_error("X must have at least 1 row");
-        if (X.n_cols == 0) throw std::runtime_error("X must have at least 1 column");
+        if (X.n_rows == 0) ai4b::stop("ProbitRegression: X must have at least 1 row");
+        if (X.n_cols == 0) ai4b::stop("ProbitRegression: X must have at least 1 column");
         if (y.n_elem != X.n_rows)
-            throw std::runtime_error("y length must equal X row count");
+            ai4b::stop("ProbitRegression: y has length %d, expected the row count of "
+                       "X, %d", (int)y.n_elem, (int)X.n_rows);
         if (!(prior_sd > 0.0))
-            throw std::runtime_error("prior_sd must be > 0");
+            ai4b::stop("ProbitRegression: prior_sd must be > 0");
         for (std::size_t i = 0; i < y.n_elem; ++i) {
             if (y[i] != 0.0 && y[i] != 1.0)
-                throw std::runtime_error("y must be 0/1 (Bernoulli)");
+                ai4b::stop("ProbitRegression: y must be 0/1 (Bernoulli)");
         }
         N_ = X.n_rows;
         p_ = X.n_cols;
@@ -292,6 +293,8 @@ public:
         impl_->data().declare_dependencies("z",      {"y", "mu_lin"});
         impl_->data().declare_dependencies("beta",   {"z", "X", "prior_sd"});
         impl_->data().declare_invalidates("beta",    {"mu_lin", "prob"});
+        // set_current recomputes mu_lin and prob after every write of beta or X.
+        impl_->data().declare_refreshed_after_set_current({"mu_lin", "prob"});
 
         // ---- Predict DAG (full generative chain) ---------------------
         //   X,beta -> mu_lin -> prob -> y_rep
@@ -318,7 +321,7 @@ public:
                 // per-i uniform draw order as the old collapsed y_rep, so
                 // bit-identical under a fixed predict RNG.
                 const arma::vec& prob = d.get("prob");
-                std::uniform_real_distribution<double> ud(0.0, 1.0);
+                std::uniform_real_distribution<double> ud(0.0, 1.0);  // U(min 0, max 1); E[X] = 0.5
                 arma::vec y_rep(prob.n_elem);
                 for (std::size_t i = 0; i < prob.n_elem; ++i)
                     y_rep[i] = (ud(rng) < prob[i]) ? 1.0 : 0.0;
@@ -359,7 +362,7 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) throw std::runtime_error("n_steps must be >= 0");
+        if (n_steps < 0) ai4b::stop("ProbitRegression::step: n_steps must be >= 0");
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -370,20 +373,38 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA keys under their constructor names,
+    /// in set_current's encoding: X (N x p, flattened column-major) and y
+    /// (length N, 0/1).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
+        // Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("ProbitRegression::set_current", params,
+            {"beta", "z",                // parameters
+             "X", "y"});                 // DATA, constructor names
         // Every supplied key is checked before anything is written, so a
-        // call that throws leaves the state unchanged.
+        // call that raises leaves the state unchanged.
         auto it_b = params.find("beta");
         if (it_b != params.end()) {
             const arma::vec& bnew = it_b->second;
             if (bnew.n_elem != p_)
-                throw std::runtime_error("beta length must equal p");
+                ai4b::stop("ProbitRegression::set_current: beta has length %d, "
+                           "expected p = %d", (int)bnew.n_elem, (int)p_);
         }
         auto it_z = params.find("z");
         if (it_z != params.end()) {
             const arma::vec& zn = it_z->second;
             if (zn.n_elem != N_)
-                throw std::runtime_error("z length must equal N");
+                ai4b::stop("ProbitRegression::set_current: z has length %d, "
+                           "expected N = %d", (int)zn.n_elem, (int)N_);
         }
         // ProbitRegression uses Albert-Chib data augmentation: the
         // latent z vector of length N is allocated inside
@@ -394,41 +415,40 @@ public:
         if (it_X != params.end()) {
             const arma::vec& Xnew = it_X->second;
             if (Xnew.n_elem != N_ * p_)
-                throw std::runtime_error("set_current: ProbitRegression "
-                    "fixes N at construction (probit_aug_block holds the "
-                    "length-N latent z). Supplied X has length " +
-                    std::to_string(Xnew.n_elem) + " but requires N*p = " +
-                    std::to_string(N_ * p_) +
-                    ". To change N, reconstruct the wrapper.");
+                ai4b::stop("ProbitRegression::set_current: this model fixes N = %d at "
+                           "construction because probit_aug_block holds the length-N "
+                           "latent z. X has %d elements but requires N*p = %d. To "
+                           "change N, construct a new model.",
+                           (int)N_, (int)Xnew.n_elem, (int)(N_ * p_));
         }
         auto it_y = params.find("y");
         if (it_y != params.end()) {
             const arma::vec& ynew = it_y->second;
             if (ynew.n_elem != N_)
-                throw std::runtime_error("set_current: y length " +
-                    std::to_string(ynew.n_elem) +
-                    " != construction-time N = " + std::to_string(N_) +
-                    ". ProbitRegression fixes N (probit_aug latent z); "
-                    "reconstruct to change N.");
+                ai4b::stop("ProbitRegression::set_current: this model fixes N = %d at "
+                           "construction because probit_aug_block holds the length-N "
+                           "latent z. y has length %d. To change N, construct a new "
+                           "model.", (int)N_, (int)ynew.n_elem);
             for (std::size_t i = 0; i < N_; ++i) {
                 if (ynew[i] != 0.0 && ynew[i] != 1.0)
-                    throw std::runtime_error("y must be 0/1");
+                    ai4b::stop("ProbitRegression::set_current: y[%d] = %g; y must be 0/1",
+                               (int)i, ynew[i]);
             }
         }
         if (it_b != params.end()) {
             dynamic_cast<nuts_block&>(impl_->child(1)).set_current(it_b->second);
             impl_->data().set("beta", it_b->second);
-            impl_->data().refresh_derived_for("beta");
         }
         if (it_z != params.end()) {
             dynamic_cast<probit_aug_block&>(impl_->child(0)).set_current(it_z->second);
             impl_->data().set("z", it_z->second);
         }
-        if (it_X != params.end()) {
-            impl_->data().set("X", it_X->second);
-            impl_->data().refresh_derived_for("beta");  // refresh mu_lin
-        }
+        if (it_X != params.end()) impl_->data().set("X", it_X->second);
         if (it_y != params.end()) impl_->data().set("y", it_y->second);
+        // mu_lin = X beta and prob of the loaded state (declared refreshed
+        // after set_current; predict_at({}) uses them).
+        if (it_b != params.end() || it_X != params.end())
+            impl_->data().refresh_derived_for("beta");
     }
 
     // predict_at: optional X = arma::vec (vectorised N*p_test).
@@ -451,79 +471,48 @@ public:
         const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-        // A key that is not a declared data input is ignored, with a warning
-        // that names it and the declared data inputs (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("ProbitRegression::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs());
+        // A key that is not a declared data input (X) is ignored, with one
+        // warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("ProbitRegression::predict_at", new_data, inputs);
 
-        // Parse X input once (shared across both modes).
-        bool has_X = false;
-        arma::vec x_flat;
-        auto it_X = new_data.find("X");
-        if (it_X != new_data.end()) {
-            const arma::vec& X_test = it_X->second;
-            if (X_test.n_elem % p_ != 0)
-                throw std::runtime_error(
-                    "predict_at: X length must be a multiple of p (vectorised)");
-            x_flat = X_test;
-            has_X  = true;
-        }
+        // Data inputs: the supplied value, else the training value. X is set
+        // EVERY call (new X or training X) so predict_at Pass-1 recomputes the
+        // deterministic chain mu_lin -> prob. Pass-1's strict availability
+        // rule treats the data_input X as unavailable unless it is explicitly
+        // in the replaced/changed set, which would otherwise leave mu_lin
+        // stale.
+        block_context data_in;
+        data_in["X"] = impl_->data().get("X");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        if (data_in["X"].n_elem == 0 || data_in["X"].n_elem % p_ != 0)
+            ai4b::stop("ProbitRegression::predict_at: X has %d elements, not a positive "
+                       "multiple of p = %d (X is N_new x p, flattened column-major)",
+                       (int)data_in["X"].n_elem, (int)p_);
 
         AI4BayesCode::history_map out;
-
-        if (!use_history) {
-            // X is installed also when not supplied (the training X), so the
-            // predict DAG recomputes mu_lin = X beta and prob and returns them
-            // with y_rep.
-            block_context replaced;
-            replaced["X"] = has_X ? x_flat : impl_->data().get("X");
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+        if (!use_history) {                            // one row, current state
+            block_context replaced = data_in;
+            replaced["beta"] = impl_->data().get("beta");   // the key of the history loop
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
         // History mode: loop over all posterior draws of beta.
-        AI4BayesCode::history_map hist = impl_->get_history();
-        auto it_b = hist.find("beta");
-        if (it_b == hist.end()) {
-            throw std::runtime_error(
-                "ProbitRegression::predict_at: use_history requires beta "
-                "history, but get_history() lacks it. Did you forget to "
-                "construct with keep_history = TRUE?");
-        }
-        const arma::mat& beta_hist = it_b->second;
-        const std::size_t n_draws  = beta_hist.n_rows;
-
-        // Set X EVERY draw (new x_flat or training X) so predict_at
-        // Pass-1 recomputes the deterministic chain mu_lin->prob for each
-        // historical beta draw. Pass-1's strict availability rule treats
-        // the data_input X as unavailable unless it is explicitly in the
-        // replaced/changed set, which would otherwise leave mu_lin stale.
-        const arma::vec X_for_draw = has_X ? x_flat : impl_->data().get("X");
-        std::unordered_map<std::string, std::vector<arma::vec>> collected;
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            block_context replaced;
-            replaced["X"]    = X_for_draw;
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& beta_hist = hist.at("beta");   // n_draws x p
+        const arma::uword n_draws  = beta_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {    // one row per retained draw
+            block_context replaced = data_in;
             replaced["beta"] = beta_hist.row(d).t();
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                collected[kv.first].push_back(kv.second);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
-        }
-
-        for (const auto& kv : collected) {
-            if (kv.second.empty()) continue;
-            const std::size_t dim = kv.second[0].n_elem;
-            arma::mat m(n_draws, dim);
-            for (std::size_t i = 0; i < n_draws; ++i)
-                for (std::size_t j = 0; j < dim; ++j)
-                    m(i, j) = kv.second[i][j];
-            out.emplace(kv.first, std::move(m));
         }
         return out;
     }
@@ -555,10 +544,10 @@ public:
     AI4BayesCode::dag_info     get_dag()     const { return impl_->get_dag(); }
     AI4BayesCode::history_map  get_history() const { return impl_->get_history(); }
 
-    /// 7th R-level method: re-tune NUTS metric (mass matrix + step size +
-    /// dual averaging) without advancing chain state. Available because
+    /// 7th R-level method: re-tune the NUTS step size (dual averaging; the
+    /// mass matrix is kept) without advancing chain state. Available because
     /// the composite contains NUTS-family children. See system_design.md
-    /// Sec.13 NUTS-family + validator.md Sec.24.
+    /// Sec.13 NUTS-family + validator.md Sec.23.
     // FORK MARKER (2026-07-26 restore) [target_accept API expose, default=0.55]
     // 4-arg CORE + 3-arg backward-compat forwarder. Rcpp modules ignore
     // C++ default args so both arities are also exposed as separate
@@ -599,12 +588,24 @@ RCPP_MODULE(ProbitRegression_module) {
             "Albert-Chib data augmentation with NUTS on beta.")
         .method("step", (void (ProbitRegression::*)())    &ProbitRegression::step, "Run one sweep.")
         .method("step", (void (ProbitRegression::*)(int)) &ProbitRegression::step, "Run n sweeps.")
-        .method("get_current", &ProbitRegression::get_current)
-        .method("set_current", &ProbitRegression::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(ProbitRegression)
+        .method("set_current", &ProbitRegression::set_current,
+                "set_current(params): any subset, in any order, of the parameter "
+                "keys beta (length p) and z (the Albert-Chib latent, length N), "
+                "and the DATA keys X (N x p, flattened column-major) and y "
+                "(length N, 0/1). Fixed N: probit_aug_block holds the length-N "
+                "latent z, so X and y take the construction N and p (another "
+                "length raises; construct a new model to change N). No read-only "
+                "keys and no STRUCTURE arguments. Any other key is ignored with "
+                "one warning; a call that raises changes nothing.")
         .method("predict_at",
                 (AI4BayesCode::history_map (ProbitRegression::*)(Rcpp::List) const)
                     &ProbitRegression::predict_at_r,
-                "Predict at new_data. Unchanged.")
+                "predict_at(list(X = X_new)), X_new N_new x p (an R matrix "
+                "or flattened column-major): mu_lin, prob and y_rep, one row "
+                "per stored draw (keep_history = TRUE) or one row from the "
+                "current draw; list() uses the training X. A key other than X "
+                "is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (ProbitRegression::*)(Rcpp::List, bool) const)
                     &ProbitRegression::predict_at_r,
@@ -632,19 +633,24 @@ PYBIND11_MODULE(ProbitRegression, m) {
         .def("step", (void (ProbitRegression::*)())    &ProbitRegression::step, "Run one sweep.")
         .def("step", (void (ProbitRegression::*)(int)) &ProbitRegression::step,
              pybind11::arg("n_steps"))
-        .def("get_current", &ProbitRegression::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(ProbitRegression)
         .def("set_current", &ProbitRegression::set_current,
-             pybind11::arg("params"))
+             pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter "
+             "keys beta (length p) and z (the Albert-Chib latent, length N), "
+             "and the DATA keys X (N x p, flattened column-major) and y "
+             "(length N, 0/1). Fixed N: probit_aug_block holds the length-N "
+             "latent z, so X and y take the construction N and p (another "
+             "length raises; construct a new model to change N). No read-only "
+             "keys and no STRUCTURE arguments. Any other key is ignored with "
+             "one warning; a call that raises changes nothing.")
         .def("predict_at",
              &ProbitRegression::predict_at_py,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",     &ProbitRegression::get_dag)
         .def("get_history", &ProbitRegression::get_history)
-        .def("readapt_NUTS", (void (ProbitRegression::*)(int, bool, int, double)) &ProbitRegression::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(ProbitRegression)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(ProbitRegression);
 }
 #endif
@@ -666,8 +672,8 @@ int main() {
 
     // ---- Simulate X (intercept + N(0,1) covariates) and y ~ Bernoulli(Phi) -
     std::mt19937_64 sim_rng(static_cast<std::uint64_t>(seed));
-    std::normal_distribution<double>      norm(0.0, 1.0);
-    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    std::normal_distribution<double>      norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
+    std::uniform_real_distribution<double> unif(0.0, 1.0); // U(min 0, max 1); E[X] = 0.5
 
     arma::mat X(N, p);
     arma::vec y(N);

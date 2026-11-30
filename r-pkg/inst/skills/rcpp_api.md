@@ -13,7 +13,7 @@ description: |
 |--------|-----------|-----------|-------|
 | numeric vector | `Rcpp::NumericVector` | `arma::vec` | `arma::vec(x.begin(), n, false)` for no-copy |
 | numeric matrix | `Rcpp::NumericMatrix` | `arma::mat` | Column-major (like R), NOT row-major |
-| integer vector | `Rcpp::IntegerVector` | `arma::ivec` | |
+| integer vector | `Rcpp::IntegerVector` | `arma::vec` for constructor data (not `arma::ivec` / `arma::uvec`) | no `arma::ivec` pybind caster; R named construction is not installed for a class with an `arma::ivec`, `arma::uvec` or `std::size_t` argument |
 | list | `Rcpp::List` | -- | No compile-time key checking |
 
 ## Common pitfalls
@@ -51,17 +51,17 @@ Use `ai4b::stop()` (`backend_neutral.hpp`), NOT `Rcpp::stop()` and not a bare
 `PYBIND11_MODULE` translation units, so `Rcpp::stop` is undefined under
 `AI4BAYESCODE_PYBIND_MODULE`. `ai4b::stop` dispatches to `Rcpp::stop` under the
 R backend (so it still unwinds through R's error handling) and to a C++
-exception otherwise. 42 of the 43 shipped examples use it (LogisticRegression
-throws `std::runtime_error`); none uses `Rcpp::stop`.
+exception otherwise. All 43 shipped examples use it; none uses `Rcpp::stop`.
 
 ### 5. Where Rcpp lives in the header tree
 All public `AI4BayesCode` headers under `include/AI4BayesCode/` depend on
-Rcpp/RcppArmadillo **transitively**, because their public APIs
-(`get_history()`, `get_dag()`) return `Rcpp::List` / `Rcpp::NumericMatrix`.
+Armadillo **transitively**; their public APIs (`get_history()`, `get_dag()`)
+return the backend-neutral `history_map` / `dag_info`.
 The include graph is:
 
-- `block_sampler.hpp` -- single entry point that literally does
-  `#include <RcppArmadillo.h>`.
+- `types.hpp` (included by `block_sampler.hpp`) -- the single Armadillo
+  include: `<RcppArmadillo.h>` when `MCMC_USE_RCPP_ARMADILLO` is defined,
+  `<armadillo>` otherwise.
 - All other headers (`composite_block.hpp`, `nuts_block.hpp`,
   `joint_nuts_block.hpp`,
   `*_gibbs_block.hpp`, `bart_block.hpp`, `genbart_block.hpp`,
@@ -118,9 +118,11 @@ module too).
 // WRONG: crashes on empty list
 Rcpp::CharacterVector names = new_data.names();
 
-// RIGHT: check size first
-if (new_data.size() == 0) return Rcpp::List::create();
-Rcpp::CharacterVector names = new_data.names();
+// RIGHT: check size first; list() = predict at the training data
+if (new_data.size() > 0) {
+    Rcpp::CharacterVector names = new_data.names();
+    /* ... */
+}
 ```
 
 ### 10. arma::vec from Rcpp::NumericVector

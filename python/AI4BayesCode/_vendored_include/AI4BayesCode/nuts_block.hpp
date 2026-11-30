@@ -669,7 +669,7 @@ public:
     /// Mass matrix (precond_mat) is preserved — mcmclib does not adapt
     /// it automatically.
     ///
-    /// See system_design.md §13 NUTS-family + validator.md §24.
+    /// See system_design.md §13 NUTS-family + validator.md §23.
     void readapt(std::size_t n,
                  bool reset,
                  std::mt19937_64& rng,

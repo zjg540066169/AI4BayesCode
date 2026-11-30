@@ -20,10 +20,11 @@
 //        loaded theta;
 //    C5  set_current with an empty beta, gamma or sigma throws and leaves
 //        get_current() unchanged.
-//  predict_at with new t_obs / y0 (history mode unless stated):
-//    C6  predict_at({}), predict_at({t_obs}) and predict_at({y0, t_obs}) with
-//        the training values give the same I_traj and y_rep bit for bit;
-//    C7  at new times starting after 0 and a new y0: one row per stored
+//  predict_at with new t_obs / (S0, I0, R0) (history mode unless stated):
+//    C6  predict_at({}), predict_at({t_obs}) and predict_at({S0, I0, R0,
+//        t_obs}) with the training values give the same I_traj and y_rep bit
+//        for bit;
+//    C7  at new times starting after 0 and a new (S0, I0, R0): one row per stored
 //        draw; row d of I_traj equals sir_I_at(y0, t, theta_d, 1) bit for bit
 //        and a solve with rtol = atol = 1e-10 to 1e-5 relative; y_rep[d, i]
 //        equals I_traj[d, i] * exp(sigma_d * z) bit for bit, with z the
@@ -36,8 +37,11 @@
 //        one row from the current theta and sigma, the same formulas;
 //    C10 after clear_history() (no stored draw): one row from the current
 //        state;
-//    C11 invalid t_obs / y0 / keys throw std::invalid_argument and leave the
-//        model unchanged;
+//    C11 invalid t_obs / S0 / I0 / R0 values raise std::runtime_error with
+//        a message naming ODE_SIR::predict_at (ai4b::stop) and leave the
+//        model unchanged; a key that is not a data input (I_obs, theta, t,
+//        y0 of earlier versions) is ignored: no error, and the keys of
+//        predict_at({});
 //    C12 accuracy at new times (the solver step is capped at the largest
 //        training spacing, 1 here): for every stored draw, with the count y0
 //        (990, 10, 0) and the fraction y0 (0.99, 0.01, 0), I_traj at
@@ -46,7 +50,19 @@
 //        step 1/64, to a relative 1e-4; the fraction y0 gives 1/1000 of the
 //        count y0 to a relative 1e-4; at the training times history-mode
 //        I_traj equals ode::rk45(sir_rhs, y0, t_obs, theta_d, 1e-6, 1e-6)
-//        (the solve without the cap) bit for bit, for both y0.
+//        (the solve without the cap) bit for bit, for both y0;
+//  set_current of the DATA keys:
+//    C13 with training times 1..15 (t_obs[0] > 0, the solve starts at time
+//        0): the log-density's gradient matches central differences, its
+//        value path agrees with its gradient path to the order of the solver
+//        tolerance (as at the training times 0..14), and I_traj equals the
+//        likelihood's solve from time 0; set_current(t_obs = 1..15) lands,
+//        survives step() and I_traj follows it;
+//    C14 dynamic N led by t_obs: t_obs written alone with a new N clears the
+//        history, and step() and readapt_NUTS raise until I_obs has that N;
+//        predict_at({}) then has the new N; invalid S0 / I0 / R0 / t_obs /
+//        I_obs, and theta with beta in one call, raise and change nothing;
+//        the joint slot theta sets beta and gamma.
 //  The solution is recomputed in this test with the example's own sir_rhs
 //  and solver settings (relative tolerance 1e-12). Centred: the mean of
 //  log(I_rep / I_traj) / sigma over the 15 times lies within
@@ -97,9 +113,11 @@ const AI4BayesCode::shared_data_t& data_of(const ODE_SIR& m) {
 
 arma::vec traj_from_inputs(const ODE_SIR& m) {
     const auto& d = data_of(m);
-    const arma::mat y = AI4BayesCode::ode::rk45(sir_rhs, d.get("y0"), d.get("t_obs"),
-                                                d.get("theta"), 1e-6, 1e-6);
-    return y.col(1);
+    arma::uword off = 0;
+    const arma::vec ts = solve_grid(d.get("t_obs"), off);
+    const arma::mat y = AI4BayesCode::ode::rk45(sir_rhs, y0_of(d.get("S0"), d.get("I0"), d.get("R0")),
+                                                ts, d.get("theta"), 1e-6, 1e-6);
+    return y(arma::span(off, y.n_rows - 1), 1);
 }
 
 double traj_error(const ODE_SIR& m) {
@@ -212,11 +230,36 @@ void guarded(const char* label, F&& f) {
     catch (...) { check(false, std::string(label) + " threw a non-std exception"); }
 }
 
+// True iff predict_at raises std::runtime_error, which ai4b::stop raises under
+// the standalone build, with a message naming ODE_SIR::predict_at (the checks
+// of the wrapper, not an error of ode::rk45); any other exception gives false.
 bool throws_invalid(const ODE_SIR& m, const AI4BayesCode::state_map& nd, bool single) {
     try { (void)m.predict_at(nd, single); }
-    catch (const std::invalid_argument&) { return true; }
+    catch (const std::runtime_error& e) {
+        return std::string(e.what()).find("ODE_SIR::predict_at") != std::string::npos;
+    }
+    catch (const std::exception&) { return false; }
     catch (...) { return false; }
     return false;
+}
+
+// True iff predict_at raises any exception.
+bool throws_any(const ODE_SIR& m, const AI4BayesCode::state_map& nd, bool single) {
+    try { (void)m.predict_at(nd, single); }
+    catch (...) { return true; }
+    return false;
+}
+
+bool throws_set(ODE_SIR& m, const AI4BayesCode::state_map& s) {
+    try { m.set_current(s); } catch (const std::exception&) { return true; }
+    return false;
+}
+
+// (S0, I0, R0) of y0 as the three predict_at / set_current keys.
+void put_y0(AI4BayesCode::state_map& nd, const arma::vec& y0) {
+    nd["S0"] = arma::vec{y0[0]};
+    nd["I0"] = arma::vec{y0[1]};
+    nd["R0"] = arma::vec{y0[2]};
 }
 
 }  // namespace
@@ -317,7 +360,7 @@ int main() {
     };
     guarded("C6", [&] {
         AI4BayesCode::state_map nd_t;  nd_t["t_obs"] = t_obs;
-        AI4BayesCode::state_map nd_ty; nd_ty["t_obs"] = t_obs; nd_ty["y0"] = y0;
+        AI4BayesCode::state_map nd_ty; nd_ty["t_obs"] = t_obs; put_y0(nd_ty, y0);
         const auto pa = fitted(true)->predict_at(AI4BayesCode::state_map{});
         const auto pb = fitted(true)->predict_at(nd_t);
         const auto pc = fitted(true)->predict_at(nd_ty);
@@ -327,7 +370,7 @@ int main() {
         check(pa.size() == 2 && pa.count("I_traj") && pa.count("y_rep") &&
               pa.at("I_traj").n_rows == static_cast<arma::uword>(n_sweeps) &&
               same_maps(pa, pb) && same_maps(pa, pc),
-              "C6 predict_at({}), ({t_obs}) and ({y0, t_obs}) at the training values agree bit for bit");
+              "C6 predict_at({}), ({t_obs}) and ({S0, I0, R0, t_obs}) at the training values agree bit for bit");
     });
 
     const arma::vec t_new{2.5, 7.0, 15.0, 21.0, 28.0};
@@ -337,7 +380,7 @@ int main() {
         const auto hist0 = mp->get_history();
         const auto cur0  = mp->get_current();
         const auto vals0 = data_of(*mp).values();
-        AI4BayesCode::state_map nd; nd["t_obs"] = t_new; nd["y0"] = y0_new;
+        AI4BayesCode::state_map nd; nd["t_obs"] = t_new; put_y0(nd, y0_new);
         const auto p = mp->predict_at(nd);
         std::mt19937_64 g = predict_stream(seed_p);
         const row_check rc = check_rows(p.at("I_traj"), p.at("y_rep"), hist0.at("theta"),
@@ -352,7 +395,7 @@ int main() {
               p.at("y_rep").n_cols == t_new.n_elem,
               "C7 one row per stored draw, one column per new time");
         check(rc.I_mismatch == 0 && rc.rel_err < 1e-5,
-              "C7 I_traj row d = solution from the new y0 at time 0 with theta_d");
+              "C7 I_traj row d = solution from the new (S0, I0, R0) at time 0 with theta_d");
         check(rc.y_mismatch == 0, "C7 y_rep row d = I_traj * exp(sigma_d * z), z from predict_rng_");
         bool same_vals = data_of(*mp).values().size() == vals0.size();
         for (const auto& kv : vals0)
@@ -415,28 +458,48 @@ int main() {
         const auto hist0 = mp->get_history();
         const double inf = std::numeric_limits<double>::infinity();
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        std::vector<std::pair<std::string, arma::vec>> bad = {
-            {"t_obs", arma::vec()}, {"t_obs", arma::vec{-1.0, 2.0}},
-            {"t_obs", arma::vec{1.0, nan}}, {"t_obs", arma::vec{1.0, inf}},
-            {"t_obs", arma::vec{3.0, 2.0}}, {"t_obs", arma::vec{1.0, 1.0}},
-            {"y0", arma::vec{990.0, 10.0}}, {"y0", arma::vec{990.0, 10.0, 0.0, 1.0}},
-            {"y0", arma::vec{990.0, -10.0, 0.0}}, {"y0", arma::vec{nan, 10.0, 0.0}},
-            {"y0", arma::vec{inf, 10.0, 0.0}}, {"y0", arma::vec{0.0, 0.0, 0.0}},
-            {"y0", arma::vec{1e308, 1e308, 0.0}},
-            {"I_obs", I_obs}, {"theta", arma::vec{0.5, 0.2}}, {"t", t_new}};
+        using kv_list = std::vector<std::pair<std::string, arma::vec>>;
+        // Invalid values of the data inputs: each call raises.
+        const std::vector<kv_list> bad = {
+            {{"t_obs", arma::vec()}}, {{"t_obs", arma::vec{-1.0, 2.0}}},
+            {{"t_obs", arma::vec{1.0, nan}}}, {{"t_obs", arma::vec{1.0, inf}}},
+            {{"t_obs", arma::vec{3.0, 2.0}}}, {{"t_obs", arma::vec{1.0, 1.0}}},
+            {{"S0", arma::vec{990.0, 10.0}}}, {{"R0", arma::vec()}},
+            {{"I0", arma::vec{-10.0}}}, {{"S0", arma::vec{nan}}},
+            {{"S0", arma::vec{inf}}},
+            {{"S0", arma::vec{0.0}}, {"I0", arma::vec{0.0}}, {"R0", arma::vec{0.0}}},
+            {{"S0", arma::vec{1e308}}, {"I0", arma::vec{1e308}}}};
         int n_ok = 0;
         for (const auto& b : bad) {
-            AI4BayesCode::state_map nd; nd[b.first] = b.second;
+            AI4BayesCode::state_map nd;
+            for (const auto& kv : b) nd[kv.first] = kv.second;
             const bool h = throws_invalid(*mp, nd, false);
             const bool s = throws_invalid(*mp, nd, true);
             if (h && s) ++n_ok;
             else std::printf("  C11 not rejected: key %s (history %d, single %d)\n",
-                             b.first.c_str(), h ? 1 : 0, s ? 1 : 0);
+                             b[0].first.c_str(), h ? 1 : 0, s ? 1 : 0);
         }
+        // A key that is not a data input is ignored (one warning on stderr).
         const auto p = mp->predict_at(AI4BayesCode::state_map{});
+        int n_ign = 0;
+        const kv_list ignored = {{"I_obs", I_obs}, {"theta", arma::vec{0.5, 0.2}},
+                                 {"t", t_new}, {"y0", arma::vec{990.0, 10.0, 0.0}}};
+        for (const auto& kv : ignored) {
+            AI4BayesCode::state_map nd; nd[kv.first] = kv.second;
+            bool ok = !throws_any(*mp, nd, false) && !throws_any(*mp, nd, true);
+            if (ok) {
+                const auto r = mp->predict_at(nd);
+                ok = r.size() == p.size() && r.count("I_traj") && r.count("y_rep") &&
+                     same_bits_mat(r.at("I_traj"), p.at("I_traj"));
+            }
+            if (ok) ++n_ign;
+            else std::printf("  C11 not ignored: key %s\n", kv.first.c_str());
+        }
         check(n_ok == static_cast<int>(bad.size()) && same_maps(hist0, mp->get_history()) &&
               p.at("I_traj").n_rows == static_cast<arma::uword>(n_sweeps),
-              "C11 invalid new data throws std::invalid_argument; history unchanged, predict_at({}) gives one row per stored draw");
+              "C11 invalid new data raises ai4b::stop (std::runtime_error) naming ODE_SIR::predict_at; history unchanged, predict_at({}) gives one row per stored draw");
+        check(n_ign == static_cast<int>(ignored.size()),
+              "C11 I_obs, theta, t and y0 are ignored keys: no error, the I_traj of predict_at({})");
     });
 
     guarded("C12", [&] {
@@ -450,9 +513,9 @@ int main() {
         bool train_same = true, rows_ok = true;
         arma::mat far_count;
         for (const arma::vec& y0_k : {y0, y0_frac}) {
-            AI4BayesCode::state_map nd_far; nd_far["t_obs"] = t_far; nd_far["y0"] = y0_k;
-            AI4BayesCode::state_map nd_all; nd_all["t_obs"] = t_all; nd_all["y0"] = y0_k;
-            AI4BayesCode::state_map nd_tr;  nd_tr["y0"] = y0_k;
+            AI4BayesCode::state_map nd_far; nd_far["t_obs"] = t_far; put_y0(nd_far, y0_k);
+            AI4BayesCode::state_map nd_all; nd_all["t_obs"] = t_all; put_y0(nd_all, y0_k);
+            AI4BayesCode::state_map nd_tr;  put_y0(nd_tr, y0_k);
             const arma::mat I_far = mp->predict_at(nd_far).at("I_traj");
             const arma::mat I_all = mp->predict_at(nd_all).at("I_traj");
             const arma::mat I_tr  = mp->predict_at(nd_tr).at("I_traj");
@@ -481,6 +544,100 @@ int main() {
               "the scale of y0, and matches RK4");
         check(rows_ok && train_same,
               "C12 at the training times I_traj equals the uncapped training solve bit for bit");
+    });
+
+    guarded("C13", [&] {
+        // Training times 1..15: the first observation after time 0.
+        const arma::vec t1 = t_obs + 1.0;
+        ODE_SIR m1(990.0, 10.0, 0.0, t1, I_obs, 31, false);
+        const auto& d = data_of(m1);
+        block_context ctx;
+        for (const char* k : {"S0", "I0", "R0", "t_obs", "I_obs"}) ctx[k] = d.get(k);
+        const arma::vec x{0.55, 0.22, 0.07};
+        arma::vec g;
+        const double lp_g = sir_joint_log_density(x, ctx, &g);
+        const double lp_v = sir_joint_log_density(x, ctx, nullptr);
+        double e_fd = 0.0;
+        for (arma::uword j = 0; j < 3; ++j) {
+            const double h = 1e-6 * x[j];
+            arma::vec xp = x, xm = x;
+            xp[j] += h; xm[j] -= h;
+            const double fd = (sir_joint_log_density(xp, ctx, nullptr) -
+                               sir_joint_log_density(xm, ctx, nullptr)) / (2.0 * h);
+            e_fd = std::max(e_fd, std::abs(fd - g[j]) / std::max(1.0, std::abs(fd)));
+        }
+        // The gradient path (coupled sensitivity error control) and the value
+        // path (state-only error control) solve to rtol = atol = 1e-6 with
+        // different steps; at the training times 0..14 the two values of lp
+        // differ by the same order.
+        ODE_SIR m0(990.0, 10.0, 0.0, t_obs, I_obs, 31, false);
+        block_context ctx0;
+        for (const char* k : {"S0", "I0", "R0", "t_obs", "I_obs"}) ctx0[k] = data_of(m0).get(k);
+        arma::vec g0;
+        const double lp0_g = sir_joint_log_density(x, ctx0, &g0);
+        const double lp0_v = sir_joint_log_density(x, ctx0, nullptr);
+        std::printf("C13 t_obs = 1..15: lp %.6f (value path %.6f), max rel |grad - FD| = %.3g, "
+                    "I_traj error %.3g; t_obs = 0..14: lp %.6f (value path %.6f)\n",
+                    lp_g, lp_v, e_fd, traj_error(m1), lp0_g, lp0_v);
+        check(std::isfinite(lp_g) && std::abs(lp_g - lp_v) <= 1e-4 * std::abs(lp_v) && e_fd < 1e-4,
+              "C13 with t_obs[0] > 0 the gradient matches central differences, and the two paths agree");
+        check(traj_error(m1) <= 1e-12, "C13 with t_obs[0] > 0 I_traj is the solve from time 0");
+        ODE_SIR m2(990.0, 10.0, 0.0, t_obs, I_obs, 33, false);
+        m2.step(3);
+        AI4BayesCode::state_map st; st["t_obs"] = t1;
+        m2.set_current(st);
+        const bool landed = same_bits(m2.get_current(true).at("t_obs"), t1) && traj_error(m2) <= 1e-12;
+        m2.step(2);
+        check(landed && same_bits(m2.get_current(true).at("t_obs"), t1) && traj_error(m2) <= 1e-12,
+              "C13 set_current(t_obs = 1..15) lands, survives step() and I_traj follows it");
+    });
+
+    guarded("C14", [&] {
+        ODE_SIR m4(990.0, 10.0, 0.0, t_obs, I_obs, 37, true);
+        m4.step(4);
+        const arma::vec t10 = t_obs.head(10), I10 = I_obs.head(10);
+        AI4BayesCode::state_map st; st["t_obs"] = t10;
+        m4.set_current(st);
+        const bool cleared = m4.get_history().at("theta").n_rows == 1;
+        bool raised_step = false, raised_readapt = false;
+        try { m4.step(1); } catch (const std::exception&) { raised_step = true; }
+        try { m4.readapt_NUTS(10, false, -1); } catch (const std::exception&) { raised_readapt = true; }
+        AI4BayesCode::state_map si; si["I_obs"] = I10;
+        m4.set_current(si);
+        m4.step(2);
+        const auto p = m4.predict_at(AI4BayesCode::state_map{});
+        const auto g4 = m4.get_current(true);
+        check(cleared && raised_step && raised_readapt && same_bits(g4.at("t_obs"), t10) &&
+              same_bits(g4.at("I_obs"), I10) && p.at("I_traj").n_rows == 2 &&
+              p.at("I_traj").n_cols == 10 && p.at("y_rep").n_cols == 10 && traj_error(m4) <= 1e-12,
+              "C14 t_obs alone with a new N clears the history, step() and readapt_NUTS raise until "
+              "I_obs has that N, and predict_at({}) has the new N");
+        using kv_list = std::vector<std::pair<std::string, arma::vec>>;
+        const std::vector<kv_list> bad = {
+            {{"S0", arma::vec{0.0}}}, {{"I0", arma::vec{-1.0}}}, {{"R0", arma::vec{-1.0}}},
+            {{"R0", arma::vec{0.0, 1.0}}}, {{"t_obs", arma::vec{0.0, 2.0, 1.0}}},
+            {{"t_obs", arma::vec{5.0}}}, {{"I_obs", arma::vec(10, arma::fill::zeros)}},
+            {{"I_obs", arma::vec(11, arma::fill::ones)}},
+            {{"theta", arma::vec{0.5, 0.2}}, {"beta", arma::vec{0.5}}},
+            {{"theta", arma::vec{0.5}}}};
+        const auto vals0 = data_of(m4).values();
+        int n_raised = 0;
+        for (const auto& b : bad) {
+            AI4BayesCode::state_map s;
+            for (const auto& kv : b) s[kv.first] = kv.second;
+            if (throws_set(m4, s)) ++n_raised;
+            else std::printf("  C14 not rejected: key %s\n", b[0].first.c_str());
+        }
+        bool same4 = data_of(m4).values().size() == vals0.size();
+        for (const auto& kv : vals0)
+            same4 = same4 && data_of(m4).has(kv.first) && same_bits(kv.second, data_of(m4).get(kv.first));
+        check(n_raised == static_cast<int>(bad.size()) && same4,
+              "C14 invalid DATA values and theta with beta raise and change nothing");
+        AI4BayesCode::state_map sth; sth["theta"] = arma::vec{0.5, 0.25};
+        m4.set_current(sth);
+        const auto c4 = m4.get_current();
+        check(c4.at("beta")[0] == 0.5 && c4.at("gamma")[0] == 0.25 && traj_error(m4) <= 1e-12,
+              "C14 the joint slot theta sets beta and gamma");
     });
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

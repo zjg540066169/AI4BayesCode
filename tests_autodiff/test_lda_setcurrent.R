@@ -13,17 +13,18 @@
 #  (T1) round-trip: get_current -> set_current does not crash; state
 #       unchanged when the round-tripped z is plugged back in.
 #  (T2) untouched-key preservation: passing only `z` does not affect the
-#       block's internal w / doc / alpha / beta state.
+#       DATA keys w / doc of get_current(TRUE) or the lengths of theta / phi.
 #  (T3) unknown-key tolerance: `set_current(list(unknown_xyz = 42))`
 #       does not error.
-#  (T4) impossible-key rejection: `set_current(list(theta = ...))` and
-#       `set_current(list(phi = ...))` both error with a clear message.
+#  (T4) read-only keys: `set_current(list(theta = ...))` and
+#       `set_current(list(phi = ...))` raise nothing, warn nothing and
+#       change nothing.
 #  (T5) dimension validation: `set_current(list(z = wrong_length))` errors.
 #  (T6) range validation: `set_current(list(z = entries_out_of_range))`
 #       errors.
-#  (T7) w/doc paired update: `set_current(list(w = ..., doc = ...))` works
-#       at construction (before first step); a single-side update
-#       (just w or just doc) errors.
+#  (T7) w/doc single-side update: `set_current(list(w = ...))` and
+#       `set_current(list(doc = ...))` at length N work at construction
+#       (before first step) and hold after step(); another length errors.
 #  (T8) multi-iteration stability: 100 outer iterations of (set_current,
 #       step) with intermittent z resets do not crash; counts are
 #       always consistent post-step.
@@ -87,15 +88,14 @@ record <- function(name, ok, info = NULL) {
 {
     m <- build_block(seed = 22L)
     m$step(20L)
-    cur_before <- m$get_current()
-    # Set only z; alpha, beta, M, V, K should be unchanged.
+    cur_before <- m$get_current(TRUE)
+    # Set only z; w, doc (DATA) and the lengths M*K, K*V should be unchanged.
     m$set_current(list(z = cur_before$z))
-    cur_after <- m$get_current()
-    ok <- isTRUE(all.equal(cur_before$alpha, cur_after$alpha)) &&
-          isTRUE(all.equal(cur_before$beta,  cur_after$beta))  &&
-          (cur_before$M == cur_after$M) &&
-          (cur_before$V == cur_after$V) &&
-          (cur_before$K == cur_after$K)
+    cur_after <- m$get_current(TRUE)
+    ok <- identical(as.numeric(cur_after$w),   as.numeric(w_full))   &&
+          identical(as.numeric(cur_after$doc), as.numeric(doc_full)) &&
+          length(cur_after$theta) == M * K &&
+          length(cur_after$phi)   == K * V
     record("T2 untouched-key preservation", ok)
 }
 
@@ -118,23 +118,30 @@ record <- function(name, ok, info = NULL) {
 }
 
 # --------------------------------------------------------------------------
-# (T4) impossible-key rejection (theta + phi)
+# (T4) read-only keys (theta + phi)
 # --------------------------------------------------------------------------
 {
     m <- build_block(seed = 44L)
-    err_th <- tryCatch({
+    cur_before <- m$get_current()
+    n_warn <- 0L
+    count_warn <- function(w) {
+        n_warn <<- n_warn + 1L
+        invokeRestart("muffleWarning")
+    }
+    err_th <- tryCatch(withCallingHandlers({
         m$set_current(list(theta = matrix(0.5, M, K)))
         NULL
-    }, error = function(e) e)
-    err_ph <- tryCatch({
+    }, warning = count_warn), error = function(e) e)
+    err_ph <- tryCatch(withCallingHandlers({
         m$set_current(list(phi = matrix(1 / V, K, V)))
         NULL
-    }, error = function(e) e)
-    ok <- !is.null(err_th) && !is.null(err_ph) &&
-          (grepl("theta", conditionMessage(err_th), ignore.case = TRUE) ||
-           grepl("phi",   conditionMessage(err_th), ignore.case = TRUE))
-    record("T4 impossible-key rejection", ok,
-           info = if (!is.null(err_th)) conditionMessage(err_th))
+    }, warning = count_warn), error = function(e) e)
+    ok <- is.null(err_th) && is.null(err_ph) && n_warn == 0L &&
+          identical(m$get_current(), cur_before)
+    record("T4 read-only theta / phi", ok,
+           info = if (!is.null(err_th)) conditionMessage(err_th)
+                  else if (!is.null(err_ph)) conditionMessage(err_ph)
+                  else sprintf("%d warning(s)", n_warn))
 }
 
 # --------------------------------------------------------------------------
@@ -164,22 +171,36 @@ record <- function(name, ok, info = NULL) {
 }
 
 # --------------------------------------------------------------------------
-# (T7) w/doc paired update + asymmetric reject
+# (T7) w/doc single-side update + wrong-length reject
 # --------------------------------------------------------------------------
 {
     m <- build_block(seed = 77L)
-    # Single-side updates should error.
+    # Single-side updates at length N are accepted (DATA, N fixed).
+    w_new <- rev(w_full); doc_new <- rev(doc_full)
     err_w_only <- tryCatch({
-        m$set_current(list(w = w_full))  # without doc
+        m$set_current(list(w = w_new))  # without doc
         NULL
     }, error = function(e) e)
     err_doc_only <- tryCatch({
-        m$set_current(list(doc = doc_full))
+        m$set_current(list(doc = doc_new))
         NULL
     }, error = function(e) e)
-    ok <- !is.null(err_w_only) && !is.null(err_doc_only)
-    record("T7 single-side w/doc rejection", ok,
-           info = if (!is.null(err_w_only)) conditionMessage(err_w_only))
+    holds <- function() {
+        cur <- m$get_current(TRUE)
+        identical(as.numeric(cur$w), as.numeric(w_new)) &&
+            identical(as.numeric(cur$doc), as.numeric(doc_new))
+    }
+    held_at_set <- holds()
+    m$step(1L)
+    err_len <- tryCatch({
+        m$set_current(list(w = w_new[-1]))  # length N - 1
+        NULL
+    }, error = function(e) e)
+    ok <- is.null(err_w_only) && is.null(err_doc_only) && held_at_set &&
+          holds() && !is.null(err_len)
+    record("T7 single-side w/doc update", ok,
+           info = if (!is.null(err_w_only)) conditionMessage(err_w_only)
+                  else if (!is.null(err_doc_only)) conditionMessage(err_doc_only))
 }
 
 # --------------------------------------------------------------------------
@@ -202,8 +223,8 @@ record <- function(name, ok, info = NULL) {
     }
     cur <- m$get_current()
     # theta and phi cross the backend boundary FLAT and column-major -- a
-    # state_map is map<string, arma::vec>, so a matrix shape cannot survive
-    # the trip (LdaCollapsedGibbs.cpp:355-367). Reshape before summing:
+    # state_map is map<string, arma::vec>, so the values carry no matrix shape
+    # (LdaCollapsedGibbs.cpp, get_current). Reshape before summing:
     # theta is M x K (one row per document), phi is K x V (one row per topic).
     th <- matrix(cur$theta, M, K)
     ph <- matrix(cur$phi,   K, V)

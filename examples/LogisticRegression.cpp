@@ -56,39 +56,41 @@
 //   library(AI4BayesCode)
 //   ai4bayescode_example("LogisticRegression")
 //   set.seed(2026); N <- 800; p <- 3; beta_true <- c(-0.5, 1.2, -0.8)
-//   X <- cbind(1, matrix(rnorm(N * (p - 1)), N, p - 1))   # col1 intercept, rest N(0,1)
+//   X <- cbind(1, matrix(rnorm(N * (p - 1)), N, p - 1))   # col1 intercept, rest iid N(mean 0, SD 1); E = 0
 //   prob <- 1 / (1 + exp(-(X %*% beta_true)))             # sigmoid(X beta)
-//   y <- as.numeric(runif(N) < prob)                      # Bernoulli 0/1
-//   X_test <- cbind(1, matrix(rnorm(5 * (p - 1)), 5, p - 1))  # 5 held-out rows
+//   y <- as.numeric(runif(N) < prob)                      # U(0, 1) < prob: Bernoulli(prob) 0/1; E[y] = prob
+//   X_test <- cbind(1, matrix(rnorm(5 * (p - 1)), 5, p - 1))  # 5 held-out rows, iid N(mean 0, SD 1); E = 0
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(LogisticRegression, X, y, 10.0, seed, TRUE),
+//       function(seed) new(LogisticRegression, X, y, prior_sd = 10.0, rng_seed = seed,
+//                          keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(LogisticRegression, X, y, 10.0, 7L, TRUE)    # X, y, prior_sd, seed, keep_history
+//   m <- new(LogisticRegression, X, y, prior_sd = 10.0, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   rng = np.random.default_rng(2026); N, p = 800, 3; beta_true = np.array([-0.5, 1.2, -0.8])
-//   X = np.column_stack([np.ones(N), rng.standard_normal((N, p - 1))])  # intercept + N(0,1)
+//   X = np.column_stack([np.ones(N), rng.standard_normal((N, p - 1))])  # intercept + iid N(mean 0, SD 1); E = 0
 //   prob = 1.0 / (1.0 + np.exp(-(X @ beta_true)))                       # sigmoid(X beta)
-//   y = (rng.random(N) < prob).astype(float)                           # Bernoulli 0/1
-//   X_test = np.column_stack([np.ones(5), rng.standard_normal((5, p - 1))])  # 5 held-out rows
+//   y = (rng.random(N) < prob).astype(float)                           # U(0, 1) < prob: Bernoulli(prob) 0/1; E[y] = prob
+//   X_test = np.column_stack([np.ones(5), rng.standard_normal((5, p - 1))])  # 5 held-out rows, iid N(mean 0, SD 1); E = 0
 //   Mod = AI4BayesCode.example("LogisticRegression")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.LogisticRegression(X, y, 10.0, seed, True),
+//       lambda seed: Mod.LogisticRegression(X, y, prior_sd=10.0, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.LogisticRegression(X, y, 10.0, 7, True); m.step(2500); print(m.get_current())
+//   m = Mod.LogisticRegression(X, y, prior_sd=10.0, rng_seed=7, keep_history=True)
+//   m.step(2500); print(m.get_current())
 // @example:end
 
 // [[Rcpp::depends(RcppArmadillo)]]
@@ -145,14 +147,16 @@ public:
     {
         const std::size_t N = X.n_rows;
         const std::size_t p = X.n_cols;
-        if (N == 0)       throw std::runtime_error("X must have at least 1 row");
-        if (p == 0)       throw std::runtime_error("X must have at least 1 column");
-        if (y.n_elem != N) throw std::runtime_error("y length must equal X row count");
-        if (!(prior_sd > 0.0)) throw std::runtime_error("prior_sd must be > 0");
+        if (N == 0)       ai4b::stop("LogisticRegression: X must have at least 1 row");
+        if (p == 0)       ai4b::stop("LogisticRegression: X must have at least 1 column");
+        if (y.n_elem != N)
+            ai4b::stop("LogisticRegression: y has length %d, expected the row count "
+                       "of X, %d", (int)y.n_elem, (int)N);
+        if (!(prior_sd > 0.0)) ai4b::stop("LogisticRegression: prior_sd must be > 0");
         // Validate y ∈ {0, 1}.
         for (std::size_t i = 0; i < N; ++i) {
             if (y[i] != 0.0 && y[i] != 1.0)
-                throw std::runtime_error("y must be 0/1 (Bernoulli)");
+                ai4b::stop("LogisticRegression: y must be 0/1 (Bernoulli)");
         }
         N_ = N; p_ = p;
 
@@ -206,6 +210,8 @@ public:
                 return prob;
             });
         impl_->data().declare_invalidates("beta", {"eta", "prob"});
+        // set_current recomputes eta and prob after every write of beta or X.
+        impl_->data().declare_refreshed_after_set_current({"eta", "prob"});
 
         // Predict DAG: full generative chain X,beta -> eta -> prob -> y_rep.
         impl_->data().declare_predict_edges("X",    {"eta"});
@@ -221,7 +227,7 @@ public:
             [](const AI4BayesCode::shared_data_t& d,
                std::mt19937_64& rng) {
                 const arma::vec& prob = d.get("prob");
-                std::uniform_real_distribution<double> ud(0.0, 1.0);
+                std::uniform_real_distribution<double> ud(0.0, 1.0);  // U(min 0, max 1); E[X] = 0.5
                 arma::vec y_rep(prob.n_elem);
                 for (std::size_t i = 0; i < prob.n_elem; ++i)
                     y_rep[i] = (ud(rng) < prob[i]) ? 1.0 : 0.0;
@@ -249,7 +255,14 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) throw std::runtime_error("n_steps must be >= 0");
+        if (n_steps < 0) ai4b::stop("LogisticRegression::step: n_steps must be >= 0");
+        // X written alone with a new N leaves y at the old length until y is
+        // written with that N: raise before any sweep.
+        const std::size_t N_X = impl_->data().get("X").n_elem / p_;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        if (N_X != N_y)
+            ai4b::stop("LogisticRegression::step: X has %d rows and y has length %d; "
+                       "write the other key with the same N first", (int)N_X, (int)N_y);
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -259,9 +272,25 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA keys under their constructor names,
+    /// in set_current's encoding: X (N x p, flattened column-major) and y
+    /// (length N, 0/1).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
     // X is supplied as a flat arma::vec (vectorised column-major) of length
     // N*p; Python users build it via e.g. np.asfortranarray(X).ravel().
     void set_current(const AI4BayesCode::state_map& params) {
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("LogisticRegression::set_current", params,
+            {"beta",                     // parameter
+             "X", "y"});                 // DATA, constructor names
         auto* beta_blk = dynamic_cast<pg_logistic_block*>(&impl_->child(0));
         auto it_b = params.find("beta");
         // X / y: canonical dynamic-N pattern (codegen_cpp.md Sec.7a).
@@ -269,38 +298,34 @@ public:
         // X.n_elem / p when X is supplied.
         auto it_X = params.find("X");
         auto it_y = params.find("y");
-        // Every input is checked before anything is written, so a call that
-        // throws leaves the state unchanged.
+        // 2. Every input is checked before anything is written, so a call
+        //    that raises leaves the state unchanged.
         if (it_b != params.end() && it_b->second.n_elem != p_)
-            throw std::runtime_error("set_current: beta length must equal p");
+            ai4b::stop("LogisticRegression::set_current: beta has length %d, expected "
+                       "p = %d", (int)it_b->second.n_elem, (int)p_);
         std::size_t N_new = N_;
         if (it_X != params.end()) {
             const arma::vec& X_new = it_X->second;
             if (X_new.n_elem == 0 || X_new.n_elem % p_ != 0)
-                throw std::runtime_error("set_current: X length " +
-                    std::to_string(X_new.n_elem) +
-                    " not a positive multiple of p = " +
-                    std::to_string(p_));
+                ai4b::stop("LogisticRegression::set_current: X has %d elements, not a "
+                           "positive multiple of p = %d; construct a new model to "
+                           "change p", (int)X_new.n_elem, (int)p_);
             N_new = X_new.n_elem / p_;
-            if (it_y != params.end()) {
-                if (it_y->second.n_elem != N_new)
-                    throw std::runtime_error("set_current: X implies N=" +
-                        std::to_string(N_new) + " but y has length " +
-                        std::to_string(it_y->second.n_elem));
-            }
         }
         if (it_y != params.end()) {
             const arma::vec& y_new = it_y->second;
             if (y_new.n_elem != N_new)
-                throw std::runtime_error("set_current: y length " +
-                    std::to_string(y_new.n_elem) +
-                    " != current N = " + std::to_string(N_new));
+                ai4b::stop("LogisticRegression::set_current: y has length %d, expected "
+                           "N = %d, the row count of %s", (int)y_new.n_elem, (int)N_new,
+                           it_X != params.end() ? "the X of this call" : "the current X");
             for (std::size_t i = 0; i < N_new; ++i)
                 if (y_new[i] != 0.0 && y_new[i] != 1.0)
-                    throw std::runtime_error("y must be 0/1");
+                    ai4b::stop("LogisticRegression::set_current: y[%d] = %g; y must be 0/1",
+                               (int)i, y_new[i]);
         }
-        // N before this call, and whether the X branch below clears the
-        // history; the warning about the clear is the last statement.
+        // 3. Writes. N before this call, and whether the X branch below
+        //    clears the history; the warning about the clear is the last
+        //    statement.
         const std::size_t N_old = N_;
         bool history_cleared = false;
         if (it_b != params.end()) {
@@ -328,8 +353,8 @@ public:
         if (it_y != params.end()) {
             impl_->data().set("y", it_y->second);
         }
-        // "eta" = X beta and "prob" of the loaded state (predict_at({}) uses
-        // "prob").
+        // 4. "eta" = X beta and "prob" of the loaded state (declared
+        //    refreshed after set_current; predict_at({}) uses "prob").
         if (it_b != params.end() || it_X != params.end())
             impl_->data().refresh_derived_for("beta");
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -363,81 +388,50 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-        // A key that is not a declared data input is ignored, with a warning
-        // that names it and the declared data inputs (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("LogisticRegression::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs());
+        // A key that is not a declared data input (X) is ignored, with one
+        // warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("LogisticRegression::predict_at", new_data, inputs);
 
-        // Parse optional X once (shared by both modes).
-        bool has_X = false;
-        arma::vec x_flat;
-        auto it_X = new_data.find("X");
-        if (it_X != new_data.end()) {
-            x_flat = it_X->second;
-            if (x_flat.n_elem % p_ != 0)
-                throw std::runtime_error(
-                    "predict_at: X must be vectorised N_test*p (column-major)");
-            has_X = true;
-        }
+        // Data inputs: the supplied value, else the training value. X is
+        // installed EVERY call (new X, or the training X) so predict_at Pass-1
+        // recomputes the deterministic chain eta -> prob; without an explicit
+        // X in `replaced`, Pass-1's strict availability rule treats the
+        // data_input X as unavailable and would leave eta stale.
+        block_context data_in;
+        data_in["X"] = impl_->data().get("X");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        if (data_in["X"].n_elem == 0 || data_in["X"].n_elem % p_ != 0)
+            ai4b::stop("LogisticRegression::predict_at: X has %d elements, not a positive "
+                       "multiple of p = %d (X is N_new x p, flattened column-major)",
+                       (int)data_in["X"].n_elem, (int)p_);
 
         AI4BayesCode::history_map out;
-
         if (!use_history) {
             // ---- Stateful mode: single predict at current draw ------------
-            // X is installed also when not supplied (the training X), so the
-            // predict DAG recomputes eta = X beta and prob and returns them
-            // with y_rep.
-            block_context replaced;
-            replaced["X"] = has_X ? x_flat : impl_->data().get("X");
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            block_context replaced = data_in;
+            replaced["beta"] = impl_->data().get("beta");   // the key of the history loop
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
         // ---- History mode: loop over all posterior draws of beta ----------
         // beta IS the block name of pg_logistic_block, so framework accepts
-        // replaced["beta"]. y_rep refresher reads beta + X from scratch.
-        AI4BayesCode::history_map hist = impl_->get_history();
-        auto it_b = hist.find("beta");
-        if (it_b == hist.end()) {
-            throw std::runtime_error(
-                "LogisticRegression::predict_at: use_history requires "
-                "beta history but get_history() lacks it. Did you "
-                "construct with keep_history = TRUE?");
-        }
-        const arma::mat& beta_hist = it_b->second;   // n_draws x p
-        const std::size_t n_draws  = beta_hist.n_rows;
-
-        std::unordered_map<std::string, std::vector<arma::vec>> collected;
-        // Per-draw X is set EVERY iteration (new x_flat, or the training
-        // X) so predict_at Pass-1 recomputes the deterministic chain
-        // eta->prob for each historical beta draw. Without an explicit X
-        // in `replaced`, Pass-1's strict availability rule treats the
-        // data_input X as unavailable and would leave eta stale.
-        const arma::vec X_for_draw = has_X ? x_flat : impl_->data().get("X");
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            block_context replaced;
-            replaced["X"]    = X_for_draw;
+        // replaced["beta"]; the refreshers recompute eta, prob and y_rep.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& beta_hist = hist.at("beta");   // n_draws x p
+        const arma::uword n_draws  = beta_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {    // one row per retained draw
+            block_context replaced = data_in;
             replaced["beta"] = beta_hist.row(d).t();
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                collected[kv.first].push_back(kv.second);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
-        }
-
-        for (const auto& kv : collected) {
-            if (kv.second.empty()) continue;
-            const std::size_t dim = kv.second[0].n_elem;
-            arma::mat m(n_draws, dim);
-            for (std::size_t i = 0; i < n_draws; ++i)
-                for (std::size_t j = 0; j < dim; ++j)
-                    m(i, j) = kv.second[i][j];
-            out.emplace(kv.first, std::move(m));
         }
         return out;
     }
@@ -484,15 +478,27 @@ RCPP_MODULE(LogisticRegression_module) {
         .constructor<arma::mat, arma::vec, double, int>(
             "Legacy constructor; keep_history defaults to FALSE.")
         .constructor<arma::mat, arma::vec, double, int, bool>(
-            "Construct with X (N x p), y (length N, 0/1), prior_sd, seed, keep_history.")
+            "Construct with X (N x p), y (length N, 0/1), prior_sd, rng_seed, keep_history.")
         .method("step", (void (LogisticRegression::*)())    &LogisticRegression::step, "Run one sweep.")
         .method("step", (void (LogisticRegression::*)(int)) &LogisticRegression::step, "Run n sweeps.")
-        .method("get_current", &LogisticRegression::get_current)
-        .method("set_current", &LogisticRegression::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(LogisticRegression)
+        .method("set_current", &LogisticRegression::set_current,
+                "set_current(params): any subset, in any order, of the parameter "
+                "key beta (length p) and the DATA keys X (N x p, flattened "
+                "column-major) and y (length N, 0/1). Dynamic N led by X: X may be "
+                "written alone with a new N (y_rep is resized and, with "
+                "keep_history, the history is cleared with a warning), then y with "
+                "that N; step() raises while their N differ; p is fixed. No "
+                "read-only keys and no STRUCTURE arguments. Any other key is "
+                "ignored with one warning; a call that raises changes nothing.")
         .method("predict_at",
                 (AI4BayesCode::history_map (LogisticRegression::*)(Rcpp::List) const)
                     &LogisticRegression::predict_at_r,
-                "Predict at new_data. Unchanged.")
+                "predict_at(list(X = X_new)), X_new N_new x p (an R matrix "
+                "or flattened column-major): eta, prob and y_rep, one row per "
+                "stored draw (keep_history = TRUE) or one row from the current "
+                "draw; list() uses the training X. A key other than X is "
+                "ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (LogisticRegression::*)(Rcpp::List, bool) const)
                     &LogisticRegression::predict_at_r,
@@ -519,8 +525,16 @@ PYBIND11_MODULE(LogisticRegression, m) {
              "logistic for moderate p.")
         .def("step", (void (LogisticRegression::*)())    &LogisticRegression::step, "Run one sweep.")
         .def("step", (void (LogisticRegression::*)(int)) &LogisticRegression::step, pybind11::arg("n_steps"))
-        .def("get_current", &LogisticRegression::get_current)
-        .def("set_current", &LogisticRegression::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(LogisticRegression)
+        .def("set_current", &LogisticRegression::set_current, pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter "
+             "key beta (length p) and the DATA keys X (N x p, flattened "
+             "column-major) and y (length N, 0/1). Dynamic N led by X: X may be "
+             "written alone with a new N (y_rep is resized and, with "
+             "keep_history, the history is cleared), then y with that N; step() "
+             "raises while their N differ; p is fixed. No read-only keys and no "
+             "STRUCTURE arguments. Any other key is ignored with one warning; a "
+             "call that raises changes nothing.")
         .def("predict_at",
              &LogisticRegression::predict_at_py,
              pybind11::arg("new_data"),
@@ -566,8 +580,8 @@ int main() {
 
     // ---- Simulate design + Bernoulli responses -----------------------------
     std::mt19937_64 sim_rng(2026);
-    std::normal_distribution<double>      gen(0.0, 1.0);
-    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::normal_distribution<double>      gen(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
+    std::uniform_real_distribution<double> uni(0.0, 1.0);  // U(min 0, max 1); E[X] = 0.5
 
     arma::mat X(N, p);
     for (std::size_t i = 0; i < N; ++i) {

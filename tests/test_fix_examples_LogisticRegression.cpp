@@ -15,7 +15,10 @@
 //    C4  a set_current call that fails on y (valid beta, y not 0/1) leaves
 //        beta, X, "eta" and "prob" unchanged;
 //    C5  set_current(get_current()) after 5 more sweeps returns the same
-//        beta, with "eta" and "prob" exact.
+//        beta, with "eta" and "prob" exact;
+//    C6  after set_current of X alone with a new row count, step() throws
+//        naming both lengths and changes nothing; after set_current of y
+//        with that row count, step() runs.
 //  "eta" and "prob" are compared with loops in this test (relative tolerance
 //  1e-12). The y_rep check uses z = (sum(y_rep) - sum(prob)) /
 //  sqrt(sum(prob (1 - prob))) and requires |z| < 5.
@@ -170,6 +173,28 @@ int main() {
     m.set_current(before);
     check(same_bits(before.at("beta"), m.get_current().at("beta")) && prob_error(m) <= 1e-12,
           "C5 set_current(get_current()) leaves beta unchanged and eta, prob exact");
+
+    {
+        LogisticRegression m6(X, y, 10.0, 23, false);
+        m6.step(2);
+        AI4BayesCode::state_map sx;
+        sx["X"] = arma::vec(arma::vectorise(arma::mat(X.rows(0, 99))));
+        m6.set_current(sx);
+        const arma::vec b_before = m6.get_current().at("beta");
+        std::string msg;
+        try { m6.step(1); } catch (const std::exception& e) { msg = e.what(); }
+        const bool ok = msg.find("X has 100 rows and y has length 400") != std::string::npos &&
+                        same_bits(b_before, m6.get_current().at("beta"));
+        AI4BayesCode::state_map sy;
+        sy["y"] = arma::vec(y.subvec(0, 99));
+        m6.set_current(sy);
+        bool stepped = true;
+        try { m6.step(2); } catch (const std::exception&) { stepped = false; }
+        std::printf("C6 X alone with 100 rows: step() message \"%s\"\n", msg.c_str());
+        check(ok && stepped && data_of(m6).get("prob").n_elem == 100,
+              "C6 X alone with a new N: step() throws and changes nothing; y with that N "
+              "lets step() run");
+    }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

@@ -22,9 +22,10 @@
 #   * Validation is MANDATORY and runs a validate -> repair-to-convergence loop:
 #     each generation attempt is compiled (ai4bayescode_source) and its emitted
 #     runner is executed; the runner MUST print `AI4BAYES_VALIDATE: PASS` as its
-#     final line (max rank-normalized R-hat < 1.01 across two chains). On any
+#     final line (max rank-normalized R-hat < 1.05 across two chains). On any
 #     failure the compile / run output is fed back to the model for repair, up to
-#     `max_attempts` times.
+#     `max_attempts` times. After a PASS, one further turn requests the usage
+#     example (example_<Class>.R / .py).
 
 # ---------------------------------------------------------------------------
 # Skill corpus helpers
@@ -166,9 +167,9 @@ confirm_block,
 "\nDeliverables (emit as fenced code blocks labelled `// path: <out>/<file>`):\n",
 sprintf("  - %s/%s.cpp                  (the sampler)\n", output_path, classname),
 if (backend %in% c("R","both"))
-  sprintf("  - %s/%s_runner.R             (R runner / Layer-3 validation harness)\n", output_path, classname) else "",
+  sprintf("  - %s/run_%s.R                (R runner / Layer-3 validation harness)\n", output_path, classname) else "",
 if (backend %in% c("Python","both"))
-  sprintf("  - %s/%s_runner.py            (Python runner / Layer-3 validation harness)\n", output_path, classname) else "",
+  sprintf("  - %s/run_%s.py               (Python runner / Layer-3 validation harness)\n", output_path, classname) else "",
 if (identical(backend, "both"))
   paste0("  - backend=both -> the ONE .cpp above must contain BOTH an RCPP_MODULE\n",
          "    AND a PYBIND11_MODULE, each under its `#ifdef AI4BAYESCODE_RCPP_MODULE`\n",
@@ -180,12 +181,12 @@ if (identical(backend, "both"))
 "  (Compile-pitfall + full API details are in codegen_cpp.md + the reference\n",
 "   examples; READ them, do not guess.)\n",
 "\nVALIDATION PROTOCOL (how the generator detects success -- keep this EXACT):\n",
-"  - You MUST emit a validation runner (the *_runner file above) whose FULL structure\n",
+"  - You MUST emit a validation runner (the run_* file above) whose FULL structure\n",
 "    is in codegen_r_runner.md / codegen_python_runner.md (FOLLOW it): simulate data at\n",
-"    known values; run TWO over-dispersed chains, each doing step -> readapt_NUTS ->\n",
-"    step for a NUTS/joint_nuts model; rank-normalized R-hat across the chains. Its VERY\n",
-"    LAST printed line MUST be EXACTLY one of:\n",
-"           AI4BAYES_VALIDATE: PASS                    (max rank-R-hat < 1.01)\n",
+"    known values; run TWO over-dispersed chains, each with the run_chain body that\n",
+"    skill prescribes for the composite; rank-normalized R-hat across the chains. Its\n",
+"    VERY LAST printed line MUST be EXACTLY one of:\n",
+"           AI4BAYES_VALIDATE: PASS                    (max rank-R-hat < 1.05)\n",
 "           AI4BAYES_VALIDATE: FAIL maxRhat=<value>    (otherwise)\n",
 "  - The generator runs this runner and greps stdout for `AI4BAYES_VALIDATE: PASS`; on\n",
 "    ANY miss (compile error, runner error, or non-convergence) it feeds the output\n",
@@ -193,8 +194,9 @@ if (identical(backend, "both"))
 "    runner ALWAYS runs for validation, regardless of the harness-deliverable choice.\n",
 "    That codegen.md choice governs only what is SHIPPED, and its DEFAULT is to ALSO\n",
 "    deliver a CLEAN usage-example script (the validation harness is NOT shipped by\n",
-"    default) -- so UNLESS the user opts to ship the full harness, emit a clean\n",
-"    usage-example script as the deliverable too. Never drop the AI4BAYES_VALIDATE runner.\n",
+"    default). The usage example is written only after the validator PASS: do NOT emit\n",
+"    it with the .cpp and the runner; after the PASS the generator sends one further\n",
+"    message that requests it. Never drop the AI4BAYES_VALIDATE runner.\n",
 "\n---\nModel description:\n", description, "\n")
 }
 
@@ -340,6 +342,24 @@ if (identical(backend, "both"))
 "`// path: <out>/<file>` (the same paths as before). The runner MUST still print\n",
 "`AI4BAYES_VALIDATE: PASS` (or `AI4BAYES_VALIDATE: FAIL maxRhat=<v>`) as its very\n",
 "last line so the generator can re-check convergence.\n")
+}
+
+# Build the message sent after a validator PASS. It requests the usage example,
+# which codegen_r_runner.md / codegen_python_runner.md (Sec.9, item 4) prescribe
+# only after the PASS; `classname` is the class of the validated .cpp.
+#' @keywords internal
+#' @noRd
+.ai4b_example_msg <- function(backend, output_path, classname) {
+    ex <- c(if (backend %in% c("R", "both")) sprintf("`%s/example_%s.R`", output_path, classname),
+            if (backend %in% c("Python", "both")) sprintf("`%s/example_%s.py`", output_path, classname))
+    paste0(
+"Validation PASSED (`AI4BAYES_VALIDATE: PASS`). If the user chose to ship the full\n",
+"runtime validation code, reply without a code block. Otherwise (the default) emit the\n",
+"usage example ", paste(ex, collapse = " and "), " now, following the\n",
+"'Usage-example template' section of codegen_r_runner.md / codegen_python_runner.md,\n",
+"each as a fenced code block whose first line is `// path: <out>/<file>`. Emit only the\n",
+"example file(s): the validated .cpp and runner are final, and no other block of this\n",
+"reply is written.\n")
 }
 
 # ---------------------------------------------------------------------------
@@ -1387,11 +1407,13 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 
 # Factor the emitted-text -> files step out of the generate loop so each attempt
 # can rewrite files and locate the runner. Returns list(files, cpp_path,
-# runner_path); runner_path = first emitted file matching `_runner\.R$`, else
-# `\.R$`, else NA.
+# runner_path); runner_path = first emitted file named `run_*.R`, else the first
+# `.R` file not named `example_*`, else NA. `examples = FALSE` writes every block
+# except the `example_*` files (the usage example is written only after a PASS);
+# `examples = TRUE` writes only the `example_*` blocks.
 #' @keywords internal
 #' @noRd
-.ai4b_write_emitted <- function(txt, output_path, classname) {
+.ai4b_write_emitted <- function(txt, output_path, classname, examples = FALSE) {
     dir.create(output_path, showWarnings = FALSE, recursive = TRUE)
     files <- character(0); cpp_path <- NA_character_
     for (blk in .ai4b_extract_code(txt)) {
@@ -1406,14 +1428,16 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
             # never honor an absolute path or a ".." that would escape the dir.
             path <- file.path(output_path, basename(path))
         }
+        if (grepl("^example_", basename(path)) != isTRUE(examples)) next
         dir.create(dirname(path), showWarnings = FALSE, recursive = TRUE)
         writeLines(blk$code, path)
         files <- c(files, path)
         if (grepl("\\.cpp$", path)) cpp_path <- path
     }
     runner_path <- {
-        r <- files[grepl("_runner\\.R$", files)]
-        if (!length(r)) r <- files[grepl("\\.R$", files)]
+        b <- basename(files)
+        r <- files[grepl("^run_.*[.]R$", b)]
+        if (!length(r)) r <- files[grepl("[.]R$", b) & !grepl("^example_", b)]
         if (length(r)) r[1] else NA_character_
     }
     list(files = files, cpp_path = cpp_path, runner_path = runner_path)
@@ -1431,9 +1455,10 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 #' writes the `.cpp` (+ runner) to `output_path`, then runs a MANDATORY
 #' validate -> repair-to-convergence loop: each attempt is compiled via
 #' [ai4bayescode_source()] and its runner executed; the runner must print
-#' `AI4BAYES_VALIDATE: PASS` (max rank-normalized R-hat < 1.01). On any failure the
+#' `AI4BAYES_VALIDATE: PASS` (max rank-normalized R-hat < 1.05). On any failure the
 #' compile / run output is fed back to the model for repair, up to `max_attempts`
-#' times. With no key it writes the prompt to `PROMPT.txt`.
+#' times. After a PASS, one further turn requests the usage example
+#' (`example_<Class>.R` / `.py`). With no key it writes the prompt to `PROMPT.txt`.
 #'
 #' @section Billing & security:
 #' A key bills pay-per-token; it is read from the provider env var (e.g.
@@ -1747,6 +1772,29 @@ ai4bayescode_generate <- function(model_description = NULL,
         result <- validate_fn(em$cpp_path, em$runner_path, classname, verbose)
         if (isTRUE(result$ok)) {
             if (verbose) message("Attempt ", attempt, ": validation PASSED.")
+            # The usage example is written only after the validator PASS
+            # (codegen_r_runner.md / codegen_python_runner.md Sec.9, item 4): one
+            # further turn requests it, and only its example_* blocks are written.
+            if (verbose) message("Requesting the usage example (one further turn) ...")
+            cls <- if (is.na(em$cpp_path)) classname else sub("[.]cpp$", "", basename(em$cpp_path))
+            ex <- tryCatch(
+                .ai4b_anthropic_turn(prompt$system,
+                                     c(msgs, list(list(role = "assistant", content = txt),
+                                                  list(role = "user", content =
+                                                       .ai4b_example_msg(backend, output_path, cls)))),
+                                     llm$model, effort, API_key, max_tokens, timeout, ask,
+                                     verbose, call = call),
+                error = function(e) {
+                    if (verbose) message("  (validated; the usage-example request failed: ",
+                                         conditionMessage(e), ")")
+                    NULL
+                })
+            if (!is.null(ex)) {
+                em$files <- c(em$files, .ai4b_write_emitted(ex$text, output_path, classname,
+                                                            examples = TRUE)$files)
+                txt <- paste0(txt, "\n\n", ex$text)
+                writeLines(txt, file.path(output_path, paste0(classname, "_transcript.md")))
+            }
             # Load the validated model into the CALLER's environment so the
             # class name is actually defined in their session (validation only
             # compiled it into a throwaway env). The build is cached by

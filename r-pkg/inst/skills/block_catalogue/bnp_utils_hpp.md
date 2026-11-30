@@ -20,7 +20,7 @@ refresher / Neal-Algorithm-2/8 composition:
   auxiliary `eta ~ Beta(alpha + 1, n)`, so the truncated-SBP tail sticks
   never enter. Use this ONLY when the model really is a plain DP with a
   Gamma prior on alpha; for a swappable prior, or anything Pitman-Yor,
-  put `alpha` on a `nuts_block` over the Antoniak (k, n) marginal
+  put `alpha` on a `univariate_slice_sampling_block` over the Antoniak (k, n) marginal
   instead (see `DPGaussianMixture.cpp`).
 
 These are READ-ONLY pure functions; no class, no state. Useful

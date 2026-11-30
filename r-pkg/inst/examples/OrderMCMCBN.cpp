@@ -67,6 +67,9 @@
 //                                    major arma::vec; element (i,j) at index
 //                                    i + j*n; A[i,j]=1 ⇔ j is parent of i),
 //                                    "log_score" (length-1, log P(D | Λ)) }.
+//      get_current(TRUE) adds "data" (the N x n category codes, 0-based as
+//                                    the constructor rounds them, flattened
+//                                    column-major).
 //    * set_current(const state_map&) with "order" and "order_party" loads
 //                                    that partition exactly
 //                                    (order_mcmc_block::set_partition; nodes
@@ -77,8 +80,15 @@
 //                                    elements, and raises an error otherwise,
 //                                    including on a new model (the
 //                                    one-element partition). sampled_DAG /
-//                                    log_score are derived and rejected if
-//                                    passed. After a load, get_current(),
+//                                    log_score are read-only: accepted, no
+//                                    effect. "data" (DATA, as get_current(TRUE)
+//                                    returns it; N may change, n may not)
+//                                    rebuilds the block from the new data at
+//                                    the current partition; the stored
+//                                    sweeps stay, unless N changes, which
+//                                    clears them. Any other key, cardinalities
+//                                    and structure_prior included, is ignored
+//                                    with one warning. After a load, get_current(),
 //                                    predict_at() and the shared data keys
 //                                    order / order_party / order_sampled_DAG
 //                                    / order_log_score describe the loaded
@@ -107,8 +117,9 @@
 //                                    clear_history(). With keep_history off or
 //                                    last_draw_only = true: one row, the
 //                                    current DAG (get_current()'s
-//                                    sampled_DAG). new_data must be empty (no
-//                                    covariate inputs).
+//                                    sampled_DAG). There is no covariate
+//                                    input: every key of new_data is ignored
+//                                    with one warning.
 //    * get_history()  -> history_map { "order" (node sequences, 1-based as
 //                                    in get_current(); one row per sweep
 //                                    with keep_history, else the current
@@ -147,15 +158,20 @@
 //   cards <- rep(2, n)                                  # all variables binary
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(OrderMCMCBN, data, cards, "fk_eq2", 1.0, 3L, 20L, 4000L, 10.0, 0.5, numeric(0), seed, TRUE),
+//       function(seed) new(OrderMCMCBN, data = data, cardinalities = cards, structure_prior = "fk_eq2",
+//                          bdeu_alpha = 1.0, max_parents = 3L, candidate_top_C = 20L,
+//                          family_cache_F = 4000L, gamma_prune_nats = 10.0, prob_adjacent_swap = 0.5,
+//                          initial_order = numeric(0), rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 10000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]][c("order", "order_log_score")])   # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(OrderMCMCBN, data, cards, "fk_eq2", 1.0, 3L, 20L, 4000L, 10.0, 0.5,
-//            numeric(0), 7L, TRUE)   # structure_prior,bdeu_alpha,max_parents,top_C,cache_F,prune,p_adj,init_order=empty,seed,keep_history
+//   m <- new(OrderMCMCBN, data = data, cardinalities = cards, structure_prior = "fk_eq2",
+//            bdeu_alpha = 1.0, max_parents = 3L, candidate_top_C = 20L, family_cache_F = 4000L,
+//            gamma_prune_nats = 10.0, prob_adjacent_swap = 0.5, initial_order = numeric(0),
+//            rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500L); cur <- m$get_current(); str(cur); print(cur$sampled_DAG)
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -167,19 +183,24 @@
 //       data[:, j] = np.where(flipmask, 1.0 - data[:, j-1], data[:, j-1])
 //   cards = np.full(n, 2.0)                                        # all binary
 //   Mod = AI4BayesCode.example("OrderMCMCBN")
-//   # structure_prior ("uniform" | "fk_eq2"), then bdeu_alpha, max_parents, top_C,
-//   # cache_F, prune, p_adj, init_order(empty), seed, keep_history
+//   # structure_prior: "uniform" | "fk_eq2"; initial_order must be empty
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.OrderMCMCBN(data, cards, "fk_eq2", 1.0, 3, 20, 4000, 10.0, 0.5, np.zeros(0), seed, True),
+//       lambda seed: Mod.OrderMCMCBN(data=data, cardinalities=cards, structure_prior="fk_eq2",
+//                                    bdeu_alpha=1.0, max_parents=3, candidate_top_C=20,
+//                                    family_cache_F=4000, gamma_prune_nats=10.0,
+//                                    prob_adjacent_swap=0.5, initial_order=np.zeros(0),
+//                                    rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=10000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose({k: chains[0]["hist"][k] for k in ("order", "order_log_score")})   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.OrderMCMCBN(data, cards, "fk_eq2", 1.0, 3, 20, 4000, 10.0, 0.5,
-//                       np.zeros(0), 7, True)
+//   m = Mod.OrderMCMCBN(data=data, cardinalities=cards, structure_prior="fk_eq2",
+//                       bdeu_alpha=1.0, max_parents=3, candidate_top_C=20, family_cache_F=4000,
+//                       gamma_prune_nats=10.0, prob_adjacent_swap=0.5,
+//                       initial_order=np.zeros(0), rng_seed=7, keep_history=True)
 //   m.step(2500); cur = m.get_current(); print(cur["sampled_DAG"].reshape(n, n, order="F"))
 // @example:end
 
@@ -336,7 +357,9 @@ public:
                 "them."));
 
         // ---- shared_data setup -----------------------------------------
-        // No upstream data dependencies for the block.
+        // No upstream data dependencies for the block. cfg_ keeps the
+        // config: set_current(list(data = ...)) builds a block from it.
+        cfg_ = cfg;
         impl_->add_child(std::make_unique<order_mcmc_block>(std::move(cfg)));
 
         // Predict DAG: the DAG of a sweep is drawn given the partition
@@ -397,73 +420,141 @@ public:
         return out;
     }
 
+    // get_current(true) adds the DATA argument under its constructor name, in
+    // set_current's encoding: "data", the N x n category codes (0-based, as
+    // the constructor rounds them) flattened column-major.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data)
+            out["data"] = arma::vectorise(arma::conv_to<arma::mat>::from(cfg_.data));
+        return out;
+    }
+
     // "order" + "order_party": load that partition (set_partition).
     // "order" alone: order_mcmc_block::set_current, which loads nothing; it
     // returns when "order" equals the current node sequence of a partition
     // with two or more elements and throws otherwise.
+    // "data": a block built from the new data replaces the current one, at
+    // the current partition (or at the partition loaded in the same call).
     void set_current(const AI4BayesCode::state_map& params) {
+        // Keys outside this list (cardinalities and structure_prior among
+        // them) are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("OrderMCMCBN::set_current", params,
+            {"order", "order_party",          // parameters
+             "data",                          // DATA, constructor name
+             "sampled_DAG", "log_score"});    // read-only keys of get_current()
         auto* blk = dynamic_cast<order_mcmc_block*>(&impl_->child(0));
         if (!blk) ai4b::stop("internal: child 0 is not order_mcmc_block");
 
-        // sampled_DAG and log_score are derived; reject set on them.
-        if (params.count("sampled_DAG"))
-            ai4b::stop("set_current: 'sampled_DAG' is derived from the "
-                       "partition; pass 'order' and 'order_party' to update "
-                       "state");
-        if (params.count("log_score"))
-            ai4b::stop("set_current: 'log_score' is derived; pass 'order' "
-                       "and 'order_party'");
-
+        // sampled_DAG and log_score are read-only: step() or a load draws
+        // the DAG, and log_score is computed from the partition and the
+        // data, so these keys change nothing, whatever their values.
+        // Every key is checked before anything is written.
         auto it_order = params.find("order");
         auto it_party = params.find("order_party");
-        if (it_order == params.end()) {
-            if (it_party != params.end())
-                ai4b::stop("set_current: 'order_party' needs 'order', the "
-                           "node sequence of the same partition");
-            return;
-        }
-        const arma::vec& ord = it_order->second;
-        if (ord.n_elem != n_)
-            ai4b::stop("set_current: order length must equal n");
-        arma::uvec permy(n_);
-        std::vector<char> seen(n_, 0);
-        for (std::size_t i = 0; i < n_; ++i) {
-            const double d = ord[i];
-            // d in [0.5, n + 0.5) <=> llround(d) in 1..n (1-based)
-            if (!(d >= 0.5 && d < static_cast<double>(n_) + 0.5))
-                ai4b::stop("set_current: 'order' must be a permutation of "
-                           "1..n (1-based)");
-            const std::size_t v = static_cast<std::size_t>(std::llround(d)) - 1;
-            if (seen[v])
-                ai4b::stop("set_current: 'order' must be a permutation of "
-                           "1..n (1-based)");
-            seen[v] = 1;
-            permy[i] = v;
+        auto it_data  = params.find("data");
+        if (it_order == params.end() && it_party != params.end())
+            ai4b::stop("set_current: 'order_party' needs 'order', the "
+                       "node sequence of the same partition");
+
+        // data: N x n category codes, flattened column-major; n is fixed.
+        arma::imat codes;
+        bool data_changed = false;
+        if (it_data != params.end()) {
+            const arma::vec& dv = it_data->second;
+            if (dv.n_elem == 0 || dv.n_elem % n_ != 0)
+                ai4b::stop("OrderMCMCBN::set_current: data has %d elements, not a "
+                           "positive multiple of n = %d (ncol(data)); construct a "
+                           "new model to change n", (int)dv.n_elem, (int)n_);
+            const std::size_t N_new = dv.n_elem / n_;
+            codes.set_size(N_new, n_);
+            for (std::size_t j = 0; j < n_; ++j)
+                for (std::size_t i = 0; i < N_new; ++i) {
+                    const double v = dv[i + j * N_new];
+                    const double r = static_cast<double>(cfg_.cardinalities[j]);
+                    // v in (-0.5, r - 0.5) <=> llround(v) in 0..r-1
+                    if (!(v > -0.5 && v < r - 0.5))
+                        ai4b::stop("OrderMCMCBN::set_current: data[%d, %d] = %g is not "
+                                   "a category code 0..%d of variable %d",
+                                   (int)i + 1, (int)j + 1, v, (int)r - 1, (int)j + 1);
+                    codes(i, j) = static_cast<arma::sword>(std::llround(v));
+                }
+            data_changed = codes.n_rows != cfg_.data.n_rows ||
+                           arma::accu(codes != cfg_.data) > 0;
         }
 
+        arma::uvec permy(n_), party;
+        if (it_order != params.end()) {
+            const arma::vec& ord = it_order->second;
+            if (ord.n_elem != n_)
+                ai4b::stop("OrderMCMCBN::set_current: order has length %d, expected "
+                           "n = %d", (int)ord.n_elem, (int)n_);
+            std::vector<char> seen(n_, 0);
+            for (std::size_t i = 0; i < n_; ++i) {
+                const double d = ord[i];
+                // d in [0.5, n + 0.5) <=> llround(d) in 1..n (1-based)
+                if (!(d >= 0.5 && d < static_cast<double>(n_) + 0.5))
+                    ai4b::stop("set_current: 'order' must be a permutation of "
+                               "1..n (1-based); order[%d] = %g", (int)i + 1, d);
+                const std::size_t v = static_cast<std::size_t>(std::llround(d)) - 1;
+                if (seen[v])
+                    ai4b::stop("set_current: 'order' must be a permutation of "
+                               "1..n (1-based); %d appears twice", (int)v + 1);
+                seen[v] = 1;
+                permy[i] = v;
+            }
+        }
         if (it_party != params.end()) {
             const arma::vec& pv = it_party->second;
-            arma::uvec party(pv.n_elem);
+            party.set_size(pv.n_elem);
             std::size_t total = 0;
             for (std::size_t t = 0; t < pv.n_elem; ++t) {
                 const double d = pv[t];
                 if (!(d >= 0.5 && d < static_cast<double>(n_ - total) + 0.5))
                     ai4b::stop("set_current: 'order_party' must hold element "
-                               "sizes >= 1 that sum to n");
+                               "sizes >= 1 that sum to n = %d; order_party[%d] = %g",
+                               (int)n_, (int)t + 1, d);
                 party[t] = static_cast<arma::uword>(std::llround(d));
                 total += party[t];
             }
             if (total != n_)
                 ai4b::stop("set_current: 'order_party' must hold element "
-                           "sizes >= 1 that sum to n");
+                           "sizes >= 1 that sum to n = %d; they sum to %d",
+                           (int)n_, (int)total);
+        }
+
+        // New data: the block builds its score cache from the data at
+        // construction, so a block built from the new data is loaded with
+        // the current partition and, below, replaces the current block.
+        std::unique_ptr<order_mcmc_block> fresh;
+        if (data_changed) {
+            order_mcmc_block_config cfg = cfg_;
+            cfg.data = codes;
+            const auto& cur = blk->partition();
+            arma::uvec cur_permy(n_), cur_party(cur.party.size());
+            for (std::size_t p = 0; p < n_; ++p) cur_permy[p] = cur.permy[p];
+            for (std::size_t t = 0; t < cur.party.size(); ++t) cur_party[t] = cur.party[t];
             try {
-                blk->set_partition(permy, party);
+                fresh = std::make_unique<order_mcmc_block>(std::move(cfg));
+                fresh->set_partition(cur_permy, cur_party);
+            } catch (const std::exception& e) {
+                ai4b::stop(std::string("OrderMCMCBN::set_current: data: ") + e.what());
+            }
+        }
+
+        // The partition is loaded into the block that the next step()
+        // updates (the new block, if any): a load that raises leaves the
+        // state unchanged.
+        order_mcmc_block& target = fresh ? *fresh : *blk;
+        if (it_order != params.end() && it_party != params.end()) {
+            try {
+                target.set_partition(permy, party);
             } catch (const std::invalid_argument& e) {
                 ai4b::stop(std::string("set_current: ") + e.what());
             }
-        } else {
+        } else if (it_order != params.end()) {
             try {
-                blk->set_current(arma::conv_to<arma::vec>::from(permy));
+                target.set_current(arma::conv_to<arma::vec>::from(permy));
             } catch (const std::invalid_argument&) {
                 ai4b::stop(std::string(
                     "set_current: a node sequence does not give the element "
@@ -476,11 +567,30 @@ public:
                     "..., 'order_party': ...}))."));
             }
         }
+
+        if (fresh) {
+            // The stored sweeps stay (archived, get_history() and predict_at()
+            // list them first); a new N discards them, as the mixin's
+            // clear_history() does (impl_, then clear_extra_history_()).
+            if (keep_history_) {
+                if (codes.n_rows != cfg_.data.n_rows) {
+                    impl_->clear_history();
+                    clear_extra_history_();
+                } else {
+                    archive_history_(*blk);
+                }
+            }
+            const bool frozen = blk->is_frozen();
+            *blk = std::move(*fresh);
+            blk->set_keep_history(keep_history_);
+            if (frozen) blk->freeze();
+            cfg_.data = std::move(codes);
+        }
         // Writes the block's outputs to the shared data keys order,
         // order_party, order_sampled_DAG and order_log_score (the DAG is the
         // block's sampled_dag()) and marks the composite's current() for
         // rebuild.
-        impl_->sync_child(0);
+        if (fresh || it_order != params.end()) impl_->sync_child(0);
     }
 
     /// predict_at(new_data) is predict_at(new_data, false).
@@ -503,20 +613,25 @@ public:
     /// keep_history off or last_draw_only = true, the single row is the
     /// current DAG (the block's sampled_dag()).
     /// Neither form changes the stored history or the state, and nothing is
-    /// drawn: predict_rng_ is not used.
-    /// OrderMCMCBN has no covariate inputs, so new_data must be empty.
+    /// drawn: predict_rng_ is not used. The stored sweeps of a block that a
+    /// data write replaced come first (see set_current).
+    /// OrderMCMCBN has no covariate inputs: every key of new_data is ignored
+    /// with one warning.
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
-        if (!new_data.empty())
-            ai4b::stop("OrderMCMCBN has no covariate inputs. "
-                       "predict_at() takes an empty map/list.");
         const bool use_history = keep_history_ && !last_draw_only;
+        // No data input is declared: every key of new_data is ignored, with
+        // one warning that names it.
+        ai4b::warn_ignored_predict_keys("OrderMCMCBN::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
         const auto* blk = dynamic_cast<const order_mcmc_block*>(
             &impl_->child(0));
         if (!blk) ai4b::stop("internal: child 0 is not order_mcmc_block");
 
-        const std::vector<std::uint64_t>& stored = blk->sampled_dag_history();
+        std::vector<std::uint64_t> stored = old_dag_;
+        const std::vector<std::uint64_t>& blk_dags = blk->sampled_dag_history();
+        stored.insert(stored.end(), blk_dags.begin(), blk_dags.end());
         AI4BayesCode::history_map out;
         out.emplace("sampled_DAG", (use_history && !stored.empty())
                                        ? dag_rows_(stored)
@@ -527,12 +642,32 @@ public:
     AI4BayesCode::dag_info     get_dag()     const { return impl_->get_dag(); }
 
     // The composite's history (order, order_log_score) with "order" 1-based,
-    // as in get_current().
+    // as in get_current(). The stored sweeps of a block that a data write
+    // replaced come first; without a stored sweep of the current block, its
+    // single row (the current order) is not a stored sweep and is left out.
     AI4BayesCode::history_map  get_history() const {
         AI4BayesCode::history_map h = impl_->get_history();
+        if (old_log_score_.n_rows > 0) {
+            const auto ls = h.find("order_log_score");
+            arma::mat order_rows = old_order_, score_rows = old_log_score_;
+            if (ls != h.end()) {
+                order_rows = arma::join_cols(order_rows, h.at("order"));
+                score_rows = arma::join_cols(score_rows, ls->second);
+            }
+            h["order"] = std::move(order_rows);
+            h["order_log_score"] = std::move(score_rows);
+        }
         const auto it = h.find("order");
         if (it != h.end()) it->second += 1.0;
         return h;
+    }
+
+    // Called by the mixin's clear_history() after impl_->clear_history():
+    // empties the archived sweeps (see set_current).
+    void clear_extra_history_() {
+        old_order_.reset();
+        old_log_score_.reset();
+        old_dag_.clear();
     }
 
     // freeze / unfreeze: "order_party" names the "order" block (the node
@@ -565,6 +700,19 @@ public:
 
 private:
     using mixin_ = AI4BayesCode::kernel_control_mixin<OrderMCMCBN>;
+
+    // Appends the stored sweeps of blk (0-based orders, log-scores, DAG
+    // masks) to the archived sweeps, which get_history() and predict_at()
+    // list before those of the current block.
+    void archive_history_(const order_mcmc_block& blk) {
+        const AI4BayesCode::history_map h = blk.get_history();
+        const auto ls = h.find("order_log_score");
+        if (ls == h.end()) return;                    // no stored sweep
+        old_order_     = arma::join_cols(old_order_, h.at("order"));
+        old_log_score_ = arma::join_cols(old_log_score_, ls->second);
+        const std::vector<std::uint64_t>& d = blk.sampled_dag_history();
+        old_dag_.insert(old_dag_.end(), d.begin(), d.end());
+    }
 
     // DAGs given as n parent masks each (element r*n + i of `masks`: bit j
     // set when j is a parent of node i in DAG r), as a (number of DAGs) x n*n
@@ -609,6 +757,10 @@ private:
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
     std::size_t                      n_ = 0;
+    order_mcmc_block_config          cfg_;           // the block's config; data = the current codes
+    arma::mat                        old_order_;     // archived stored sweeps: 0-based orders,
+    arma::mat                        old_log_score_; //   log-scores,
+    std::vector<std::uint64_t>       old_dag_;       //   DAG masks (n per sweep)
 };
 
 // ============================================================================
@@ -641,22 +793,25 @@ RCPP_MODULE(OrderMCMCBN_module) {
             "prob_adjacent_swap applies only to the order method.")
         .method("step", (void (OrderMCMCBN::*)())    &OrderMCMCBN::step, "Run one sweep.")
         .method("step", (void (OrderMCMCBN::*)(int)) &OrderMCMCBN::step, "Run n sweeps.")
-        .method("get_current", &OrderMCMCBN::get_current,
-                "Returns list(order = partition node sequence, 1-based, "
-                "element 0 first (children before parents; rev(order) lists "
-                "parents first), order_party = element sizes, "
-                "sampled_DAG = n*n flattened COLUMN-MAJOR adjacency "
-                "(A[i,j]=1 ⇔ j is parent of i; 1-based indices), "
-                "log_score = log P(D | partition)).")
+        AI4BAYESCODE_BIND_GET_CURRENT(OrderMCMCBN)
         .method("set_current", &OrderMCMCBN::set_current,
-                "set_current(list(order = ..., order_party = ...)) loads that "
-                "partition exactly (values as get_current() returns them; "
-                "nodes are sorted within each element). 'order' alone loads "
-                "nothing: it is accepted only when it equals the current node "
-                "sequence of a partition with two or more elements, and is an "
-                "error otherwise, including on a new model. sampled_DAG and "
-                "log_score are derived and rejected. freeze() and unfreeze() "
-                "accept 'order_party' as a name of the 'order' block, so "
+                "Parameters: set_current(list(order = ..., order_party = ...)) "
+                "loads that partition exactly (values as get_current() returns "
+                "them; nodes are sorted within each element). 'order' alone "
+                "loads nothing: it is accepted only when it equals the current "
+                "node sequence of a partition with two or more elements, and "
+                "is an error otherwise, including on a new model. DATA: data "
+                "(N x n category codes 0..r_j-1, flattened column-major, as "
+                "get_current(TRUE) returns it); N may change and n may not; a "
+                "new value rebuilds the block from it at the current partition "
+                "(or the one loaded in the same call); the stored sweeps stay, "
+                "unless N changes, which clears them. Read-only keys, accepted "
+                "and changing nothing: sampled_DAG (drawn by step() or by a "
+                "load) and log_score (computed from the partition and the "
+                "data). STRUCTURE arguments cardinalities and structure_prior "
+                "are fixed at construction; they and any other key are ignored "
+                "with one warning. freeze() and unfreeze() accept "
+                "'order_party' as a name of the 'order' block, so "
                 "ai4bayescode_new_frozen(..., fixed = list(order = ..., "
                 "order_party = ...)) loads the partition and freezes the "
                 "block at it.")
@@ -673,7 +828,8 @@ RCPP_MODULE(OrderMCMCBN_module) {
                 "later load, so the rows of held sweeps are copies of one DAG; "
                 "one row, the current DAG, before the first sweep or right "
                 "after clear_history(). keep_history = FALSE: one row, the "
-                "current DAG. No covariate inputs: the list must be empty.")
+                "current DAG. No covariate inputs: every key of the list is "
+                "ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (OrderMCMCBN::*)(const AI4BayesCode::state_map&, bool) const)
                     &OrderMCMCBN::predict_at,
@@ -722,20 +878,24 @@ PYBIND11_MODULE(OrderMCMCBN, m) {
              "method.")
         .def("step", (void (OrderMCMCBN::*)())    &OrderMCMCBN::step, "Run one sweep.")
         .def("step", (void (OrderMCMCBN::*)(int)) &OrderMCMCBN::step,        pybind11::arg("n_steps"))
-        .def("get_current", &OrderMCMCBN::get_current,
-             "Returns {'order': partition node sequence, 1-based, element 0 "
-             "first (children before parents; order[::-1] lists parents "
-             "first), 'order_party': element sizes, 'sampled_DAG': n*n "
-             "flattened COLUMN-MAJOR adjacency (A[i,j]=1 <=> j is parent of "
-             "i), 'log_score': log P(D | partition)}.")
+        AI4BAYESCODE_PYBIND_GET_CURRENT(OrderMCMCBN)
         .def("set_current", &OrderMCMCBN::set_current, pybind11::arg("params"),
-             "set_current({'order': ..., 'order_party': ...}) loads that "
-             "partition exactly (values as get_current() returns them; nodes "
-             "are sorted within each element). 'order' alone loads nothing: "
-             "it is accepted only when it equals the current node sequence "
-             "of a partition with two or more elements, and is an error "
-             "otherwise, including on a new model. 'sampled_DAG' and "
-             "'log_score' are derived and rejected. freeze() and unfreeze() "
+             "Parameters: set_current({'order': ..., 'order_party': ...}) "
+             "loads that partition exactly (values as get_current() returns "
+             "them; nodes are sorted within each element). 'order' alone "
+             "loads nothing: it is accepted only when it equals the current "
+             "node sequence of a partition with two or more elements, and is "
+             "an error otherwise, including on a new model. DATA: 'data' (N x "
+             "n category codes 0..r_j-1, flattened column-major, as "
+             "get_current(include_data=True) returns it); N may change and n "
+             "may not; a new value rebuilds the block from it at the current "
+             "partition (or the one loaded in the same call); the stored "
+             "sweeps stay, unless N changes, which clears them. Read-only "
+             "keys, accepted and changing nothing: 'sampled_DAG' (drawn by "
+             "step() or by a load) and 'log_score' (computed from the "
+             "partition and the data). STRUCTURE arguments cardinalities and "
+             "structure_prior are fixed at construction; they and any other "
+             "key are ignored with one warning. freeze() and unfreeze() "
              "accept 'order_party' as a name of the 'order' block, so "
              "new_frozen(..., fixed={'order': ..., 'order_party': ...}) "
              "loads the partition and freezes the block at it.")
@@ -755,7 +915,8 @@ PYBIND11_MODULE(OrderMCMCBN, m) {
              "one row, the current DAG, before the first sweep or right after "
              "clear_history(). keep_history=False or last_draw_only=True: "
              "one row, the current DAG; the stored history is not changed. "
-             "No covariate inputs: new_data must be empty.")
+             "No covariate inputs: every key of new_data is ignored with one "
+             "warning.")
         .def("get_dag",     &OrderMCMCBN::get_dag)
         .def("get_history", &OrderMCMCBN::get_history,
              "Returns {'order': node sequences, 1-based as in get_current(), "
@@ -800,7 +961,7 @@ int main() {
 
     // ---- Simulate the chain BN -------------------------------------------
     std::mt19937_64 sim(123);
-    std::uniform_real_distribution<double> U(0.0, 1.0);
+    std::uniform_real_distribution<double> U(0.0, 1.0);   // U(0, 1), on [0, 1); E[X] = 0.5
     arma::mat data(N, n, arma::fill::zeros);   // integer-valued (0/1) doubles
     for (std::size_t r = 0; r < N; ++r) {
         int prev = (U(sim) < 0.5) ? 1 : 0;   // X0 ~ Bernoulli(0.5)

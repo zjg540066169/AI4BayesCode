@@ -16,9 +16,10 @@ is written to ``output_path/PROMPT.txt``.
 Validation is MANDATORY and runs a validate -> repair-to-convergence loop: each
 generation attempt is compiled (``AI4BayesCode.source``) and its emitted Python
 runner is executed; the runner MUST print ``AI4BAYES_VALIDATE: PASS`` as its final
-line (max rank-normalized R-hat < 1.01 across two chains). On any failure the
+line (max rank-normalized R-hat < 1.05 across two chains). On any failure the
 compile / run output is fed back to the model for repair, up to ``max_attempts``
-times.
+times. After a PASS, one further turn requests the usage example
+(``example_<Class>.R`` / ``.py``).
 """
 
 from __future__ import annotations
@@ -138,9 +139,9 @@ def _build_user(description, backend, output_path, classname, priors, max_attemp
                 confirm_model=False):
     runner = ""
     if backend in ("R", "both"):
-        runner += f"  - {output_path}/{classname}_runner.R             (R runner / Layer-3 harness)\n"
+        runner += f"  - {output_path}/run_{classname}.R                (R runner / Layer-3 harness)\n"
     if backend in ("Python", "both"):
-        runner += f"  - {output_path}/{classname}_runner.py            (Python runner)\n"
+        runner += f"  - {output_path}/run_{classname}.py               (Python runner)\n"
     if backend == "both":
         runner += ("  - backend=both -> the ONE .cpp above must contain BOTH an RCPP_MODULE\n"
                    "    AND a PYBIND11_MODULE, each under its `#ifdef AI4BAYESCODE_RCPP_MODULE`\n"
@@ -193,12 +194,12 @@ f"{runner}"
 "  (Compile-pitfall + full API details are in codegen_cpp.md + the reference\n"
 "   examples; READ them, do not guess.)\n"
 "\nVALIDATION PROTOCOL (how the generator detects success -- keep this EXACT):\n"
-"  - You MUST emit a validation runner (the *_runner file above) whose FULL structure\n"
+"  - You MUST emit a validation runner (the run_* file above) whose FULL structure\n"
 "    is in codegen_python_runner.md / codegen_r_runner.md (FOLLOW it): simulate data at\n"
-"    known values; run TWO over-dispersed chains, each doing step -> readapt_NUTS ->\n"
-"    step for a NUTS/joint_nuts model; rank-normalized R-hat across the chains. Its VERY\n"
-"    LAST printed line MUST be EXACTLY one of:\n"
-"        AI4BAYES_VALIDATE: PASS                    (max rank-R-hat < 1.01)\n"
+"    known values; run TWO over-dispersed chains, each with the run_chain body that\n"
+"    skill prescribes for the composite; rank-normalized R-hat across the chains. Its\n"
+"    VERY LAST printed line MUST be EXACTLY one of:\n"
+"        AI4BAYES_VALIDATE: PASS                    (max rank-R-hat < 1.05)\n"
 "        AI4BAYES_VALIDATE: FAIL maxRhat=<value>    (otherwise)\n"
 "  - The generator runs this runner and greps stdout for `AI4BAYES_VALIDATE: PASS`; on\n"
 "    ANY miss (compile error, runner error, or non-convergence) it feeds the output\n"
@@ -206,8 +207,9 @@ f"{runner}"
 "    runner ALWAYS runs for validation, regardless of the harness-deliverable choice.\n"
 "    That codegen.md choice governs only what is SHIPPED, and its DEFAULT is to ALSO\n"
 "    deliver a CLEAN usage-example script (the validation harness is NOT shipped by\n"
-"    default) -- so UNLESS the user opts to ship the full harness, emit a clean\n"
-"    usage-example script as the deliverable too. Never drop the AI4BAYES_VALIDATE runner.\n"
+"    default). The usage example is written only after the validator PASS: do NOT emit\n"
+"    it with the .cpp and the runner; after the PASS the generator sends one further\n"
+"    message that requests it. Never drop the AI4BAYES_VALIDATE runner.\n"
 "\n---\nModel description:\n" + description + "\n")
 
 
@@ -363,8 +365,8 @@ def _validate(cpp_path, runner_path, classname, verbose: bool = False) -> dict:
     # ---- 3. run the runner; capture stdout+stderr ----
     # Launch the runner by its ABSOLUTE path (found from ANY cwd -- passing the
     # relative runner_path as the script arg while setting cwd to its parent used to
-    # DOUBLE the folder: "./generated/X_runner.py" + cwd "./generated" ->
-    # "generated/generated/X_runner.py: No such file"). The runner then compiles its
+    # DOUBLE the folder: "./generated/run_X.py" + cwd "./generated" ->
+    # "generated/generated/run_X.py: No such file"). The runner then compiles its
     # .cpp via a RELATIVE path whose convention VARIES: some emit source("<Class>.cpp")
     # (relative to the runner's OWN dir), others source("<out>/<Class>.cpp") (relative
     # to the PROJECT ROOT). So run from the runner's own dir FIRST; if it did NOT print
@@ -471,6 +473,26 @@ f"-----\n{result.get('detail', '')}\n-----\n\n"
 "`// path: <out>/<file>` (the same paths as before). The runner MUST still print\n"
 "`AI4BAYES_VALIDATE: PASS` (or `AI4BAYES_VALIDATE: FAIL maxRhat=<v>`) as its very\n"
 "last line so the generator can re-check convergence.\n")
+
+
+def _example_msg(backend: str, output_path: str, classname: str) -> str:
+    """Build the message sent after a validator PASS. It requests the usage example,
+    which codegen_r_runner.md / codegen_python_runner.md (Sec.9, item 4) prescribe
+    only after the PASS; ``classname`` is the class of the validated .cpp (mirror of
+    the R ``.ai4b_example_msg``)."""
+    ex = []
+    if backend in ("R", "both"):
+        ex.append(f"`{output_path}/example_{classname}.R`")
+    if backend in ("Python", "both"):
+        ex.append(f"`{output_path}/example_{classname}.py`")
+    return (
+"Validation PASSED (`AI4BAYES_VALIDATE: PASS`). If the user chose to ship the full\n"
+"runtime validation code, reply without a code block. Otherwise (the default) emit the\n"
+f"usage example {' and '.join(ex)} now, following the\n"
+"'Usage-example template' section of codegen_r_runner.md / codegen_python_runner.md,\n"
+"each as a fenced code block whose first line is `// path: <out>/<file>`. Emit only the\n"
+"example file(s): the validated .cpp and runner are final, and no other block of this\n"
+"reply is written.\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1235,12 +1257,14 @@ def _anthropic_turn(system, msgs, *, call, ask, verbose=False, max_subturns=30):
     raise RuntimeError(f"generate: exceeded {max_subturns} conversation turns")
 
 
-def _write_emitted(txt, output_path, classname):
+def _write_emitted(txt, output_path, classname, examples=False):
     """Extract the emitted fenced blocks to files and locate the runner.
 
     Returns ``(files, cpp_path, runner_path)``; ``runner_path`` = first emitted
-    file matching ``*_runner.py``, else ``*.py``, else None (mirror of the R
-    ``.ai4b_write_emitted``).
+    file named ``run_*.py``, else the first ``*.py`` not named ``example_*``, else
+    None (mirror of the R ``.ai4b_write_emitted``). ``examples=False`` writes every
+    block except the ``example_*`` files (the usage example is written only after a
+    PASS); ``examples=True`` writes only the ``example_*`` blocks.
     """
     out = Path(output_path); out.mkdir(parents=True, exist_ok=True)
     files: list[str] = []
@@ -1257,14 +1281,18 @@ def _write_emitted(txt, output_path, classname):
             # model-provided filename: confine to output_path via .name --
             # never honor an absolute path or a ".." that would escape the dir.
             pp = out / Path(path).name
+        if pp.name.startswith("example_") != bool(examples):
+            continue
         pp.parent.mkdir(parents=True, exist_ok=True)
         pp.write_text(blk["code"], encoding="utf-8", newline="\n")
         files.append(str(pp))
         if str(pp).endswith(".cpp"):
             cpp_path = str(pp)
-    runners = [f for f in files if f.endswith("_runner.py")]
+    names = [Path(f).name for f in files]
+    runners = [f for f, n in zip(files, names) if n.startswith("run_") and n.endswith(".py")]
     if not runners:
-        runners = [f for f in files if f.endswith(".py")]
+        runners = [f for f, n in zip(files, names)
+                   if n.endswith(".py") and not n.startswith("example_")]
     runner_path = runners[0] if runners else None
     return files, cpp_path, runner_path
 
@@ -1322,8 +1350,9 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     Each generation attempt then runs a MANDATORY validate -> repair-to-convergence
     loop: the emitted ``.cpp`` is compiled (via ``AI4BayesCode.source``) and its
     Python runner executed; the runner must print ``AI4BAYES_VALIDATE: PASS`` (max
-    rank-normalized R-hat < 1.01). On any failure the compile / run output is fed
-    back to the model for repair, up to ``max_attempts`` times.
+    rank-normalized R-hat < 1.05). On any failure the compile / run output is fed
+    back to the model for repair, up to ``max_attempts`` times. After a PASS, one
+    further turn requests the usage example (``example_<Class>.R`` / ``.py``).
 
     ``max_tokens`` (``None`` default) imposes NO cap you chose -- the model produces
     up to its maximum (OpenAI: ``max_completion_tokens`` is omitted entirely;
@@ -1568,6 +1597,28 @@ def generate(model_description: str | None = None, *, classname: str | None = No
         if result_v.get("ok"):
             if verbose:
                 print(f"Attempt {attempt}: validation PASSED.")
+            # The usage example is written only after the validator PASS
+            # (codegen_r_runner.md / codegen_python_runner.md Sec.9, item 4): one
+            # further turn requests it, and only its example_* blocks are written.
+            if verbose:
+                print("Requesting the usage example (one further turn) ...")
+            cls = Path(cpp_path).stem if cpp_path else classname
+            try:
+                ex_txt, _, _ = _anthropic_turn(
+                    p["system"],
+                    msgs + [{"role": "assistant", "content": txt},
+                            {"role": "user",
+                             "content": _example_msg(backend, output_path, cls)}],
+                    call=call, ask=ask, verbose=verbose)
+            except Exception as e:  # noqa: BLE001  -- the sampler is already validated
+                ex_txt = None
+                if verbose:
+                    print(f"  (validated; the usage-example request failed: {e})")
+            if ex_txt is not None:
+                files = files + _write_emitted(ex_txt, output_path, classname,
+                                               examples=True)[0]
+                txt = txt + "\n\n" + ex_txt
+                (out / f"{classname}_transcript.md").write_text(txt, encoding="utf-8")
             break
         if attempt >= max_attempts:
             if verbose:

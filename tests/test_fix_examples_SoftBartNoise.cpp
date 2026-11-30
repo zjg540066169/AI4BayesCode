@@ -33,7 +33,15 @@
 //        predict_at(new X, true) returns one row. keep_tree = TRUE: 5 sweeps,
 //        set_current of y + 1.5 and 5 sweeps; predict_at at the training X
 //        gives f_softbart rows equal to the 10 history rows (to 1e-12), each
-//        with the mean of the y of its own sweep, and 10 rows of y_rep.
+//        with the mean of the y of its own sweep, and 10 rows of y_rep;
+//    C9  get_current(true) is get_current() plus X and y (the constructor
+//        values); set_current(get_current()) with an ignored key added
+//        throws nothing and leaves get_current() bit-identical; an ignored
+//        key next to sigma: sigma is applied;
+//    C10 N rule (fixed; the SoftBart kernel holds X and y with the N of
+//        construction): X, y, and X and y together, with another N each
+//        throw an error that names the fixed N, and leave get_current(true)
+//        and the history row counts unchanged; the model still steps.
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -268,6 +276,63 @@ int main() {
                     "mean of history row 6 - row 5 = %.4f (set_current of y + 1.5)\n", gap, jump);
         check(shape_ok && gap >= 0.0 && gap < 1e-12,
               "C8 keep_tree = TRUE: predict_at(training X) rows = history rows, each with its own m");
+    }
+
+    {
+        SoftBartNoise mc = make(X, y, 31);
+        mc.step(3);
+        const auto g0 = mc.get_current();
+        const auto gT = mc.get_current(true);
+        const auto gF = mc.get_current(false);
+        bool keys = gT.size() == g0.size() + 2 && gT.count("X") && gT.count("y") &&
+                    same_bits(gT.at("X"), arma::vec(arma::vectorise(X))) &&
+                    same_bits(gT.at("y"), y) && gF.size() == g0.size();
+        for (const auto& kv : g0)
+            keys = keys && same_bits(kv.second, gF.at(kv.first)) &&
+                   same_bits(kv.second, gT.at(kv.first));
+        AI4BayesCode::state_map rt = mc.get_current();
+        rt["no_such_key_xyz"] = arma::vec{1.0};
+        bool threw = false;
+        try { mc.set_current(rt); } catch (const std::exception&) { threw = true; }
+        const auto g1 = mc.get_current();
+        bool same = !threw && g1.size() == g0.size();
+        for (const auto& kv : g0) same = same && same_bits(kv.second, g1.at(kv.first));
+        AI4BayesCode::state_map s9;
+        s9["no_such_key_xyz"] = arma::vec{1.0};
+        s9["sigma"] = arma::vec{0.75};
+        mc.set_current(s9);
+        const bool applied = mc.get_current().at("sigma")[0] == 0.75;
+        check(keys && same && applied,
+              "C9 get_current(true) adds X and y; ignored keys change nothing; "
+              "sigma next to an ignored key is applied");
+    }
+
+    {
+        SoftBartNoise mn(X, y, 20, 2.0, 10.0, false, 37, 3.0, false, true);
+        mn.step(3);
+        const std::size_t N2 = 200;
+        AI4BayesCode::state_map sx, sy, sxy;
+        sx["X"]  = arma::vec(arma::vectorise(arma::mat(X2.rows(0, N2 - 1))));
+        sy["y"]  = arma::vec(y.head(N2));
+        sxy["X"] = sx.at("X");
+        sxy["y"] = sy.at("y");
+        const auto g0 = mn.get_current(true);
+        const auto h0 = mn.get_history();
+        bool ok = true;
+        for (const auto* s : {&sx, &sy, &sxy}) {
+            std::string msg;
+            try { mn.set_current(*s); } catch (const std::exception& e) { msg = e.what(); }
+            const auto g1 = mn.get_current(true);
+            bool same = g1.size() == g0.size();
+            for (const auto& kv : g0) same = same && same_bits(kv.second, g1.at(kv.first));
+            std::printf("C10 set_current with N = %u: \"%s\"\n", (unsigned)N2, msg.c_str());
+            ok = ok && msg.find("fixes N = 300") != std::string::npos && same;
+        }
+        const auto h1 = mn.get_history();
+        for (const auto& kv : h0) ok = ok && h1.at(kv.first).n_rows == kv.second.n_rows;
+        mn.step(1);
+        ok = ok && mn.get_history().at("f_softbart").n_rows == h0.at("f_softbart").n_rows + 1;
+        check(ok, "C10 another N is rejected naming the fixed N, and changes nothing");
     }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,

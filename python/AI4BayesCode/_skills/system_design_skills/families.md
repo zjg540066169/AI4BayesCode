@@ -11,7 +11,9 @@ Each family has its own setter naming; keep within the family.
 
 Every wrapper exposes `freeze(names)` / `unfreeze(names = <missing>)` /
 `get_frozen()` as kernel-control methods (see `interface.md` Sec.1 for the
-full contract). The per-family
+full contract). Wrapper-level freeze / get_frozen behaviour and naming
+(canonical `<child>.<slot>`, rjmcmc both-or-whole):
+`skills/stateful_interface.md` Sec.9. The per-family
 semantics of what "freezing" does are uniform in principle -- skip the child's
 `step()` and hold its shared_data key at the last-set value -- but the
 WHITELIST/BLACKLIST admission varies:
@@ -21,11 +23,11 @@ WHITELIST/BLACKLIST admission varies:
 | Family | Freeze effect | Notes |
 |---|---|---|
 | `nuts_block` | `step()` skipped; kernel state (mass matrix, step size) preserved; `readapt_NUTS` also no-op on this child | canonical use case (probit / sigma-fixed extension) |
-| `joint_nuts_block` | **v1: BOTH whole-block AND slot-level** (scope-bumped 2026-07-19). Passing the block's own name freezes all slots atomically; passing a slot name (sub-parameter in `slot_specs_`) freezes ONLY that slot -- the remaining slots continue to sample jointly, with the mass matrix re-projected onto the free-slot subspace (Welford covariance skips frozen rows/cols; leapfrog zeros momentum/gradient on frozen dims; constraint chain rule outputs are masked). This unblocks the probit / partial-fix extension pattern (freeze `log_sigma` slot inside `joint_nuts_block({beta, log_sigma})` to pin sigma at 1). Dim-changing slots (SIMPLEX / CHOLESKY_* / CORR_ / COV_) freeze via the `unc_offset` / `unc_dim` dual-offset scheme. See Sec.13 below for the integrator + Welford + constraint chain rule details. | `readapt_NUTS` on a slot-frozen joint block still runs; mass-matrix re-adaptation skips frozen dims. Whole-block freeze -> `readapt_NUTS` also no-op. |
+| `joint_nuts_block` | **v1: BOTH whole-block AND slot-level** (scope-bumped 2026-07-19). Passing the block's own name freezes all slots atomically; passing a slot name (sub-parameter in `slot_specs_`) freezes ONLY that slot -- the remaining slots continue to sample jointly, with the mass matrix re-projected onto the free-slot subspace (Welford covariance skips frozen rows/cols; leapfrog zeros momentum/gradient on frozen dims; constraint chain rule outputs are masked). This unblocks the probit / partial-fix extension pattern (freeze the `sigma` slot inside `joint_nuts_block({beta, sigma})` to pin sigma at 1). Dim-changing slots (SIMPLEX / CHOLESKY_* / CORR_ / COV_) freeze via the `unc_offset` / `unc_dim` dual-offset scheme. See Sec.13 below for the integrator + Welford + constraint chain rule details. | `readapt_NUTS` on a slot-frozen joint block still runs, with the frozen dims held fixed; it re-tunes the step size only (the mass matrix is kept). Whole-block freeze -> `readapt_NUTS` also no-op. |
 | `*_gibbs_block` (dirichlet / beta / binary / categorical / survival trio) | `step()` skipped; last draw held in shared_data | uniform; no derived-state hazard |
 | `gmrf_precision_block` / `gmrf_whitened_ess_block` | `step()` skipped; latent `x` held at last draw | mild derived state via `Q_fn(ctx)` -- if a hyperparam feeding Q moves while `x` is frozen, the effective conditional on `x` still makes sense (Gibbs-condition-on-x variant) |
 | `stick_breaking_block` / `normal_gamma_cluster_gibbs_block` | `step()` skipped; stick lengths / cluster params held | valid conditional; alpha etc. still sample |
-| `rjmcmc_block` | **v1 supports whole-block freeze AND simultaneous dual sub-key freeze; partial single-sub-key freeze is REFUSED** (2026-07-20 tightening of the 2026-07-19 sub-key scope-bump). Whole-block via `freeze("<name>")` atomically suppresses BOTH the trans-dim gamma sweep AND the `continuous_update` beta refresh. Dual sub-key via `freeze({"<name>.gamma", "<name>.beta"})` in the same call also atomically pins both. **A single sub-key freeze (e.g. `freeze("<name>.gamma")` alone) is REFUSED at step time** with `std::runtime_error` carrying the message `"rjmcmc joint move requires either freezing both sub-keys (gamma AND beta) simultaneously or freezing the whole rjmcmc_block; single sub-key freeze does not preserve pinning under joint proposals"`. Rationale: the trans-dim birth/death move updates (gamma_j, beta_j) as an atomic pair, so pinning only one sub-key does not preserve pinning under the joint proposal (this is the R3.b intrinsic hazard previously documented; the block now refuses it explicitly instead of silently under-pinning). `dim()` compile-time-fixed at 2p keeps concatenation type-stable through any freeze/unfreeze. | Enforcement is a step-guard inside `rjmcmc_block::step()`: `freeze_sub` records the flag; the guard fires when exactly one of `gamma_frozen_` / `beta_frozen_` is set at the next `step()` call. This allows the batched `freeze({"<name>.gamma", "<name>.beta"})` path to succeed (composite calls `freeze_sub` for each, then the next `step()` sees both flags equal). |
+| `rjmcmc_block` | **v1 supports whole-block freeze AND simultaneous dual sub-key freeze; partial single-sub-key freeze is REFUSED** (2026-07-20 tightening of the 2026-07-19 sub-key scope-bump). Whole-block via `freeze("<name>")` atomically suppresses BOTH the trans-dim gamma sweep AND the `continuous_update` beta refresh. Dual sub-key via `freeze({"<name>.gamma", "<name>.beta"})` in the same call also atomically pins both. **A single sub-key freeze (e.g. `freeze("<name>.gamma")` alone) is REFUSED at step time** with `std::runtime_error` carrying the message `"rjmcmc joint move requires either freezing both sub-keys (gamma AND beta) simultaneously or freezing the whole rjmcmc_block; single sub-key freeze does not preserve pinning under joint proposals"`. Rationale: the trans-dim birth/death move updates (gamma_j, beta_j) as an atomic pair, so pinning only one sub-key does not preserve pinning under the joint proposal (this is the R3.b intrinsic hazard previously documented; the block now refuses it explicitly instead of silently under-pinning). `dim()` compile-time-fixed at 2p keeps concatenation type-stable through any freeze/unfreeze. | Enforcement is a step-guard inside `rjmcmc_block::step()`: `freeze_sub` records the flag; the guard fires when exactly one of `gamma_frozen_` / `beta_frozen_` is set at the next `step()` call. This allows the batched `freeze({"<name>.gamma", "<name>.beta"})` path to succeed (composite calls `freeze_sub` for each, then both flags are equal at the next `step()`). `get_current()` carries two entries, `<gamma_key>` and `<beta_key>`, not nested under the block name. |
 
 **BLACKLIST (freeze -> ai4b::stop with reason):**
 
@@ -35,7 +37,6 @@ WHITELIST/BLACKLIST admission varies:
 | `genbart_block` | Same class as `bart_block`. Canonical error string: `"freezing genbart_block not supported: a fitted tree ensemble cannot be restored from a stored value. To make predictions at new data without changing the fitted model, use predict_at()."`. |
 | `hmm_block` | Latent state sequence z frozen while emission parameters sample yields mismatched conditioning (Baum-Welch forward pass depends on emissions). Silent bias. Canonical error string: `"freezing hmm_block not supported: the hidden state sequence has to be re-drawn whenever the emission parameters change, so holding it fixed would bias the other parameters."`. |
 | `vi_block` subclasses | Sec.18.4 invariant: composite writes `current_sample(rng)` (fresh q-draw) to shared_data each step, NOT `current()` (q-mean). Freezing VI breaks the hybrid q-sample stream -> MCMC siblings silently underestimate posterior variance. Error string: `"freezing VI blocks not supported: a frozen VI block would hand the same single draw to every other sampler, biasing their results."`. |
-
 | `softbart_block` | Same class as `bart_block`. Canonical error string: `"freezing softbart_block not supported: a fitted tree ensemble cannot be restored from a stored value. To make predictions at new data without changing the fitted model, use predict_at()."`. |
 
 **All FIVE error strings above contain the substring `"not supported"` verbatim** -- validator Check #26(b) uses `grepl("not supported", ...)` as a uniform blacklist-error test.
@@ -58,11 +59,10 @@ Validator Check #26 tests presence + gate + refreeze warning + stale-derived war
 
 `nuts_block` (single parameter, real or constrained) and
 `joint_nuts_block(_mixed)` (concatenated sub-parameters). Tier B
-setter: `set_current(arma::vec)` -- writes the unconstrained vector
-and updates the kernel's internal state. Tier A wrapper's
-`set_current(list(key = value))` routes `value` (arma::vec or
-scalar) through the constraint's `unconstrain(...)` before
-forwarding.
+setter: `set_current(arma::vec)` -- takes the natural-scale vector,
+unconstrains it internally and updates the kernel's internal state.
+Tier A wrapper's `set_current(list(key = value))` forwards `value`
+(arma::vec or scalar) on the natural scale.
 
 Data inputs for NUTS blocks: typically the response vector `y` and
 design matrix `X`. Updates happen via shared_data only -- NUTS
@@ -80,24 +80,25 @@ default, opt-in 3-phase for extreme cond -- see the "Stan-style 3-phase
 warmup" subsection below) is the route for dense-metric adaptation.
 
 **Use case.** Sequential / online update where new data shifts the
-posterior geometry; the old metric is mis-tuned for the new target.
-`readapt_NUTS(500)` re-tunes from the current state in 500 internal
+posterior geometry; the old step size is mis-tuned for the new target.
+`readapt_NUTS(500L, FALSE, -1L)` re-tunes from the current state in 500 internal
 iterations and restores state.
 
 **Contract.**
 
 - **State preserved.** `m$get_current()` before == `m$get_current()`
   after (bitwise on all sampled parameters). Implementation:
-  snapshot shared_data + each block's current draw, run n internal
-  step()s with metric adaptation ON, restore from snapshot.
-- **Kernel updated.** Mass matrix + step size + dual-averaging
-  counter retain their new values.
-- **`reset = false` (default)**: Welford running covariance
+  each NUTS block snapshots its chain state, runs the n internal
+  adaptation iterations and restores the snapshot, inside its own
+  `readapt()`.
+- **Kernel updated.** Step size + dual-averaging state retain their
+  new values; the mass matrix (`precond_mat`) is kept.
+- **`reset = false` (default)**: dual averaging
   continues from previous state -- efficient for small target
-  shifts (sequential update with informative previous metric).
-  **`reset = true`**: re-initialize Welford and dual-averaging from
+  shifts (sequential update with informative previous step size).
+  **`reset = true`**: re-initialize dual averaging from
   scratch -- use for large target shifts or hot-start from far
-  state where the previous metric is misleading.
+  state where the previous step size is misleading.
 - **RNG.** Uses `readapt_rng_`, the third RNG stream separate from
   `rng_` (MCMC) and `predict_rng_` (predict_at). See Sec.8. Same seed
   -> bit-identical readapt trajectory regardless of
@@ -156,10 +157,10 @@ iterations and restores state.
 
   | Composite | After `set_current` data change |
   |---|---|
-  | Pure NUTS-family only | `readapt_NUTS()` immediately [OK] |
-  | NUTS + BART / SoftBart hybrid | `step(1L)` first to refresh `f_bart`, THEN `readapt_NUTS()` |
-  | NUTS + Gibbs that writes derived state in step() | `step(1L)` first, THEN `readapt_NUTS()` |
-  | All-non-NUTS (pure Gibbs / pure BART / pure VI) | `readapt_NUTS()` is no-op anyway |
+  | Pure NUTS-family only | `readapt_NUTS(n, FALSE, -1L)` immediately [OK] |
+  | NUTS + BART / SoftBart hybrid | `step(1L)` first to refresh `f_bart`, THEN `readapt_NUTS(n, FALSE, -1L)` |
+  | NUTS + Gibbs that writes derived state in step() | `step(1L)` first, THEN `readapt_NUTS(n, FALSE, -1L)` |
+  | All-non-NUTS (pure Gibbs / pure BART / pure VI) | `readapt_NUTS` is not bound (no NUTS-family child) |
 
   Concrete example -- `BartNoise` composite: `set_current(list(X=X_new, y=y_new))`
   updates BART's internal X / y and shared_data's `bart_target`, but
@@ -434,13 +435,15 @@ catalogue card.** Tier B setters:
 - `genbart_block`: `set_X`, `set_Y`, `set_offset`, `set_data`.
 `set_current(arma::vec)` raises via `ai4b::stop` on both -- the tree forest
 has no unique inverse from fitted values. Tier A dispatcher's
-`set_current(list(...))` routes X / y / offset keys into these
-C++-only setters. Rejected keys: `f_bart` for `bart_block`; `r`
-(or `r_j` for multinomial) for `genbart_block`.
+`set_current(list(...))` routes X / y keys (an offset key only in a
+wrapper with an offset DATA argument; no shipped `GBart*` wrapper has
+one) into these C++-only setters. Read-only keys `f_bart` (`bart_block`) and `r`
+(`genbart_block`) are accepted with no state change and no warning
+(`skills/stateful_interface.md` Sec.4.3).
 
 Case study: see Sec.15 (BART case study, lifecycle.md) for the full fix history (originally
 written for `bart_block`; the same pattern applies to `genbart_block`
-which uses `(Y, offset)` keys).
+whose shipped wrappers route `X` / `y`).
 
 **BART-family carve-out to interface.md Sec.1.** BART-family wrappers
 historically expose three tree-serialization methods NOT in the core-six
@@ -461,7 +464,7 @@ composite (e.g., `sigma`) can still be frozen normally.
 
 `joint_nuts_block` (per-slice constraints: REAL / POSITIVE / SIMPLEX
 / CHOLESKY_CORR / COV_MATRIX / ...). Tier B setter: `set_current(arma::vec)`
-writes the concatenated unconstrained draw. Tier A dispatcher
+takes the concatenated natural-scale draw. Tier A dispatcher
 routes `list(joint_name = value)` OR per-sub-param keys (the
 composite auto-splits on write).
 
@@ -479,8 +482,9 @@ RJMCMC / HMM / SBP all return `MCMC`). Tier B setter:
 `set_current(arma::vec)` takes the natural-scale value of length
 `dim()` and writes the variational mean mu = unconstrain(value); log
 sigma (mean-field) or vec(L) (full-rank) keeps its current value.
-Tier A dispatcher routes per-component
-keys `list(name_mean = mu_vec, name_log_sd = ls_vec)` (full-state
+Tier A dispatcher routes `list(name = value)` to `set_current(value)`
+and the per-component keys `list(name_mean = mu_vec, name_log_sd =
+ls_vec)` to `set_variational_state` (validator #21 (d); full-state
 overwrite is rare -- see Sec.18.3).
 
 Data inputs and the natural-scale log-density lambda are
@@ -495,8 +499,10 @@ posterior uncertainty to any MCMC sibling reading it in hybrid
 mode. The R-level `get_current()` returns the q-mean (point
 estimate), bypassing shared_data.
 
-`get_history()` records per-step ELBO + variational-parameter
-trajectory (for the loss curve), NOT posterior draws.
+`get_history()` holds two matrices per VI child: `<name>__vi_history`,
+the per-step ELBO + variational-parameter trajectory (for the loss
+curve; NOT posterior draws), and `<name>`, the per-sweep q-draws
+(Sec.18.7).
 
 Validator **Check #21 (VI block contract conformance) + Check #22
 (VI optimizer = RAABBVI)** plus **the Layer-3 R2-VI PSIS-k-hat

@@ -85,8 +85,8 @@ calibration; `f`, `sigma`, `predict()` and the context `sigma` are on the
 scale of `y`. When `y_init` is a placeholder (e.g. a latent variable started at
 0), set `y_scale` to the expected range of the response.
 
-Typical composite: `softbart_block` for the mean, plus an
-`inv_gamma_gibbs_block` (or a `nuts_block` on `log sigma`) for the noise
+Typical composite: `softbart_block` for the mean, plus a
+`univariate_slice_sampling_block` on sigma for the noise
 scale, wired through `sigma_key` / `working_response_key` exactly as
 `bart_block` is.
 

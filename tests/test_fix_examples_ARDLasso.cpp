@@ -4,7 +4,7 @@
 //  test_fix_examples_ARDLasso.cpp
 //
 //  examples/ARDLasso.cpp: set_current of beta, alpha, sigma2 and psi2 (the
-//  members the Gibbs sweep updates).
+//  parameters the Gibbs sweep updates).
 //    C1  set_current with a valid beta and sigma2 = -1 throws and leaves
 //        get_current() unchanged (bit for bit);
 //    C2  the same for a valid beta and alpha with a psi2 of wrong length;

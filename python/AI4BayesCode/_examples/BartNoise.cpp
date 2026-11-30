@@ -73,17 +73,17 @@
 //   X <- matrix(runif(N * p, -1, 1), N, p)                # X ~ Uniform(-1, 1)
 //   f <- 2 * pmax(X[, 1], 0) + 0.5 * X[, 2]^2 - X[, 3]    # piecewise-linear + quadratic + linear mean
 //   y <- f + rnorm(N, 0, 0.5)                             # y ~ N(f, sigma_true^2), sigma_true = 0.5
+//   X_test <- matrix(runif(5 * p, -1, 1), 5, p)           # 5 held-out rows
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(BartNoise, X, y, 200L, 2.0, 2.0, 0.95, 3.0, 100L, FALSE, FALSE, seed, FALSE, TRUE),
+//       function(seed) new(BartNoise, X, y, rng_seed = seed, keep_tree = TRUE, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 6000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
-//   pred <- predict(run, pool = FALSE)   # predict for all chains
-//   pred_chain1 <- pred[[1]]             # prediction in the first chain
+//   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
+//   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(BartNoise, X, y, 200L, 2.0, 2.0, 0.95, 3.0, 100L, FALSE, FALSE, 42L)
-//                                                          # ntrees=50,k=2,power=2,base=.95,nu=3,numcut=100,dart=F,aug=F,seed=42
+//   m <- new(BartNoise, X, y, rng_seed = 42L, keep_tree = TRUE)
 //   m$step(2000L); str(m$get_current())                  # $f_bart fitted mean, $sigma noise SD
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -91,17 +91,18 @@
 //   X = rng.uniform(-1, 1, size=(N, p))                   # X ~ Uniform(-1, 1)
 //   f = 2 * np.maximum(X[:, 0], 0) + 0.5 * X[:, 1]**2 - X[:, 2]  # piecewise-linear + quadratic + linear mean
 //   y = f + rng.normal(0, 0.5, size=N)                    # y ~ N(f, sigma_true^2), sigma_true = 0.5
+//   X_test = rng.uniform(-1, 1, size=(5, p))              # 5 held-out rows
 //   Mod = AI4BayesCode.example("BartNoise")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.BartNoise(X, y, 200, 2.0, 2.0, 0.95, 3.0, 100, False, False, seed, False, True),
+//       lambda seed: Mod.BartNoise(X, y, rng_seed=seed, keep_tree=True, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=6000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
-//   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
-//   pred_chain1 = pred[0]                             # prediction in the first chain
+//   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
+//   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.BartNoise(X, y, 200, 2.0, 2.0, 0.95, 3.0, 100, False, False, 42, False, False)
+//   m = Mod.BartNoise(X, y, rng_seed=42, keep_tree=True)
 //   m.step(2000); print(m.get_current())                 # 'f_bart' fitted mean, 'sigma' noise SD
 // @example:end
 
@@ -135,6 +136,7 @@
 #include "AI4BayesCode/bart_block.hpp"
 #include "AI4BayesCode/kernel_control_mixin.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -265,6 +267,7 @@ public:
         // bart_block_config).
         impl_->data().set("X", arma::vec(arma::vectorise(X)));
         x_ncol_ = static_cast<std::size_t>(X.n_cols);
+        N_      = N;
 
         // Placeholder sigma; after constructing bart_block below, we
         // overwrite with bart_model's OLS-computed sigest.
@@ -307,7 +310,7 @@ public:
             [](const AI4BayesCode::shared_data_t& d, std::mt19937_64& rng) {
                 const arma::vec& f = d.get("f_bart");
                 const double s     = d.get("sigma")[0];
-                std::normal_distribution<double> norm(0.0, 1.0);
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(f.n_elem);
                 for (std::size_t i = 0; i < f.n_elem; ++i) {
                     y_rep[i] = f[i] + s * norm(rng);
@@ -385,7 +388,15 @@ public:
     }
 
     void step() { step(1); }              // no-arg convenience: one sweep
+    // While X and y differ in N (X written alone with a new N by
+    // set_current), no sweep runs: the BART kernel takes X and y together.
     void step(int n_steps) {
+        const std::size_t N_X = impl_->data().get("X").n_elem / x_ncol_;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        if (N_X != N_y)
+            ai4b::stop("BartNoise::step: X has %d rows and y has length %d; write "
+                       "y with N = %d (or X with N = %d) by set_current first",
+                       (int)N_X, (int)N_y, (int)N_X, (int)N_y);
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -399,6 +410,17 @@ public:
         return out;
     }
 
+    // include_data = true adds the DATA keys under their constructor names,
+    // in set_current's encoding: X (N x p, flattened column-major) and y.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
     // Serialized BART forest snapshot (round-trips through
     // set_tree(...)). Kept as a separate passthrough so the forest state
     // stays reachable from both backends without putting a string into
@@ -408,14 +430,16 @@ public:
         return bart_child.get_tree();
     }
 
-    // Predict at new data. Takes a state_map with optional key "X".
+    // Predict at new data. Takes a state_map with optional key "X", the one
+    // declared data input; any other key is ignored with one warning that
+    // names it and the declared data inputs.
     //
     // Behavior depends on construction-time keep_history flag and whether
     // X was supplied:
-    //   * keep_history = FALSE, X supplied:
+    //   * keep_history = FALSE (or last_draw_only = TRUE), X supplied:
     //       f_bart: length N_new, from current trees.
     //       y_rep:  posterior-predictive at X_new from CURRENT draw.
-    //   * keep_history = FALSE, empty map:
+    //   * keep_history = FALSE (or last_draw_only = TRUE), empty map:
     //       f_bart: length N_train, the current fit at the training X.
     //       y_rep:  posterior-predictive at TRAINING X from current draw.
     //   * keep_history = TRUE,  X supplied:
@@ -429,6 +453,8 @@ public:
     //       f_bart: n_draws x N_train, the stored fit of each draw at the
     //               training X.
     //       y_rep:  n_draws x N_train posterior-predictive at training X.
+    // While set_current has written X alone with a new N (y not yet), the
+    // training X is that X, and f_bart at it comes from the current forest.
     //
     // X is passed as a FLATTENED column-major vector under key "X"
     // (length N_new * p); reshaped here back into an N_new x p matrix.
@@ -448,52 +474,46 @@ public:
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        // Validate keys.
-        const bool has_X = new_data.find("X") != new_data.end();
-        for (const auto& kv : new_data) {
-            if (kv.first != "X") {
-                ai4b::stop("BartNoise::predict_at: unknown key '%s'. "
-                           "Valid keys: 'X' (flattened column-major "
-                           "N_new x p matrix) or empty map for posterior "
-                           "predictive at training X.",
-                           kv.first.c_str());
-            }
-        }
-
-        // Reconstruct X_new (N_new x p) from the flattened input if given.
-        arma::mat X_new;
-        if (has_X) {
-            const arma::vec& x_flat = new_data.at("X");
-            if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-                ai4b::stop("BartNoise::predict_at: flattened X length %d "
-                           "is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)x_ncol_);
-            }
-            const std::size_t n_new = x_flat.n_elem / x_ncol_;
-            X_new = arma::reshape(x_flat, n_new, x_ncol_);
-        }
+        // A key that is not a declared data input (X) is ignored, with one
+        // warning that names it and the declared data inputs.
+        ai4b::warn_ignored_predict_keys("BartNoise::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
         auto& bart_child = dynamic_cast<bart_block&>(impl_->child(0));
 
+        // X: the supplied X, else the training X. f_bart is evaluated from
+        // the forests at X_new (N_new x p) when X is supplied, and when the
+        // kernel holds another N than the training X (set_current wrote X
+        // alone with a new N); otherwise it is the fit at the training X.
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const bool at_new_X = has_X || bart_child.dim() != N_;
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_ncol_ == 0 || x_flat.n_elem == 0 || (x_flat.n_elem % x_ncol_) != 0) {
+            ai4b::stop("BartNoise::predict_at: flattened X length %d "
+                       "is not a positive multiple of p = %d",
+                       (int)x_flat.n_elem, (int)x_ncol_);
+        }
+        arma::mat X_new;
+        if (at_new_X) X_new = arma::reshape(x_flat, x_flat.n_elem / x_ncol_, x_ncol_);
+
         if (!use_history) {
-            // ---- Stateful mode ------------------------------------------
+            // ---- Single draw: the current state --------------------------
+            // replaced holds X, f_bart (the current forest at X_new, or the
+            // current fit at the training X) and the current sigma, the keys
+            // the history path installs per draw. f_bart is added to the
+            // output, since composite_block::predict_at returns no key of
+            // `replaced`.
+            const arma::vec f_pred = at_new_X ? bart_child.predict(X_new)
+                                              : impl_->data().get("f_bart");
             block_context replaced;
-            // f_bart at the new X from the current trees, or the current fit
-            // at the training X.
-            arma::vec f_pred = impl_->data().get("f_bart");
-            if (has_X) {
-                f_pred = bart_child.predict(X_new);
-                replaced["X"]      = arma::vec(arma::vectorise(X_new));
-                replaced["f_bart"] = f_pred;
-            }
+            replaced["X"]      = x_flat;
+            replaced["f_bart"] = f_pred;
+            replaced["sigma"]  = impl_->data().get("sigma");
             block_context result = impl_->predict_at(replaced, predict_rng_);
 
             AI4BayesCode::history_map out;
             {
-                // f_bart is a node of the predict DAG (X -> f_bart). At new X
-                // it was in `replaced`, so composite_block::predict_at strips
-                // it from `result`; at the training X it is not recomputed.
                 arma::mat fm(1, f_pred.n_elem);
                 for (std::size_t i = 0; i < f_pred.n_elem; ++i) fm(0, i) = f_pred[i];
                 out.emplace("f_bart", std::move(fm));
@@ -513,21 +533,16 @@ public:
         const arma::mat& sigma_hist = sigma_list.at("sigma");
         const std::size_t n_draws = sigma_hist.n_rows;
 
-        // F_pred[d, :] = f_bart prediction from draw d's trees.
-        // When X supplied: predict at X_new. Otherwise: use stored training
-        // f_bart from each draw's get_history.
+        // F_pred[d, :] = f_bart of draw d: the forest of stored draw d at
+        // X_new, or the stored fit of draw d at the training X (the block's
+        // own get_history(), n_draws x N_train).
         arma::mat F_pred;
-        arma::vec x_flat;
         // f_bart (row d from draw d) is returned in both cases: it is a node
         // of the predict DAG (X -> f_bart).
         const bool echo_f_bart = true;
-        if (has_X) {
+        if (at_new_X) {
             F_pred = bart_child.predict_history(X_new);
-            x_flat = arma::vec(arma::vectorise(X_new));
         } else {
-            // Empty map: use training-X f_bart history from the block's
-            // own get_history(). f_bart returned as arma::mat
-            // (n_draws x N_train).
             AI4BayesCode::history_map bart_hist_list = bart_child.get_history();
             F_pred = bart_hist_list.at("f_bart");
         }
@@ -538,7 +553,7 @@ public:
             // without them predict_history returns one row (the current
             // forest), which differs from n_draws once more than one draw
             // is stored.
-            if (has_X && !keep_tree_) {
+            if (at_new_X && !keep_tree_) {
                 ai4b::stop("BartNoise::predict_at: prediction at new X with "
                            "keep_history = TRUE and %d stored draws requires "
                            "keep_tree = TRUE at construction (the forests of "
@@ -556,7 +571,7 @@ public:
 
         for (std::size_t d = 0; d < n_draws; ++d) {
             block_context replaced;
-            if (has_X) replaced["X"] = x_flat;
+            replaced["X"]      = x_flat;
             replaced["f_bart"] = F_pred.row(d).t();
             replaced["sigma"]  = arma::vec{sigma_hist(d, 0)};
 
@@ -615,113 +630,141 @@ public:
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
 
-    // Update parameters / data inputs from an outer sampler.
-    // Supported keys (any subset; order independent):
-    //   sigma  : scalar > 0. Overwrites the current noise SD.
-    //   y      : length-n vector. Pushed into bart_block as the new
+    // Update parameters / data inputs from an outer sampler. Accepted keys
+    // (any subset; order independent):
+    //   sigma  : scalar > 0 (parameter). Overwrites the current noise SD.
+    //   y      : length-N vector (DATA). Pushed into bart_block as the new
     //            working response for subsequent sweeps. Typical use:
     //            outer Gibbs computes y_raw - X_other %*% beta_other
     //            (partial residual) and passes the vector in here.
-    //   X      : FLATTENED column-major n x p matrix (length n*p).
-    //            Replaces the design matrix. Row count and column count
-    //            must match the construction-time dimensions. Cutpoints
-    //            are NOT rebuilt; new X must have comparable range to the
-    //            original (typical in missing-data / measurement-error
+    //   X      : FLATTENED column-major N x p matrix (DATA, length N*p).
+    //            Replaces the design matrix; p is fixed at construction.
+    //            Cutpoints are NOT rebuilt; new X must have comparable range
+    //            to the original (typical in missing-data / measurement-error
     //            Gibbs where each sweep imputes a slightly different X).
-    //   f_bart : SILENTLY IGNORED -- derived from trees + fmean (no
-    //            unique inverse). Use the tree round-trip
-    //            (get_tree / set_tree at the block level) instead.
-    // Unknown keys are silently ignored per system_design.md Sec.7 so
-    // that set_current(get_current()) round-trips cleanly.
+    //   f_bart : read-only (derived from trees + fmean, no unique inverse):
+    //            accepted, changes nothing. set_tree() restores the forest.
+    // A key outside this list is ignored, with one warning that names it and
+    // lists the accepted keys. N rule (dynamic, X leads): X may be written
+    // alone with a new N and y afterwards with that N; y written alone has
+    // the N of X. The BART kernel takes X and y together, so it is loaded
+    // once both have the same N, and step() raises while they differ. A new
+    // N clears the stored draws (keep_history). Every key is checked before
+    // anything is written; a value equal to the current one is not loaded
+    // again; no history row is added.
     //
     // NOTE: tree restoration is exposed via the block-level get_tree() /
     // bart_block::set_tree string API (a std::string, not a numeric
     // state), so it is intentionally NOT part of the numeric state_map
     // round-trip here.
     void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("BartNoise::set_current", params,
+                                            {"sigma", "f_bart", "X", "y"});
         auto* bart_blk =
             dynamic_cast<bart_block*>(&impl_->child(0));
         auto* sg_blk =
             dynamic_cast<univariate_slice_sampling_block*>(&impl_->child(1));
 
-        // f_bart is read-only output; silently ignored on input so
-        // that round-trip set_current(get_current()) is supported per
-        // system_design.md Sec.7 / Sec.16.
+        // f_bart is read-only output: accepted and never accessed, so that
+        // set_current(get_current()) round-trips.
 
         const auto it_X = params.find("X");
         const auto it_y = params.find("y");
+        const auto it_s = params.find("sigma");
         const bool has_X = it_X != params.end();
         const bool has_y = it_y != params.end();
+        const bool has_s = it_s != params.end();
 
-        // Reshape flattened X (column-major) back into an n x p matrix.
-        auto reshape_X = [&](const arma::vec& x_flat) -> arma::mat {
-            const std::size_t p = x_ncol_;
-            if (p == 0 || (x_flat.n_elem % p) != 0) {
-                ai4b::stop("BartNoise::set_current: flattened X length %d "
-                           "is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)p);
-            }
-            return arma::reshape(x_flat, x_flat.n_elem / p, p);
-        };
-
-        // sigma is checked before X and y are loaded, so a call that throws
-        // leaves the state unchanged (the bart_block loaders check their
-        // input before they change anything).
-        const auto it_s = params.find("sigma");
-        if (it_s != params.end() && it_s->second.n_elem < 1)
-            ai4b::stop("sigma must have length 1");
-        if (it_s != params.end() && !(it_s->second[0] > 0.0))
-            ai4b::stop("sigma must be strictly positive");
-
-        if (has_X && has_y) {
-            arma::mat X_new = reshape_X(it_X->second);
-            const arma::vec& y_new = it_y->second;
-            {
-                no_history_row_ load(*bart_blk);
-                bart_blk->set_data(X_new, y_new);
-            }
-            // Push into shared_data so working_response_key refresh on
-            // the next set_context is a no-op / consistent. sigma's
-            // conditional uses "y".
-            impl_->data().set("bart_target", y_new);
-            impl_->data().set("y", y_new);
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_X) {
-            arma::mat X_new = reshape_X(it_X->second);
-            {
-                no_history_row_ load(*bart_blk);
-                bart_blk->set_X(X_new);
-            }
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_y) {
-            const arma::vec& y_new = it_y->second;
-            {
-                no_history_row_ load(*bart_blk);
-                bart_blk->set_Y(y_new);
-            }
-            impl_->data().set("bart_target", y_new);
-            impl_->data().set("y", y_new);
+        // Every key is checked before anything is written, so a call that
+        // throws leaves the state unchanged.
+        const std::size_t p = x_ncol_;
+        std::size_t N_new = N_;                    // the N of X, which leads
+        if (has_X) {
+            const arma::vec& x = it_X->second;
+            if (p == 0 || x.n_elem == 0 || (x.n_elem % p) != 0)
+                ai4b::stop("BartNoise::set_current: X has %d elements, not a "
+                           "positive multiple of p = %d (X is N x p, flattened "
+                           "column-major); construct a new model to change p",
+                           (int)x.n_elem, (int)p);
+            if (!x.is_finite())
+                ai4b::stop("BartNoise::set_current: X must be finite");
+            N_new = x.n_elem / p;
         }
-        // f_bart = the forest's fit at the loaded X and y (get_current and
-        // predict_at({}) use it).
-        if (has_X || has_y) impl_->sync_child(0);
+        if (has_y) {
+            if (it_y->second.n_elem != N_new)
+                ai4b::stop("BartNoise::set_current: y has length %d, but X has "
+                           "N = %d rows; write X with the new N first, or in "
+                           "the same call", (int)it_y->second.n_elem, (int)N_new);
+            if (!it_y->second.is_finite())
+                ai4b::stop("BartNoise::set_current: y must be finite");
+        }
+        if (has_s && !(it_s->second.n_elem == 1 && it_s->second[0] > 0.0 &&
+                       std::isfinite(it_s->second[0])))
+            ai4b::stop("BartNoise::set_current: sigma must be one positive, "
+                       "finite value (got %d value(s))", (int)it_s->second.n_elem);
 
-        if (it_s != params.end()) {
+        // sigma: the slice block and the shared key.
+        if (has_s && it_s->second[0] != impl_->data().get("sigma")[0]) {
             const double s = it_s->second[0];
             sg_blk->set_current(arma::vec{s});
             impl_->data().set("sigma", arma::vec{s});
+        }
+
+        // X and y: the shared keys (sigma's conditional uses "y"; the BART
+        // working response "bart_target" is y) and the kernel's copy.
+        if (has_X || has_y) {
+            const arma::vec X_d = has_X ? it_X->second : impl_->data().get("X");
+            const arma::vec y_d = has_y ? it_y->second : impl_->data().get("y");
+            const bool X_changed = has_X && !same_values_(X_d, impl_->data().get("X"));
+            const bool y_changed = has_y && !same_values_(y_d, impl_->data().get("y"));
+            bool loaded = false;
+            if (y_d.n_elem == N_new) {             // X and y have one N
+                const arma::mat X_m = arma::reshape(X_d, N_new, p);
+                no_history_row_ load(*bart_blk);
+                if (bart_blk->dim() != N_new || (X_changed && y_changed)) {
+                    bart_blk->set_data(X_m, y_d);
+                    loaded = true;
+                } else if (X_changed) {
+                    bart_blk->set_X(X_m);
+                    loaded = true;
+                } else if (y_changed) {
+                    bart_blk->set_Y(y_d);
+                    loaded = true;
+                }
+            }
+            if (X_changed) impl_->data().set("X", X_d);
+            if (y_changed) {
+                impl_->data().set("bart_target", y_d);
+                impl_->data().set("y", y_d);
+            }
+            // f_bart = the forest's fit at the loaded X and y (get_current and
+            // predict_at({}) use it).
+            if (loaded) impl_->sync_child(0);
+        }
+
+        // A new N: y_rep has N_new elements, and the stored draws of the old
+        // N are discarded (the mixin's clear_history()).
+        if (N_new != N_) {
+            impl_->data().set("y_rep", arma::vec(N_new, arma::fill::zeros));
+            if (keep_history_) clear_history();
+            N_ = N_new;
         }
     }
 
     // Restore the full BART forest from a serialized snapshot previously
     // obtained from get_tree(). Separate from set_current because a tree
     // is a std::string, not a numeric state vector. Refreshes shared_data
-    // f_bart so downstream blocks see the restored forest immediately.
+    // f_bart so downstream blocks see the restored forest immediately. A
+    // snapshot that bart_model::set_tree rejects changes nothing, and its
+    // error is raised with ai4b::stop.
     void set_tree(const std::string& tree_s) {
         auto* bart_blk = dynamic_cast<bart_block*>(&impl_->child(0));
-        {
+        try {
             no_history_row_ load(*bart_blk);
             bart_blk->set_tree(tree_s);
+        } catch (const std::exception& e) {
+            ai4b::stop(std::string("BartNoise::set_tree: the snapshot was rejected; "
+                                   "the forest is unchanged. ") + e.what());
         }
         const arma::vec& f_new = bart_blk->current();
         impl_->data().set("f_bart", f_new);
@@ -757,6 +800,12 @@ private:
         no_history_row_& operator=(const no_history_row_&) = delete;
     };
 
+    // Same length and same values: set_current does not load such data
+    // again, so the derived keys stay bit-identical.
+    static bool same_values_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem && std::equal(a.begin(), a.end(), b.begin());
+    }
+
     std::mt19937_64                  rng_;
     // predict_rng_ is mutable so `predict_at() const` can advance it when
     // sampling y_rep. Seeded once at construction (derived from rng_seed
@@ -766,6 +815,7 @@ private:
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
     std::size_t                      x_ncol_ = 0;
+    std::size_t                      N_      = 0;   // rows of the shared X
     bool                             keep_tree_    = false;
     bool                             keep_history_ = false;
 };
@@ -800,7 +850,7 @@ RCPP_MODULE(BartNoise_module) {
             "nu (sigma prior df, default 3), numcut (cutpoints per var, "
             "default 100), dart (DART sparsity, default FALSE), "
             "aug (DART augmentation, default FALSE), "
-            "seed (RNG seed, 0 = random), "
+            "rng_seed (RNG seed, 0 = random), "
             "keep_tree (record forest snapshots per step, required by "
             "predict_at at new X with keep_history = TRUE and more than one "
             "stored draw; EXPENSIVE; default FALSE), "
@@ -809,31 +859,32 @@ RCPP_MODULE(BartNoise_module) {
         .method("step", (void (BartNoise::*)())    &BartNoise::step, "Run one sweep.")
         .method("step", (void (BartNoise::*)(int)) &BartNoise::step,
                 "Run n Gibbs sweeps.")
-        .method("get_current", &BartNoise::get_current,
-                "Return the current draw as a named list with $f_bart and "
-                "$sigma. The serialized BART forest is available "
-                "separately via get_tree().")
-        .method("get_tree",    &BartNoise::get_tree,
-                "Return the serialized BART forest as a length-1 string "
-                "(round-trips through set_tree()).")
+        AI4BAYESCODE_BIND_GET_CURRENT(BartNoise)
         .method("set_current", &BartNoise::set_current,
-                "Overwrite sigma, working response (y), and/or X from a "
-                "named list. Supported keys: sigma, y, X (flattened "
-                "column-major n x p). f_bart is read-only.")
-        .method("set_tree",    &BartNoise::set_tree,
-                "Restore the BART forest from a serialized snapshot "
-                "string previously obtained from get_tree().")
+                "Overwrite parameters and/or data from a named list (any "
+                "subset). Parameter: sigma (noise SD, one value > 0). DATA: "
+                "X (N x p, flattened column-major; p fixed at construction) "
+                "and y (length N, also the BART working response). N rule: "
+                "dynamic, X leads -- X may be written alone with a new N, "
+                "then y with that N; step() raises while their N differ; a "
+                "new N clears the stored draws (keep_history). Read-only: "
+                "f_bart (the forest's fit at the training X; restored by "
+                "set_tree()), accepted and unchanged. STRUCTURE arguments: "
+                "none. Any other key is ignored with one warning. Every key "
+                "is checked before anything is written; no history row is "
+                "added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (BartNoise::*)(Rcpp::List) const)
                     &BartNoise::predict_at_r,
-                "Predict at new data. Pass list(X = as.vector(X_new)) "
-                "(flattened column-major). Returns a named list with "
-                "$f_bart and any derived quantities. Const, no state "
-                "mutation. NOTE: X arrives FLAT, so the column count "
-                "cannot be checked -- only that the length divides p. A "
-                "matrix with the wrong number of columns whose element "
-                "count happens to divide p is reshaped and predicted "
-                "from silently. Check ncol(X_new) == p yourself.")
+                "Predict at new data. Pass list(X = X_new) (an N_new x p "
+                "matrix, or its column-major vector) or list() for the "
+                "training X. Returns a named list with $f_bart and $y_rep; "
+                "one row per stored draw with keep_history = TRUE (at new X "
+                "this needs keep_tree = TRUE once more than one draw is "
+                "stored), else one row. A key other than X is ignored with "
+                "one warning. Const, no state mutation. A matrix X_new must "
+                "have p columns; a vector is only checked to have a length "
+                "that is a multiple of p.")
         .method("predict_at",
                 (AI4BayesCode::history_map (BartNoise::*)(Rcpp::List, bool) const)
                     &BartNoise::predict_at_r,
@@ -844,6 +895,12 @@ RCPP_MODULE(BartNoise_module) {
         .method("get_history", &BartNoise::get_history,
                 "Return the history as a named list of matrices "
                 "(f_bart [n_draws x N], sigma [n_draws x 1]).")
+        .method("get_tree",    &BartNoise::get_tree,
+                "Return the serialized BART forest as a length-1 string "
+                "(round-trips through set_tree()).")
+        .method("set_tree",    &BartNoise::set_tree,
+                "Restore the BART forest from a serialized snapshot "
+                "string previously obtained from get_tree().")
         .method("get_tree_history", &BartNoise::get_tree_history,
                 "Return per-draw serialized BART forests (one per stored "
                 "draw when keep_tree=TRUE; else the current forest).")
@@ -878,16 +935,16 @@ PYBIND11_MODULE(BartNoise, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (BartNoise::*)())    &BartNoise::step, "Run one sweep.")
         .def("step", (void (BartNoise::*)(int)) &BartNoise::step, pybind11::arg("n_steps"))
-        .def("get_current",     &BartNoise::get_current)
-        .def("get_tree",        &BartNoise::get_tree)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(BartNoise)
         .def("set_current",     &BartNoise::set_current, pybind11::arg("params"))
-        .def("set_tree",        &BartNoise::set_tree, pybind11::arg("tree_s"))
         .def("predict_at",
              &BartNoise::predict_at_py,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",         &BartNoise::get_dag)
         .def("get_history",     &BartNoise::get_history)
+        .def("get_tree",        &BartNoise::get_tree)
+        .def("set_tree",        &BartNoise::set_tree, pybind11::arg("tree_s"))
         .def("get_tree_history", &BartNoise::get_tree_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(BartNoise);
 }
@@ -909,8 +966,8 @@ int main() {
     const double sigma_true = 0.5;
 
     std::mt19937_64 gen(20260622ULL);
-    std::uniform_real_distribution<double> unif(-1.0, 1.0);
-    std::normal_distribution<double>       noise(0.0, sigma_true);
+    std::uniform_real_distribution<double> unif(-1.0, 1.0);          // Uniform(a = -1, b = 1); E[X] = (a + b) / 2 = 0
+    std::normal_distribution<double>       noise(0.0, sigma_true);   // N(mean 0, SD sigma_true = 0.5), SD not variance; E[X] = 0
 
     arma::mat X(N, p);
     arma::vec y(N);

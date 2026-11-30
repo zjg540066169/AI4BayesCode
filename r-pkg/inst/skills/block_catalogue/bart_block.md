@@ -14,8 +14,10 @@ get_invchi / startdart`) is uniform with `genbart_block`. softBART
 tree (`bart_pure_cpp/src/SOFTBART_VENDOR`), and `softbart_block` ships with the same uniform interface --
 see `examples/SoftBartNoise.cpp` for a worked example.
 
-**For nested MCMC**: `BartNoise::set_current(Rcpp::List)` already
-accepts any subset of `{X, y, sigma}` and routes them into the block
+**For nested MCMC**: `BartNoise::set_current(state_map)` accepts any
+subset of `{X, y, sigma}` and routes them into the block; the read-only
+`f_bart` is accepted and changes nothing, and any other key is ignored
+with one warning (`skills/stateful_interface.md` Sec.4)
 -- use this when composing BART inside an outer Gibbs. No other R
 state methods are exposed; the unified core-6 state contract + the
 kernel-control category (freeze / unfreeze / get_frozen / clear_history + readapt_NUTS

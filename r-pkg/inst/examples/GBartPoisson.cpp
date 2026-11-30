@@ -70,18 +70,18 @@
 //   X_test <- matrix(runif(5 * p, -1.5, 1.5), 5, p)      # 5 held-out rows
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(GBartPoisson, X, y, 50L, seed, TRUE, TRUE),  # keep_tree, keep_history
+//       function(seed) new(GBartPoisson, X, y, rng_seed = seed, keep_tree = TRUE, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(GBartPoisson, X, y, 50L, 42L, FALSE, TRUE)  # X, y, ntrees, seed, keep_tree, keep_history
-//   m$step(2000); str(m$get_current())                  # $r (log rate), $rate=exp(r)
+//   m <- new(GBartPoisson, X, y, rng_seed = 42L, keep_tree = TRUE, keep_history = TRUE)  # ntrees 50
+//   m$step(2000); str(m$get_current())                  # $r (log rate), $rate=exp(r) (TRUE adds $X, $y)
 //   # ---- Posterior at new X from every stored draw: keep_tree = TRUE ----
 //   # (predict(run, list(X = Xn)) requires keep_tree = TRUE in the factory as well)
-//   mh <- new(GBartPoisson, X, y, 50L, 42L, TRUE, TRUE)   # keep_tree, keep_history
+//   mh <- new(GBartPoisson, X, y, rng_seed = 42L, keep_tree = TRUE, keep_history = TRUE)
 //   mh$step(500L); mh$clear_history(); mh$step(500L)      # 500 stored draws, forest of each
 //   Xn <- cbind(seq(-1.5, 1.5, by = 0.5), 0, 0)           # 7 new points on the x1 axis
 //   pn <- mh$predict_at(list(X = Xn)); dim(pn$rate)       # $r, $rate, $y_rep: 500 x 7 each
@@ -97,17 +97,17 @@
 //   Mod = AI4BayesCode.example("GBartPoisson")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GBartPoisson(X, y, 50, seed, True, True),  # keep_tree, keep_history
+//       lambda seed: Mod.GBartPoisson(X, y, rng_seed=seed, keep_tree=True, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GBartPoisson(X, y, 50, 42, False, True); m.step(2000); print(m.get_current())
+//   m = Mod.GBartPoisson(X, y, rng_seed=42, keep_tree=True, keep_history=True); m.step(2000); print(m.get_current())
 //   # ---- Posterior at new X from every stored draw: keep_tree=True ----
 //   # (AI4BayesCode.predict(chains, {"X": ...}) requires keep_tree=True in the factory as well)
-//   mh = Mod.GBartPoisson(X, y, 50, 42, True, True)        # keep_tree, keep_history
+//   mh = Mod.GBartPoisson(X, y, rng_seed=42, keep_tree=True, keep_history=True)
 //   mh.step(500); mh.clear_history(); mh.step(500)          # 500 stored draws, forest of each
 //   Xn = np.column_stack([np.linspace(-1.5, 1.5, 7), np.zeros(7), np.zeros(7)])  # 7 new points
 //   pn = mh.predict_at({"X": Xn.flatten(order="F")})        # r, rate, y_rep: (500, 7) each
@@ -152,6 +152,16 @@ using AI4BayesCode::block_context;
 using AI4BayesCode::composite_block;
 using AI4BayesCode::genbart_block;
 using AI4BayesCode::genbart_block_config;
+
+namespace {
+// true when a and b have the same length and equal elements (exact compare).
+inline bool same_values(const arma::vec& a, const arma::vec& b) {
+    if (a.n_elem != b.n_elem) return false;
+    for (arma::uword i = 0; i < a.n_elem; ++i)
+        if (!(a[i] == b[i])) return false;
+    return true;
+}
+} // namespace
 
 // ============================================================================
 //  User-facing class. Backend-neutral signatures: arma containers,
@@ -215,14 +225,17 @@ public:
         impl_->data().set("X", arma::vec(arma::vectorise(X)));
         impl_->data().declare_data_input("X");
         x_ncol_ = static_cast<std::size_t>(X.n_cols);
+        N_      = N;
 
         // ---- Full predict-DAG reconstruction (no inlined exp link). ---
         //   rate  = exp(r)           (deterministic intermediate; the
         //                             Poisson mean, natural to report)
         //   y_rep ~ Poisson(rate)    (stochastic; reads ONLY rate)
-        // rate kept current during sampling via
-        // declare_invalidates("r", {"rate"}) so stateful
-        // predict_at(empty) reads a fresh rate.
+        // rate is kept current during sampling via
+        // declare_invalidates("r", {"rate"}), so get_current() reads it
+        // from the shared data. The forest node r has no refresher (Ruling
+        // A): predict_at installs r of each draw, with X, in the replaced
+        // context, and these two refreshers compute rate and y_rep from it.
         impl_->data().set("rate",  arma::vec(N, arma::fill::ones));
         impl_->data().set("y_rep", arma::vec(N, arma::fill::zeros));
         impl_->data().register_refresher(
@@ -254,7 +267,7 @@ public:
                 const arma::vec& rate = d.get("rate");
                 arma::vec y_rep(rate.n_elem);
                 for (std::size_t i = 0; i < rate.n_elem; ++i) {
-                    std::poisson_distribution<int> pois(rate[i]);
+                    std::poisson_distribution<int> pois(rate[i]);  // Poisson(mean rate[i]); E[X] = rate[i]
                     y_rep[i] = static_cast<double>(pois(rng));
                 }
                 return y_rep;
@@ -288,17 +301,27 @@ public:
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
-    // Return the current draw. "r" is the ensemble output (log rate,
-    // since the Poisson link is log); "rate" = exp(r) is the natural-
-    // scale rate. The serialized BART forest is available separately via
-    // get_tree() (a std::string, outside the numeric state_map).
+    // Return the current draw, from the shared data. "r" is the ensemble
+    // output (log rate, since the Poisson link is log); "rate" = exp(r) is
+    // the natural-scale rate. The serialized BART forest is available
+    // separately via get_tree() (a std::string, outside the numeric
+    // state_map).
     AI4BayesCode::state_map get_current() const {
-        const arma::vec& r = impl_->data().get("r");
-        arma::vec rate(r.n_elem);
-        for (std::size_t i = 0; i < r.n_elem; ++i) rate[i] = std::exp(r[i]);
         AI4BayesCode::state_map out;
-        out["r"]    = r;
-        out["rate"] = std::move(rate);
+        out["r"]    = impl_->data().get("r");
+        out["rate"] = impl_->data().get("rate");
+        return out;
+    }
+
+    // include_data = true: get_current() plus the DATA keys under their
+    // constructor names, in the encoding set_current takes: X (N x p,
+    // flattened column-major) and y (length N, non-negative counts).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
         return out;
     }
 
@@ -311,55 +334,67 @@ public:
         return blk.get_tree();
     }
 
-    // Update data inputs from an outer sampler. Takes a state_map.
-    // Supported keys (any subset, order independent):
-    //   y : length-n response.
-    //   X : FLATTENED column-major n x p matrix (length n*p).
-    //   r : SILENTLY IGNORED -- tree forest has no unique inverse. Use
-    //       the tree round-trip (get_tree / set_tree) instead.
-    // Unknown keys are silently ignored per system_design.md Sec.7 so that
-    // set_current(get_current()) round-trips cleanly.
+    // Write data inputs (any subset of the keys below, in any order):
+    //   X : DATA, the n x p design flattened column-major (length n * p).
+    //       The forest is kept and r is recomputed at the new X.
+    //   y : DATA, the length-n response (non-negative, finite counts).
+    //   n is fixed: genBART keeps the number of observations, so another
+    //   length raises an error (construct a new model to change n or p).
+    //   r, rate : read-only keys of get_current() (the forest fit and
+    //       exp(r)); accepted, no state change. set_tree() restores a
+    //       forest.
+    // Any other key is ignored with one warning. Every key is checked
+    // before the first write; a value equal to the stored one is not
+    // written, so r and rate stay bit-identical; no history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
-        auto* blk = dynamic_cast<genbart_block*>(&impl_->child(0));
-
-        // r is read-only output; silently ignored on input so that
-        // round-trip set_current(get_current()) is supported per
-        // system_design.md Sec.7 / Sec.16. Use set_tree() to restore the forest.
-
+        ai4b::warn_ignored_set_current_keys("GBartPoisson::set_current", params,
+            {"r", "rate",   // read-only keys of get_current()
+             "X", "y"});    // DATA, constructor names
+        const auto end  = params.end();
         const auto it_X = params.find("X");
         const auto it_y = params.find("y");
-        const bool has_X = it_X != params.end();
-        const bool has_y = it_y != params.end();
 
-        // Reshape flattened X (column-major) back into an n x p matrix.
-        auto reshape_X = [&](const arma::vec& x_flat) -> arma::mat {
-            const std::size_t p = x_ncol_;
-            if (p == 0 || (x_flat.n_elem % p) != 0) {
-                ai4b::stop("GBartPoisson::set_current: flattened X length %d "
-                           "is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)p);
-            }
-            return arma::reshape(x_flat, x_flat.n_elem / p, p);
-        };
-
-        if (has_X && has_y) {
-            arma::mat X_new = reshape_X(it_X->second);
-            const arma::vec& y_new = it_y->second;
-            blk->set_data(X_new, y_new, arma::vec());
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-            impl_->data().set("y", y_new);
-        } else if (has_X) {
-            arma::mat X_new = reshape_X(it_X->second);
-            blk->set_X(X_new);
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_y) {
-            const arma::vec& y_new = it_y->second;
-            blk->set_Y(y_new);
-            impl_->data().set("y", y_new);
+        // Validate every key; nothing is written before this block ends.
+        if (it_X != end) {
+            const arma::vec& x_new = it_X->second;
+            if (x_new.n_elem != N_ * x_ncol_)
+                ai4b::stop("GBartPoisson::set_current: X has %d elements, expected "
+                           "n * p = %d * %d (genBART keeps n fixed; construct a new "
+                           "model to change n or p)",
+                           (int)x_new.n_elem, (int)N_, (int)x_ncol_);
+            if (!x_new.is_finite())
+                ai4b::stop("GBartPoisson::set_current: X must be finite");
         }
+        if (it_y != end) {
+            const arma::vec& y_new = it_y->second;
+            if (y_new.n_elem != N_)
+                ai4b::stop("GBartPoisson::set_current: y has length %d, expected "
+                           "n = %d (genBART keeps n fixed; construct a new model "
+                           "to change n)", (int)y_new.n_elem, (int)N_);
+            for (std::size_t i = 0; i < y_new.n_elem; ++i)
+                if (!(y_new[i] >= 0.0) || !std::isfinite(y_new[i]))
+                    ai4b::stop("GBartPoisson::set_current: y must be non-negative "
+                               "and finite");
+        }
+
+        // A value equal to the stored one is not written.
+        const bool new_X = it_X != end && !same_values(it_X->second, impl_->data().get("X"));
+        const bool new_y = it_y != end && !same_values(it_y->second, impl_->data().get("y"));
+        if (!new_X && !new_y) return;
+
+        // Write every copy step() uses: the block's own X / Y and the shared keys.
+        auto& blk = dynamic_cast<genbart_block&>(impl_->child(0));
+        if (new_X && new_y)
+            blk.set_data(arma::reshape(it_X->second, N_, x_ncol_), it_y->second, arma::vec());
+        else if (new_X)
+            blk.set_X(arma::reshape(it_X->second, N_, x_ncol_));
+        else
+            blk.set_Y(it_y->second);
+        if (new_X) impl_->data().set("X", it_X->second);
+        if (new_y) impl_->data().set("y", it_y->second);
         // The forest's r at the training X, and "rate" derived from it, in
         // the shared data (get_current and predict_at({}) use them).
-        if (has_X || has_y) impl_->sync_child(0);
+        impl_->sync_child(0);
     }
 
     // Restore the full BART forest from a serialized snapshot previously
@@ -400,32 +435,29 @@ public:
 
     AI4BayesCode::dag_info get_dag() const { return impl_->get_dag(); }
 
-    // Predict at new data. Takes a state_map with optional key "X"
-    // (FLATTENED column-major N_new x p matrix); empty map => posterior-
-    // predictive y_rep at training X.
-    //
-    // Behavior depends on construction-time keep_history flag and whether
-    // X was supplied:
-    //   * keep_history = FALSE, empty map:
-    //       r/rate/y_rep at TRAINING X from the current draw.
-    //   * keep_history = FALSE (or last_draw_only = TRUE), X supplied:
-    //       r/rate/y_rep at X_new from the current trees (1 x N_new),
-    //       y_rep ~ Poisson(rate) per point.
-    //   * keep_history = TRUE,  empty map:
-    //       r/rate/y_rep: n_draws x N_train, one row per stored draw.
-    //   * keep_history = TRUE,  X supplied:
-    //       r/rate/y_rep: n_draws x N_new, one row per stored draw d.
-    //       r_d = the forest stored at sweep d evaluated at X_new
-    //       (genbart_block::predict_history; no offset), rate_d = exp(r_d),
-    //       y_rep_d ~ Poisson(rate_d) per point. With more than one stored
-    //       draw this requires keep_tree = TRUE (the forests of the stored
-    //       draws are stored only then); without it the call raises an
-    //       error. With keep_tree = FALSE and at most one stored draw, the
-    //       one row comes from the current forest.
-    //
-    // Uses predict_rng_ (const-preserving, persistent, seeded at
-    // construction) so posterior-predictive draws are reproducible given
-    // the same seed. Does NOT modify MCMC state in any mode.
+    // Predict at new data. Takes a state_map with optional key "X", the
+    // declared data input: the N_new x p design FLATTENED column-major
+    // (length N_new * p); omitted, the training X is used. Any other key is
+    // ignored with one warning. Returns r, rate and y_rep, each with N_new
+    // columns:
+    //   * keep_history = FALSE (or last_draw_only = TRUE): one row from the
+    //       current draw; r = the current r at the training X, or the
+    //       current trees evaluated at the supplied X.
+    //   * keep_history = TRUE: one row per stored draw d; r_d = the stored
+    //       r of draw d at the training X, or the forest stored at sweep d
+    //       evaluated at the supplied X (genbart_block::predict_history; no
+    //       offset). At a supplied X with more than one stored draw this
+    //       requires keep_tree = TRUE (the forests of the stored draws are
+    //       stored only then); without it the call raises an error. With
+    //       keep_tree = FALSE and at most one stored draw, the one row comes
+    //       from the current forest.
+    // For each row, X and the forest node r (Ruling A: a forest is
+    // installed per draw) go into a replaced context, and
+    // impl_->predict_at computes rate = exp(r) and y_rep ~ Poisson(rate)
+    // with the registered refreshers. Draws only from predict_rng_
+    // (seeded at construction, so posterior-predictive draws are
+    // reproducible given the same seed); does NOT modify MCMC state in any
+    // mode.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -439,86 +471,32 @@ public:
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("GBartPoisson::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        const bool has_X = new_data.find("X") != new_data.end();
-        for (const auto& kv : new_data) {
-            if (kv.first != "X") {
-                ai4b::stop("GBartPoisson::predict_at: unknown key '%s'. "
-                           "Valid keys: 'X' (flattened column-major "
-                           "N_new x p matrix) or empty map for posterior "
-                           "predictive y_rep at training X.",
-                           kv.first.c_str());
-            }
-        }
-
-        // ---- Empty map: posterior-predictive at training X -------------
-        if (!has_X) {
-            if (use_history) {
-                // History mode: per-draw r/rate/y_rep from r_hist using
-                // the Poisson likelihood (documented shadow loop -- genBART
-                // history does not flow through composite predict_at).
-                AI4BayesCode::history_map hist = impl_->get_history();
-                const arma::mat& r_hist = hist.at("r");
-                const std::size_t n_draws = r_hist.n_rows;
-                const std::size_t N_local = r_hist.n_cols;
-                arma::mat r_mat(n_draws, N_local);
-                arma::mat rate_mat(n_draws, N_local);
-                arma::mat yrep_mat(n_draws, N_local);
-                for (std::size_t d = 0; d < n_draws; ++d) {
-                    for (std::size_t i = 0; i < N_local; ++i) {
-                        const double r_di = r_hist(d, i);
-                        const double lam  = std::exp(r_di);
-                        r_mat(d, i)    = r_di;
-                        rate_mat(d, i) = lam;
-                        std::poisson_distribution<int> pois(lam);
-                        yrep_mat(d, i) = static_cast<double>(pois(predict_rng_));
-                    }
-                }
-                AI4BayesCode::history_map out;
-                out.emplace("r",     std::move(r_mat));
-                out.emplace("rate",  std::move(rate_mat));
-                out.emplace("y_rep", std::move(yrep_mat));
-                return out;
-            }
-
-            // Stateful mode: single-draw predictive at training X. r and rate
-            // (kept current by declare_invalidates("r", {"rate"})) are nodes
-            // of the predict DAG and are returned with the y_rep drawn from
-            // that rate.
-            const block_context empty;
-            block_context result = impl_->predict_at(empty, predict_rng_);
-            AI4BayesCode::history_map out;
-            for (const char* key : {"r", "rate"}) {
-                const arma::vec& v = impl_->data().get(key);
-                out.emplace(key, arma::mat(v.t()));
-            }
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t i = 0; i < kv.second.n_elem; ++i)
-                    m(0, i) = kv.second[i];
-                out.emplace(kv.first, std::move(m));
-            }
-            return out;
-        }
-
-        // ---- Keyed branch: X-override (test-set prediction) ------------
-        const arma::vec& x_flat = new_data.at("X");
-        if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-            ai4b::stop("GBartPoisson::predict_at: flattened X length %d "
-                       "is not a multiple of p = %d",
+        // Data input X: the supplied value, else the training value.
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_flat.n_elem == 0 || (x_flat.n_elem % x_ncol_) != 0) {
+            ai4b::stop("GBartPoisson::predict_at: X has %d elements, not a "
+                       "positive multiple of p = %d",
                        (int)x_flat.n_elem, (int)x_ncol_);
         }
         const std::size_t n_new = x_flat.n_elem / x_ncol_;
-        arma::mat X_new = arma::reshape(x_flat, n_new, x_ncol_);
 
+        // The forest node r, one row per draw.
         auto& blk = dynamic_cast<genbart_block&>(impl_->child(0));
-
-        if (use_history) {
-            // History mode: one row per stored draw d, computed from the
-            // forest stored at sweep d (no offset in this model).
-            arma::mat r_hist = blk.predict_history(X_new);  // n_draws x N_new
-            const std::size_t n_draws = r_hist.n_rows;
-            if (n_draws != blk.history_size()) {
+        arma::mat r_draws;
+        if (!use_history) {
+            r_draws = has_X
+                ? arma::mat(blk.predict_r(arma::reshape(x_flat, n_new, x_ncol_)).t())
+                : arma::mat(impl_->data().get("r").t());
+        } else if (!has_X) {
+            r_draws = impl_->get_history().at("r");          // n_draws x N
+        } else {
+            r_draws = blk.predict_history(arma::reshape(x_flat, n_new, x_ncol_));
+            if (r_draws.n_rows != blk.history_size()) {
                 // The forests are stored only with keep_tree = TRUE; without
                 // them predict_history returns one row (the current forest),
                 // which differs from the number of stored draws once more
@@ -533,39 +511,28 @@ public:
                                "current forest.", (int)blk.history_size());
                 ai4b::stop("GBartPoisson::predict_at: inconsistent history "
                            "sizes (forests=%d, r=%d)",
-                           (int)n_draws, (int)blk.history_size());
+                           (int)r_draws.n_rows, (int)blk.history_size());
             }
-            arma::mat rate_mat(n_draws, n_new), yrep_mat(n_draws, n_new);
-            for (std::size_t d = 0; d < n_draws; ++d) {
-                for (std::size_t i = 0; i < n_new; ++i) {
-                    const double lam = std::exp(r_hist(d, i));
-                    rate_mat(d, i) = lam;
-                    std::poisson_distribution<int> pois(lam);
-                    yrep_mat(d, i) = static_cast<double>(pois(predict_rng_));
-                }
-            }
-            AI4BayesCode::history_map out;
-            out.emplace("r",     std::move(r_hist));
-            out.emplace("rate",  std::move(rate_mat));
-            out.emplace("y_rep", std::move(yrep_mat));
-            return out;
         }
 
-        arma::vec r = blk.predict_r(X_new);
-
-        arma::mat r_mat(1, r.n_elem);
-        arma::mat rate_mat(1, r.n_elem);
-        arma::mat yrep_mat(1, r.n_elem);
-        for (std::size_t i = 0; i < r.n_elem; ++i) {
-            r_mat(0, i)    = r[i];
-            rate_mat(0, i) = std::exp(r[i]);
-            std::poisson_distribution<int> pois(rate_mat(0, i));
-            yrep_mat(0, i) = static_cast<double>(pois(predict_rng_));
-        }
+        // One impl_->predict_at call per row: X and r installed, rate and
+        // y_rep computed by the refreshers; r is added to the output, since
+        // impl_->predict_at returns no key of the replaced context.
+        const arma::uword n_draws = r_draws.n_rows;
         AI4BayesCode::history_map out;
-        out.emplace("r",     std::move(r_mat));
-        out.emplace("rate",  std::move(rate_mat));
-        out.emplace("y_rep", std::move(yrep_mat));
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced;
+            replaced["X"] = x_flat;
+            replaced["r"] = arma::vec(r_draws.row(d).t());
+            block_context res = impl_->predict_at(replaced, predict_rng_);
+            res["r"] = replaced["r"];
+            for (const auto& kv : res) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
+        }
         return out;
     }
 
@@ -594,6 +561,7 @@ private:
     std::unique_ptr<composite_block>     impl_;
     std::unique_ptr<genbart::likelihood> likelihood_;
     std::size_t                          x_ncol_       = 0;
+    std::size_t                          N_            = 0;   // fixed: genBART keeps n
     bool                                 keep_tree_    = false;
     bool                                 keep_history_ = false;
 };
@@ -629,30 +597,29 @@ RCPP_MODULE(GBartPoisson_module) {
         .method("step", (void (GBartPoisson::*)())    &GBartPoisson::step, "Run one sweep.")
         .method("step", (void (GBartPoisson::*)(int)) &GBartPoisson::step,
                 "Run n generalized-BART RJMCMC sweeps.")
-        .method("get_current", &GBartPoisson::get_current,
-                "Return the current draw as a named list with $r (log "
-                "rate) and $rate (= exp(r)). The serialized BART forest is "
-                "available separately via get_tree().")
-        .method("get_tree",    &GBartPoisson::get_tree,
-                "Return the serialized BART forest as a string "
-                "(round-trips through set_tree()).")
+        AI4BAYESCODE_BIND_GET_CURRENT(GBartPoisson)
         .method("set_current", &GBartPoisson::set_current,
-                "Overwrite X and/or y from a named list. Supported keys: "
-                "y, X (flattened column-major n x p). r is read-only; use "
-                "set_tree() to restore the forest.")
-        .method("set_tree",    &GBartPoisson::set_tree,
-                "Restore the BART forest from a serialized snapshot string "
-                "previously obtained from get_tree().")
+                "Write any subset of the data keys from a named list. DATA: "
+                "X (the n x p design, flattened column-major, length n * p) "
+                "and y (length-n non-negative counts). n is fixed (genBART "
+                "keeps the number of observations): another length raises "
+                "an error; construct a new model to change n or p. "
+                "Read-only keys of get_current(): r (forest fit, log rate, "
+                "at the training X) and rate (= exp(r)); accepted, no state "
+                "change; set_tree() restores a forest. No settable parameter "
+                "key; no STRUCTURE argument. Any other key is ignored with "
+                "one warning. A value equal to the stored one is not "
+                "written; no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartPoisson::*)(Rcpp::List) const)
                     &GBartPoisson::predict_at_r,
                 "Predict log rate and rate at training or new X. Pass "
-                "list(X = as.vector(X_new)) (flattened column-major) for "
-                "test-set prediction, or an empty list for posterior-"
-                "predictive y_rep at training X. keep_history = TRUE: one "
-                "row per stored draw (at new X r, rate and y_rep, which "
-                "requires keep_tree = TRUE when more than one draw is "
-                "stored). Const, no state mutation.")
+                "list(X = X_new) (an N_new x p matrix, or flattened "
+                "column-major) for r, rate and y_rep at X_new, or an empty "
+                "list for the training X. keep_history = TRUE: one row per "
+                "stored draw (at new X this requires keep_tree = TRUE when "
+                "more than one draw is stored). Any other key is ignored "
+                "with one warning. Const, no state mutation.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GBartPoisson::*)(Rcpp::List, bool) const)
                     &GBartPoisson::predict_at_r,
@@ -663,6 +630,12 @@ RCPP_MODULE(GBartPoisson_module) {
         .method("get_history", &GBartPoisson::get_history,
                 "Return the history as a named list of matrices "
                 "(r [n_draws x N]).")
+        .method("get_tree",    &GBartPoisson::get_tree,
+                "Return the serialized BART forest as a string "
+                "(round-trips through set_tree()).")
+        .method("set_tree",    &GBartPoisson::set_tree,
+                "Restore the BART forest from a serialized snapshot string "
+                "previously obtained from get_tree().")
         .method("get_tree_history", &GBartPoisson::get_tree_history,
                 "Return per-draw serialized BART forests (one per stored "
                 "draw when keep_tree=TRUE; else the current forest).")
@@ -688,16 +661,16 @@ PYBIND11_MODULE(GBartPoisson, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (GBartPoisson::*)())    &GBartPoisson::step, "Run one sweep.")
         .def("step", (void (GBartPoisson::*)(int)) &GBartPoisson::step, pybind11::arg("n_steps"))
-        .def("get_current",      &GBartPoisson::get_current)
-        .def("get_tree",         &GBartPoisson::get_tree)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GBartPoisson)
         .def("set_current",      &GBartPoisson::set_current, pybind11::arg("params"))
-        .def("set_tree",         &GBartPoisson::set_tree, pybind11::arg("tree_s"))
         .def("predict_at",
              &GBartPoisson::predict_at_py,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",          &GBartPoisson::get_dag)
         .def("get_history",      &GBartPoisson::get_history)
+        .def("get_tree",         &GBartPoisson::get_tree)
+        .def("set_tree",         &GBartPoisson::set_tree, pybind11::arg("tree_s"))
         .def("get_tree_history", &GBartPoisson::get_tree_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GBartPoisson);
 }
@@ -723,7 +696,7 @@ int main() {
     const std::size_t p = 3;
 
     std::mt19937_64 gen(20260622ULL);
-    std::uniform_real_distribution<double> unif(-1.5, 1.5);
+    std::uniform_real_distribution<double> unif(-1.5, 1.5);  // Uniform on [-1.5, 1.5); E[X] = 0
 
     arma::mat X(N, p);
     arma::vec y(N);
@@ -736,7 +709,7 @@ int main() {
         const double rr   = 0.8 * std::max(x1, 0.0) + 0.6 * x2 - 0.4 * x3;
         const double lam  = std::exp(rr);
         rate_true[i] = lam;
-        std::poisson_distribution<int> pois(lam);
+        std::poisson_distribution<int> pois(lam);  // Poisson(mean lam); E[X] = lam
         y[i] = static_cast<double>(pois(gen));
     }
 

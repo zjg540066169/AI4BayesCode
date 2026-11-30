@@ -25,7 +25,8 @@
 //  "z_samples" (matrix of integer indices). With keep_history = TRUE its
 //  rows are the stored per-sweep q-draws, one per kept sweep;
 //  predict_at(list(n_draws=N), last_draw_only = TRUE), or predict_at with
-//  keep_history = FALSE, returns N new samples from the current q.
+//  keep_history = FALSE, returns N new samples from the current q (N = 1
+//  without n_draws).
 //
 //  Validation
 //  ----------
@@ -50,13 +51,16 @@
 //  n×K variational marginal matrix phi is flattened COLUMN-MAJOR into a flat
 //  length-(n*K) vector under key "phi" (reshape with R matrix(phi, n, K) /
 //  numpy phi.reshape(n, K, order="F")). Scalars (elbo, converged, epoch) are
-//  returned as length-1 vectors. set_current() accepts phi as either the flat
-//  length-(n*K) column-major vector or -- under the R backend only, via a
-//  named-list helper -- an n×K matrix; under the backend-neutral path it is the
-//  flat column-major vector. predict_at() returns a history_map with key
+//  returned as length-1 vectors; before the first step() elbo is the ELBO of
+//  the current q in closed form. set_current() takes phi as the flat
+//  length-(n*K) column-major vector (an R n×K matrix is flattened
+//  column-major on the way in) and z; beta, h, elbo, converged and epoch are
+//  read-only (accepted, no effect), and any other key, n_nodes and K included,
+//  is ignored with one warning. predict_at() returns a history_map with key
 //  "z_samples", an integer-valued matrix with n columns: (n_kept × n), the
 //  stored q-draws, when keep_history = TRUE and last_draw_only = FALSE;
-//  (n_draws × n) samples from the current q otherwise.
+//  (n_draws × n) samples from the current q otherwise (n_draws = 1 unless
+//  given).
 //
 // @example:R
 //   library(AI4BayesCode)
@@ -65,8 +69,8 @@
 //   K <- 3L                                  # states per node (K^n = 81 <= 4096 -> EXACT gradients)
 //   beta <- 0.8                              # ferromagnetic coupling (>= 0)
 //   h <- rep(2.0, n)                         # strong external field on state 1 -> identifies a non-uniform q
-//   m <- new(CategoricalIsingChainVI, n, K, beta, h, TRUE, 20260621L, TRUE)
-//                                            # args: n_nodes, K, beta, h, exact_enumeration, rng_seed, keep_history
+//   m <- new(CategoricalIsingChainVI, n_nodes = n, K = K, beta = beta, h = h,
+//            exact_enumeration = TRUE, rng_seed = 20260621L, keep_history = TRUE)
 //   m$step(6000L)                            # run RAABBVI to convergence (no-op once converged)
 //   cur <- m$get_current()                   # list(phi (flat n*K col-major), z, beta, h, elbo, converged, epoch)
 //   matrix(cur$phi, n, K)                     # reshape phi back to n x K
@@ -76,8 +80,8 @@
 //   beta = 0.8                               # ferromagnetic coupling (>= 0)
 //   h = np.full(n, 2.0)                      # strong field on state 1 -> identifies a non-uniform q
 //   Mod = AI4BayesCode.example("CategoricalIsingChainVI")
-//   m = Mod.CategoricalIsingChainVI(n, K, beta, h, True, 20260621, True)
-//   #   args: n_nodes, K, beta, h, exact_enumeration, rng_seed, keep_history
+//   m = Mod.CategoricalIsingChainVI(n_nodes=n, K=K, beta=beta, h=h, exact_enumeration=True,
+//                                   rng_seed=20260621, keep_history=True)
 //   m.step(6000)                             # run RAABBVI to convergence
 //   cur = m.get_current()                    # dict: phi (flat n*K col-major), z, beta, h, elbo, converged, epoch
 //   phi = np.asarray(cur["phi"]).reshape(n, K, order="F")  # back to n x K
@@ -130,8 +134,11 @@ using AI4BayesCode::mean_field_categorical_vi_block_config;
 class CategoricalIsingChainVI : public AI4BayesCode::kernel_control_mixin<CategoricalIsingChainVI> {
     friend class AI4BayesCode::kernel_control_mixin<CategoricalIsingChainVI>;
 public:
-    CategoricalIsingChainVI(int n_nodes, int K, double beta,
-                              const arma::vec& h,
+    // n_nodes and K are STRUCTURE (fixed at construction); the other
+    // arguments are SETTINGS. h = arma::vec() (empty, the default) stands for
+    // 2.0 at every node.
+    CategoricalIsingChainVI(int n_nodes, int K, double beta = 0.8,
+                              const arma::vec& h = arma::vec(),
                               bool exact_enumeration = true,
                               int rng_seed = 1,
                               bool keep_history = false)
@@ -152,8 +159,9 @@ public:
         if (K < 2)               ai4b::stop("K must be >= 2");
         if (!(beta >= 0.0))      ai4b::stop("beta must be >= 0");
 
-        // External field h: pad to length n with zeros, or truncate.
-        h_.assign(n_, 0.0);
+        // External field h: empty = 2.0 at every node; otherwise padded to
+        // length n with zeros, or truncated.
+        h_.assign(n_, h.n_elem == 0 ? 2.0 : 0.0);
         const std::size_t h_len = static_cast<std::size_t>(h.n_elem);
         for (std::size_t i = 0; i < std::min(n_, h_len); ++i) {
             h_[i] = h[i];
@@ -203,7 +211,7 @@ public:
 
         // Initial z sample (uniform random).
         arma::vec z_init(n_);
-        std::uniform_int_distribution<std::size_t> Ud(0, K_ - 1);
+        std::uniform_int_distribution<std::size_t> Ud(0, K_ - 1);  // discrete Uniform{0, ..., K-1}; E[X] = (K - 1) / 2
         for (std::size_t i = 0; i < n_; ++i) {
             z_init[i] = static_cast<double>(Ud(rng_));
         }
@@ -256,79 +264,90 @@ public:
         out["z"]         = impl_->data().get("z");
         out["beta"]      = impl_->data().get("beta");
         out["h"]         = impl_->data().get("h");
-        out["elbo"]      = arma::vec{ vi->current_elbo() };
+        // Before the first step() the block's ELBO is NaN, and elbo is the
+        // ELBO of the current q in closed form (elbo_of_q_).
+        const double elbo_blk = vi->current_elbo();
+        out["elbo"]      = arma::vec{ std::isfinite(elbo_blk)
+                                          ? elbo_blk : elbo_of_q_(phi_flat_block) };
         out["converged"] = arma::vec{ vi->converged() ? 1.0 : 0.0 };
         out["epoch"]     = arma::vec{ static_cast<double>(vi->epoch()) };
         return out;
     }
 
+    // The model has no DATA argument, so get_current(true) equals
+    // get_current().
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        (void)include_data;
+        return get_current();
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
+        // Keys outside this list (n_nodes and K among them) are ignored, with
+        // one warning.
+        ai4b::warn_ignored_set_current_keys("CategoricalIsingChainVI::set_current", params,
+            {"phi", "z",                                    // parameters
+             "beta", "h", "elbo", "converged", "epoch"});   // read-only keys of get_current()
         auto* vi = dynamic_cast<mean_field_categorical_vi_block*>(
             &impl_->child(0));
         if (!vi) ai4b::stop("internal: child 0 is not mean_field_categorical_vi_block");
 
-        // beta and h are fixed at construction: the log_density closure of
-        // the VI block holds the construction values. Other values are
-        // rejected, and z is checked, before anything is written; the
-        // current values are accepted, so set_current(get_current())
-        // round-trips.
-        auto it_z    = params.find("z");
-        auto it_beta = params.find("beta");
-        auto it_h    = params.find("h");
+        // beta and h are fixed at construction (the log_density closure of
+        // the VI block holds the construction values), and step() sets
+        // elbo, converged and epoch: these keys change nothing, whatever
+        // their values. z and phi are checked before anything is written.
+        auto it_z = params.find("z");
         if (it_z != params.end()) {
             const arma::vec& z_new = it_z->second;
             if (z_new.n_elem != n_) {
-                ai4b::stop("set_current: z must have length n");
+                ai4b::stop("CategoricalIsingChainVI::set_current: z has length %d, "
+                           "expected n_nodes = %d", (int)z_new.n_elem, (int)n_);
             }
             for (std::size_t i = 0; i < n_; ++i) {
                 const double zi = z_new[i];
                 if (zi < 0.0 || zi >= static_cast<double>(K_) ||
                     std::floor(zi) != zi) {
-                    ai4b::stop("set_current: z entries must be integers in 0..K-1");
+                    ai4b::stop("CategoricalIsingChainVI::set_current: z[%d] = %g, "
+                               "expected an integer in 0..K-1 = 0..%d",
+                               (int)i + 1, zi, (int)K_ - 1);
                 }
             }
-        }
-        if (it_beta != params.end()) {
-            const arma::vec& beta_new = it_beta->second;
-            if (beta_new.n_elem != 1)
-                ai4b::stop("set_current: beta must be length 1");
-            if (!(beta_new[0] >= 0.0))
-                ai4b::stop("set_current: beta must be >= 0");
-            if (beta_new[0] != beta_)
-                ai4b::stop("set_current: beta is fixed at construction (the "
-                           "VI log-density uses it); construct a new "
-                           "CategoricalIsingChainVI for another beta");
-        }
-        if (it_h != params.end()) {
-            const arma::vec& h_new = it_h->second;
-            if (h_new.n_elem != n_)
-                ai4b::stop("set_current: h must have length n");
-            for (std::size_t i = 0; i < n_; ++i)
-                if (h_new[i] != h_[i])
-                    ai4b::stop("set_current: h is fixed at construction (the "
-                               "VI log-density uses it); construct a new "
-                               "CategoricalIsingChainVI for another h");
         }
 
         // phi arrives as the flat COLUMN-MAJOR length-(n*K) vector (matrices
         // are vectorised column-major under the backend-neutral convention).
         // The VI block takes a ROW-MAJOR (i*K + k) layout, so transpose.
         auto it_phi = params.find("phi");
+        arma::vec phi_block;                // row-major layout for the block
         if (it_phi != params.end()) {
             const arma::vec& phi_in = it_phi->second;
             if (phi_in.n_elem != n_ * K_) {
-                ai4b::stop("set_current: phi must be a flat length n*K vector "
-                           "(column-major n x K)");
+                ai4b::stop("CategoricalIsingChainVI::set_current: phi has length %d, "
+                           "expected n_nodes * K = %d (flat column-major n x K)",
+                           (int)phi_in.n_elem, (int)(n_ * K_));
             }
-            arma::vec phi_block(n_ * K_);   // row-major layout for the block
+            phi_block.set_size(n_ * K_);
             for (std::size_t i = 0; i < n_; ++i) {
+                double sum = 0.0;
                 for (std::size_t k = 0; k < K_; ++k) {
-                    phi_block[i * K_ + k] = phi_in[k * n_ + i];
+                    const double v = phi_in[k * n_ + i];
+                    if (!(v >= 0.0) || !std::isfinite(v))
+                        ai4b::stop("CategoricalIsingChainVI::set_current: phi[%d, %d] = "
+                                   "%g, expected a finite value >= 0",
+                                   (int)i + 1, (int)k + 1, v);
+                    phi_block[i * K_ + k] = v;
+                    sum += v;
                 }
+                if (std::abs(sum - 1.0) > 1e-6)
+                    ai4b::stop("CategoricalIsingChainVI::set_current: row %d of phi "
+                               "sums to %f, expected 1", (int)i + 1, sum);
             }
-            vi->set_current(phi_block);
         }
 
+        // An unchanged phi is not reloaded: the block's reload recomputes phi
+        // from log-ratios, which can change its last bits.
+        if (it_phi != params.end() &&
+            !AI4BayesCode::detail::vi_same_bytes(phi_block, vi->current()))
+            vi->set_current(phi_block);
         if (it_z != params.end()) {
             impl_->data().set("z", it_z->second);
         }
@@ -349,32 +368,27 @@ public:
     /// (vi_block::q_draw_history(); get_history()["z"] has the same rows
     /// while at least one sweep is stored). One row per kept sweep, zero
     /// rows when no sweep is stored. Nothing is sampled and predict_rng_ is
-    /// not advanced. new_data must be empty.
+    /// not advanced. The model has no data input: every key of new_data,
+    /// n_draws included, is ignored with one warning.
     ///
     /// Single-draw path (last_draw_only = true, or keep_history = false):
-    /// n_draws rows (optional control key "n_draws", length 1, default 100;
+    /// n_draws rows (optional control key "n_draws", length 1, default 1;
     /// not a data input of the predict DAG), each
     /// an independent sample from the current q (phi at the current
     /// iterate) drawn with predict_rng_. These rows are q-samples at the
-    /// current state, not stored draws.
+    /// current state, not stored draws. Any other key is ignored with one
+    /// warning.
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input is ignored, with one
+        // warning that names it; n_draws is a control key of the
+        // single-draw path only.
+        ai4b::warn_ignored_predict_keys("CategoricalIsingChainVI::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs(),
+                                        use_history ? std::vector<std::string>{}
+                                                    : std::vector<std::string>{"n_draws"});
         if (use_history) {
-            if (!new_data.empty()) {
-                std::vector<std::string> keys;
-                for (const auto& kv : new_data) keys.push_back(kv.first);
-                std::sort(keys.begin(), keys.end());
-                std::string msg = "predict_at: with keep_history on, z_samples "
-                                  "holds the stored q-draws (one row per kept "
-                                  "sweep) and new_data must be empty; got key(s)";
-                for (std::size_t j = 0; j < keys.size(); ++j)
-                    msg += (j == 0 ? " '" : ", '") + keys[j] + "'";
-                msg += ". n_draws sets the number of samples from the current q "
-                       "on the single-draw path: predict_at(new_data, "
-                       "last_draw_only = true).";
-                ai4b::stop(msg);
-            }
             const auto* vi = dynamic_cast<const mean_field_categorical_vi_block*>(
                 &impl_->child(0));
             if (!vi) ai4b::stop("internal: child 0 is not mean_field_categorical_vi_block");
@@ -390,15 +404,10 @@ public:
             return out;
         }
 
-        // Single-draw path: N samples from the current q (default N=100).
-        // Optional input key "n_draws" (length-1 vector) overrides N.
-        std::size_t n_draws = 100;
-        // n_draws is a CONTROL key (the number of samples), not a data input:
-        // accepted without a warning. Any other key is ignored, with a
-        // warning that names it (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("CategoricalIsingChainVI::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs(),
-                                        {"n_draws"});
+        // Single-draw path: N samples from the current q (default N = 1, the
+        // one row of the current state). Optional control key "n_draws"
+        // (length-1 vector) overrides N.
+        std::size_t n_draws = 1;
         auto it_nd = new_data.find("n_draws");
         if (it_nd != new_data.end()) {
             if (it_nd->second.n_elem != 1)
@@ -427,6 +436,23 @@ public:
     AI4BayesCode::history_map  get_history() const { return impl_->get_history(); }
 
 private:
+    // ELBO of the mean-field q with marginals phi (row-major, entry i*K + k):
+    // E_q[log p~(z)] + H(q), where E_q[log p~(z)] = beta * sum_i sum_k
+    // phi_ik phi_(i+1)k + sum_i h_i phi_i1 and H(q) = -sum_ik phi_ik log phi_ik.
+    // With exact enumeration the block's ELBO at the same phi is this value.
+    double elbo_of_q_(const arma::vec& phi) const {
+        double e_log_p = 0.0, entropy = 0.0;
+        for (std::size_t i = 0; i < n_; ++i) {
+            for (std::size_t k = 0; k < K_; ++k) {
+                const double p = phi[i * K_ + k];
+                if (i + 1 < n_) e_log_p += beta_ * p * phi[(i + 1) * K_ + k];
+                if (p > 0.0) entropy -= p * std::log(p);
+            }
+            e_log_p += h_[i] * phi[i * K_ + 1];
+        }
+        return e_log_p + entropy;
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
@@ -450,38 +476,42 @@ RCPP_MODULE(CategoricalIsingChainVI_module) {
             "exact_enumeration, rng_seed.")
         .constructor<int, int, double, arma::vec, bool, int, bool>(
             "Construct with n_nodes (chain length, >= 2), K (per-node "
-            "state count, >= 2), beta (coupling, >= 0), h (per-node "
-            "external field, length n_nodes; 0 = symmetric chain), "
+            "state count, >= 2), beta (coupling, >= 0; default 0.8), h "
+            "(per-node external field on state 1, length n_nodes; 0 = "
+            "symmetric chain; default numeric(0) = 2.0 at every node), "
             "exact_enumeration (use full enumeration for gradient if "
             "K^n_nodes <= 4096; otherwise MC), rng_seed, keep_history. "
             "Discrete Potts chain mean-field VI via Bishop §10.1 + "
             "RAABBVI.")
         .method("step", (void (CategoricalIsingChainVI::*)())    &CategoricalIsingChainVI::step, "Run one sweep.")
         .method("step", (void (CategoricalIsingChainVI::*)(int)) &CategoricalIsingChainVI::step, "Run n sweeps.")
-        .method("get_current", &CategoricalIsingChainVI::get_current,
-                "Returns list(phi (flat n*K column-major vector; reshape "
-                "matrix(phi, n, K)), z (latest q-sample), beta, h, elbo, "
-                "converged, epoch).")
+        AI4BAYESCODE_BIND_GET_CURRENT(CategoricalIsingChainVI)
         .method("set_current", &CategoricalIsingChainVI::set_current,
-                "Overwrite phi (flat length n*K column-major vector), z "
-                "(length n integer indices), beta (length 1), and/or h "
-                "(length n). beta/h updates are informational only; "
-                "log_density was captured at construction. Reconstruct "
-                "to re-tune VI under a new beta or h.")
+                "Parameters: phi (flat length n*K column-major vector, each "
+                "node's K entries >= 0 and summing to 1; an unchanged phi is "
+                "not reloaded) and z (length n integer indices 0..K-1, the "
+                "q-draw of get_current(); the next step() replaces it). No "
+                "DATA key. Read-only keys, accepted and changing nothing: "
+                "beta and h (the construction values held by the VI "
+                "log-density; construct a new model for another value), "
+                "elbo, converged and epoch (set by step()). STRUCTURE "
+                "arguments n_nodes and K are fixed at construction; they and "
+                "any other key are ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (CategoricalIsingChainVI::*)(const AI4BayesCode::state_map&) const)
                     &CategoricalIsingChainVI::predict_at,
                 "predict_at(new_data) = predict_at(new_data, FALSE). Returns "
                 "list(z_samples = integer matrix, n columns). keep_history = "
-                "TRUE: the stored q-draws, one row per kept sweep (new_data "
-                "must be empty). keep_history = FALSE: n_draws samples from "
-                "the current q (control key list(n_draws = N), default N = 100).")
+                "TRUE: the stored q-draws, one row per kept sweep (no data "
+                "input: every key is ignored with one warning). keep_history "
+                "= FALSE: n_draws samples from the current q (control key "
+                "list(n_draws = N), default N = 1).")
         .method("predict_at",
                 (AI4BayesCode::history_map (CategoricalIsingChainVI::*)(const AI4BayesCode::state_map&, bool) const)
                     &CategoricalIsingChainVI::predict_at,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
                 "single-draw path without discarding the history: n_draws "
-                "samples from the current q (default 100), not stored draws.")
+                "samples from the current q (default 1), not stored draws.")
         .method("get_dag",     &CategoricalIsingChainVI::get_dag)
         .method("get_history", &CategoricalIsingChainVI::get_history)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(CategoricalIsingChainVI);
@@ -500,14 +530,14 @@ PYBIND11_MODULE(CategoricalIsingChainVI, m) {
         .def(pybind11::init<int, int, double, arma::vec, bool, int, bool>(),
              pybind11::arg("n_nodes"),
              pybind11::arg("K"),
-             pybind11::arg("beta"),
-             pybind11::arg("h"),
+             pybind11::arg("beta") = 0.8,
+             pybind11::arg("h") = arma::vec(),
              pybind11::arg("exact_enumeration") = true,
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false)
         .def("step", (void (CategoricalIsingChainVI::*)())    &CategoricalIsingChainVI::step, "Run one sweep.")
         .def("step", (void (CategoricalIsingChainVI::*)(int)) &CategoricalIsingChainVI::step, pybind11::arg("n_steps"))
-        .def("get_current", &CategoricalIsingChainVI::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(CategoricalIsingChainVI)
         .def("set_current", &CategoricalIsingChainVI::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (CategoricalIsingChainVI::*)(const AI4BayesCode::state_map&, bool) const)
@@ -516,9 +546,9 @@ PYBIND11_MODULE(CategoricalIsingChainVI, m) {
              pybind11::arg("last_draw_only") = false,
              "Returns {'z_samples': integer matrix, n columns}. keep_history="
              "True and last_draw_only=False: the stored q-draws, one row per "
-             "kept sweep (new_data must be empty). Otherwise n_draws samples "
-             "from the current q ({'n_draws': N}, default N = 100), not "
-             "stored draws.")
+             "kept sweep (no data input: every key is ignored with one "
+             "warning). Otherwise n_draws samples from the current q "
+             "({'n_draws': N}, default N = 1), not stored draws.")
         .def("get_dag",     &CategoricalIsingChainVI::get_dag)
         .def("get_history", &CategoricalIsingChainVI::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(CategoricalIsingChainVI);

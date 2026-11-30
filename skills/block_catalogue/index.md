@@ -59,7 +59,9 @@ by block count):
 **When you USE a contributed block, also load its bundle files (from its manifest):**
 - **Example** (`Example:` field -> `<tier>/<Block>/examples/<Model>.cpp`): read it as
   the concrete reference composition for THIS block -- the analogue of a core
-  `examples/*.cpp`, showing the exact wiring, `set_current`, `predict_at`, runner.
+  `examples/*.cpp`, showing the exact wiring, `set_current`, `predict_at`, runner
+  (its member functions follow `skills/stateful_interface.md`; copy them only
+  where they conform).
 - **ValidationSkill** (`ValidationSkill:` field -> `<tier>/<Block>/skills/<Block>_validation.md`)
   + **`ChecksApplicable:`**: the validator applies these block-specific checks
   (`validator.md` "Contributed-block checks").
@@ -76,16 +78,16 @@ can switch. (Full design: `block_design_skills/contrib.md`.)
 | real VECTOR | `joint_nuts_block` (default) or `nuts_block` | `constraints::real::wrap` |
 | strictly positive SCALAR (sigma, tau, alpha) | `univariate_slice_sampling_block` | `constraints::positive::wrap` |
 | strictly positive VECTOR | `joint_nuts_block` (default) or `nuts_block` | `constraints::positive::wrap` |
-| simplex, non-conjugate | `nuts_block` | `constraints::simplex::wrap` |
+| simplex, non-conjugate | `joint_nuts_block` (default) or `nuts_block` | `constraints::simplex::wrap` |
 | simplex, exact Dirichlet | `dirichlet_gibbs_block` | (none) |
 | **probability in (0,1), conjugate Beta** | **`beta_gibbs_block`** | **(none -- exact draw)** |
 | probability in (0,1), non-conjugate, scalar | `univariate_slice_sampling_block` | `constraints::interval::wrap` |
 | lower-bounded scalar (x > lo) | `univariate_slice_sampling_block` | `constraints::lower_bounded::wrap` |
 | upper-bounded scalar (x < up) | `univariate_slice_sampling_block` | `constraints::upper_bounded::wrap` |
 | interval scalar (lo < x < up) | `univariate_slice_sampling_block` | `constraints::interval::wrap` |
-| ordered K-vector | `nuts_block` | `constraints::ordered::wrap` |
-| Cholesky of corr matrix | `nuts_block` | `constraints::cholesky_corr::wrap` |
-| unit vector (K-sphere) | `nuts_block` | `constraints::unit_vector::wrap` |
+| ordered K-vector | `joint_nuts_block` (default) or `nuts_block` | `constraints::ordered::wrap` |
+| Cholesky of corr matrix | `joint_nuts_block` (default) or `nuts_block` | `constraints::cholesky_corr::wrap` |
+| unit vector (K-sphere) | `joint_nuts_block` (default) or `nuts_block` | `constraints::unit_vector::wrap` |
 | binary z in {0,1} | `binary_gibbs_block` | (none) |
 | **Albert-Chib latent z for any probit binary likelihood** (z_i ~ TN(mu_i + offset_i, 1, sign(2 y_i - 1) > 0)) | **`probit_aug_block`** | **(none -- closed-form truncated Normal)** |
 | categorical z in {1..K} | `categorical_gibbs_block` | (none) |
@@ -101,14 +103,14 @@ can switch. (Full design: `block_design_skills/contrib.md`.)
 | Gaussian mean f, constant noise, response surface expected to be **SMOOTH** in the covariates (dose-response, growth, spatial trend) -- Soft BART's logistic splits fit a smooth curve with far fewer trees than hard BART's staircase | **`softbart_block`** (Linero & Yang 2018 Soft BART) | **(none -- f is unconstrained)** |
 | **NON-Gaussian response ONLY** (Poisson / NB / logistic / heteroscedastic / AFT / beta / gamma_shape / beta_binomial / custom) -- a likelihood `bart_block` cannot express **even after the reduction ladder** (Gaussian direct / augmentation / backfitting / known-weights / working-response -- see the `genbart_block` card "When to use") | **`genbart_block` + `genbart::lik::*`** -- WARNING generic RJMCMC (Laplace leaf proposals), **much slower** than `bart_block`; **NEVER use `genbart_block + normal_lik` for plain Gaussian regression -- use `bart_block`** | **(none, GPL-2.0+)** |
 | **Poisson-multinomial gamma augmentation (log_phi ~ Gamma)** | **`poisson_multinomial_aug_block`** | **(none)** |
-| **tightly-coupled real parameters (shift-invariance, additive linear mean, fixed+random effect)** | **`joint_nuts_block`** | **(none -- identity; current scope is real only)** |
+| **tightly-coupled real parameters (shift-invariance, additive linear mean, fixed+random effect)** | **`joint_nuts_block`** | **(none -- identity; other per-slice kinds: `skills/constraints.md`)** |
 | **hierarchical random effects** (`u_i ~ N(mu_u, tau)` with group-level `mu_u`, `tau`) -- Gaussian, binomial, Poisson, or any GLMM family | **`joint_nuts_block`** with NC reparameterization (read `skills/hierarchical_re.md` BEFORE coding) | **(positive constraints on `tau, sigma_y`; real on `mu_u, u_raw, beta`)** |
 | **truncated stick-breaking simplex (DP / PY / HDP weights)** | **`stick_breaking_block`** | **(none -- per-stick Beta gamma-trick)** |
 | **relabelling of whole clusters in a truncated stick-breaking mixture -- include it in EVERY composition that samples z, atoms and sticks, so the slot weights mix** | **`stick_label_swap_block`** | **(none -- Papaspiliopoulos-Roberts 2008 neighbour swap; Hastie-Liverani-Richardson 2015 weight-preserving swap, DP only)** |
 | **mixture-component atoms across K_trunc clusters, given explicit allocations z -- ANY per-component prior, ANY component density. THE DEFAULT: start here and leave only for an EXACT conjugate match below.** | **`cluster_atom_block`** | **Ishwaran & James (2001) step (a) per component, univariate slice; empty components fall back to the prior automatically. Do NOT fall back to one `joint_nuts_block` over all K components -- one frozen step size cannot track a target that flips prior-wide / data-narrow every sweep.** |
 | **the same, but the per-component prior is EXACTLY conjugate diagonal Normal-Gamma** (a Normal location with an independent half-Normal / half-Cauchy / log-Normal scale is NOT Normal-Gamma -- that takes the default above) | **`normal_gamma_cluster_gibbs_block`** | **(none -- per-cluster, per-dim conjugate)** |
 | **full-covariance Gaussian cluster (mu_k, Sigma_k) with conjugate NIW prior across K_trunc clusters** | **`niw_cluster_gibbs_block`** | **(none -- per-cluster Bartlett decomposition)** |
-| **scalar positive with conjugate Gamma posterior (DP alpha under truncated SBP, Normal-Gamma marginal precision, ...)** | **`gamma_gibbs_block`** | **(none -- exact draw via gamma-trick)** |
+| **scalar positive with conjugate Gamma posterior (Normal-Gamma marginal precision, ...)** | **`gamma_gibbs_block`** | **(none -- exact draw via gamma-trick)** |
 | **survival regression with piecewise-constant baseline hazard `lambda_1..lambda_K` (proportional-hazards, right-censored + optional left-truncation; supports Cox linear `x^T beta`, BART, GP, ... offset from a sibling block)** | **`piecewise_exponential_gibbs_block`** (Kalbfleisch 1978; Ibrahim-Chen-Sinha 2001 Sec.3.2) | **(none -- exact Gamma-Poisson conjugate draw of `lambda[K]`)** |
 | **interval-censored survival data augmentation (each subject's event known only to lie in `(L_i, U_i]`; right-censored `U_i = +Inf` supported) under a piecewise-exponential baseline hazard; imputes latent `T_i` so the sibling PEH-Gibbs block sees complete data** | **`interval_censored_survival_augmentation_block`** (Tanner-Wong 1987 augmentation; Sinha-Chen-Ghosh 1999; Lin-Wang 2010) | **(none -- exact inverse-CDF sample from truncated PEH conditional)** |
 | **shared-frailty proportional-hazards survival (per-group `w_g ~ Gamma(theta, theta)` frailty multiplies each subject's hazard; theta fixed or sampled by a sibling block); composes with `piecewise_exponential_gibbs_block` (baseline) + a regression sibling for the log-relative hazard** | **`frailty_gamma_gibbs_block`** (Clayton 1991; Ibrahim-Chen-Sinha 2001 Sec.4.3; Vaupel-Manton-Stallard 1979) | **(none -- exact Gamma-Gamma conjugate draw of `w[G]`)** |
@@ -153,11 +155,11 @@ NUTS-wasteful efficiency profile):**
    the block construction site. Which Exception applies is recorded in
    the L2 verdict table, not in the delivered file.
 
-Prefer `univariate_slice_sampling_block` with `constraints::interval::wrap(0, 1)` when:
+Prefer `univariate_slice_sampling_block` with `constraints::interval::wrap`, lo = 0, up = 1, when:
 - The conditional is NOT exactly Beta (e.g. p enters a logistic link,
   a nonlinear function, or has non-conjugate factors)
 - You're not sure the conditional is exactly Beta (when in doubt, slice
-  with `constraints::interval::wrap(0, 1)`)
+  with `constraints::interval::wrap`, lo = 0, up = 1)
 - The parameter is not scalar / not tight-posterior (NUTS is faster
   on vectors even in conjugate cases)
 

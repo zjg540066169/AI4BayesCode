@@ -2,7 +2,7 @@
  *  AI4BayesCode  --  test_readapt_NUTS.cpp
  *  Standalone tests for the 7th R-level method `readapt_NUTS`.
  *
- *  Validates Check #24 (validator.md §24): readapt_NUTS state-preservation +
+ *  Validates Check #23 (validator.md §23): readapt_NUTS state-preservation +
  *  RNG separation + composite dispatch + reset/continue semantics.
  *
  *  License: GPL-2.0-or-later (matches AI4BayesCode).
@@ -214,7 +214,7 @@ static bool test_kernel_advanced() {
 
 static bool test_reset_reinitializes() {
     std::printf("\n=== Test 3: reset=true is history-independent (discards corrupted DA) ===\n");
-    // reset=true SEMANTICS (validator.md §24, system_design.md §13): DISCARD the
+    // reset=true SEMANTICS (validator.md §23, system_design.md §13): DISCARD the
     // prior dual-averaging history and re-adapt from scratch at the CURRENT chain
     // position. The robust, contract-level property is therefore
     // HISTORY-INDEPENDENCE:
@@ -231,7 +231,7 @@ static bool test_reset_reinitializes() {
     //
     // [History 2026-06-19] The earlier framing ("reset lands closer to the good
     // step than continue within 50 iters") was a fragile TRANSIENT comparison,
-    // NOT part of the §24 contract, and is sensitive to find_reasonable_epsilon
+    // NOT part of the §23 contract, and is sensitive to find_reasonable_epsilon
     // internals. After the Hoffman–Gelman Algorithm-4 correctness fix to
     // find_reasonable_epsilon (re-leapfrog from the original (θ,r) each
     // step-doubling), the 50-iter transient no longer happened to favor reset —
@@ -501,7 +501,7 @@ static bool test_any_child_supports_readapt_helper() {
 
 int main() {
     std::printf("=== test_readapt_NUTS ===\n");
-    std::printf("Validates Check #24 (validator.md §24): state-preservation +\n");
+    std::printf("Validates Check #23 (validator.md §23): state-preservation +\n");
     std::printf("DA-advance + reset/continue + composite-dispatch + RNG-separation.\n");
 
     int total = 0, passed = 0;

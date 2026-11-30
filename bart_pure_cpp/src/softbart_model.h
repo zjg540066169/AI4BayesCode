@@ -42,14 +42,19 @@ inline void serialize_node_(std::ostream& os, const ::Node* n) {
      << std::setprecision(17) << n->tau << "\n";
   serialize_node_(os, n->left); serialize_node_(os, n->right);
 }
-inline ::Node* deserialize_node_(std::istream& is) {
+// A branch nested deeper than 1000 levels is rejected while parsing, so a
+// malformed snapshot cannot exhaust the stack before set_tree validates the
+// tree (which rejects depth > 50); the partly built subtree is deleted.
+inline ::Node* deserialize_node_(std::istream& is, int depth = 0) {
   std::string token;
   if (!(is >> token)) return nullptr;
   if (token == "L") { ::Node* leaf = new ::Node(); leaf->is_leaf=true; leaf->is_root=false; is >> leaf->mu; return leaf; }
   else if (token == "B") {
+    if (depth >= 1000) throw std::invalid_argument("softbart::set_tree: tree too deep");
     ::Node* br = new ::Node(); br->is_leaf=false; br->is_root=false;
     is >> br->var >> br->val >> br->tau;
-    br->left = deserialize_node_(is); br->right = deserialize_node_(is);
+    try { br->left = deserialize_node_(is, depth + 1); br->right = deserialize_node_(is, depth + 1); }
+    catch (...) { delete br; throw; }
     if (br->left) br->left->parent=br; if (br->right) br->right->parent=br;
     return br;
   }
@@ -282,7 +287,8 @@ class softbart_model {
     auto cleanup=[&](){ for (auto* n : new_trees) delete n; };
     for (std::size_t t=0;t<T;++t) {
       if (is.eof()) { cleanup(); throw std::invalid_argument("softbart::set_tree: stream ended early"); }
-      ::Node* root = deserialize_node_(is);
+      ::Node* root = nullptr;
+      try { root = deserialize_node_(is); } catch (...) { cleanup(); throw; }
       if (!root) { cleanup(); throw std::invalid_argument("softbart::set_tree: failed to parse a tree"); }
       root->is_root=true; root->parent=nullptr; root->current_weight=1.0;
       // A stump without a tau (older strings) gets the tau of a new root.

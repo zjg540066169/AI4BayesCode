@@ -117,6 +117,33 @@ def test_methods_list_covers_macro_bound_methods(tmp_path, capsys):
         assert f"  .{nm}(" not in meth, nm
 
 
+_GET_CURRENT_MACRO = """\
+//  K.cpp -- m
+#include <RcppArmadillo.h>
+class K { public: K(const arma::vec& y){} void step(int n){} };
+PYBIND11_MODULE(K_module, m){ pybind11::class_<K>(m, "K")
+    .def("step", &K::step)
+    AI4BAYESCODE_PYBIND_GET_CURRENT(K)
+    AI4BAYESCODE_PYBIND_KERNEL_CONTROL(K); }
+"""
+
+
+def test_methods_list_covers_get_current_macro(tmp_path, capsys):
+    """AI4BAYESCODE_PYBIND_GET_CURRENT registers get_current although no
+    .def("get_current") names it in the source; in a comment it registers nothing."""
+    p = tmp_path / "K.cpp"
+    p.write_text(_GET_CURRENT_MACRO, encoding="utf-8")
+    meth = _card_methods(p, capsys)
+    assert "  .get_current(" in meth
+    assert "get_current(include_data=True)" in meth          # canonical line
+
+    q = tmp_path / "K2.cpp"
+    q.write_text(_GET_CURRENT_MACRO.replace("    AI4BAYESCODE_PYBIND_GET_CURRENT",
+                                            "    // AI4BAYESCODE_PYBIND_GET_CURRENT"),
+                 encoding="utf-8")
+    assert "  .get_current(" not in _card_methods(q, capsys)
+
+
 def test_every_bundled_example_lists_clear_history(capsys):
     import glob
     import os

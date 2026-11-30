@@ -22,7 +22,8 @@
 //
 //      alpha and beta are FIXED at construction (length K and V).
 //      Default values are alpha = (1, ..., 1) and beta = (1, ..., 1)
-//      (uniform Dirichlets).
+//      (uniform Dirichlets): the constructor default, an empty vector,
+//      stands for them.
 //
 //  Block decomposition (Gibbs sweep order)
 //  ---------------------------------------
@@ -44,7 +45,8 @@
 //              Posterior predictive: for each token n,
 //                  z_rep_n ~ Categorical(theta_{doc_n})
 //                  y_rep_n ~ Categorical(phi_{z_rep_n})
-//              Output is length-N (1-indexed word ids).
+//              Output has one entry per entry of doc (1-indexed word
+//              ids): length N at the training doc.
 //
 //  Predict DAG
 //  -----------
@@ -89,16 +91,19 @@
 //   }
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(LdaCollapsedGibbs, w, doc, M, V, K, rep(1, K), rep(1, V), seed, TRUE),
+//       function(seed) new(LdaCollapsedGibbs, w, doc, M = M, V = V, K = K,
+//                          alpha = rep(1, K), beta = rep(1, V),
+//                          rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run, keys = c("theta", "phi"), order_components = TRUE))  # label-invariant (sorted per draw)
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(LdaCollapsedGibbs, w, doc, M, V, K,     # w/doc length-N (1-indexed) tokens & doc ids
-//            rep(1, K), rep(1, V), 7L, TRUE)          # alpha (len K), beta (len V), seed, keep_history
-//   m$step(2500); str(m$get_current())
+//   m <- new(LdaCollapsedGibbs, w, doc, M = M, V = V, K = K,  # w/doc length-N (1-indexed) tokens & doc ids
+//            alpha = rep(1, K), beta = rep(1, V),             # alpha (len K), beta (len V)
+//            rng_seed = 7L, keep_history = TRUE)
+//   m$step(2500); str(m$get_current())                        # z, theta (M*K), phi (K*V)
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   rng = np.random.default_rng(2024)
@@ -115,16 +120,19 @@
 //   Mod = AI4BayesCode.example("LdaCollapsedGibbs")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.LdaCollapsedGibbs(w, doc, M, V, K, np.ones(K), np.ones(V), seed, True),
+//       lambda seed: Mod.LdaCollapsedGibbs(w, doc, M=M, V=V, K=K,
+//                                          alpha=np.ones(K), beta=np.ones(V),
+//                                          rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains, keys=["theta", "phi"], order_components=True))  # label-invariant (sorted per draw)
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.LdaCollapsedGibbs(w, doc, M, V, K,        # w/doc length-N (1-indexed) tokens & doc ids
-//                             np.ones(K), np.ones(V), 7, True)  # alpha, beta, seed, keep_history
-//   m.step(2500); print(m.get_current())
+//   m = Mod.LdaCollapsedGibbs(w, doc, M=M, V=V, K=K,  # w/doc length-N (1-indexed) tokens & doc ids
+//                             alpha=np.ones(K), beta=np.ones(V),
+//                             rng_seed=7, keep_history=True)
+//   m.step(2500); print(m.get_current())              # z, theta (M*K), phi (K*V)
 // @example:end
 
 // [[Rcpp::depends(RcppArmadillo)]]
@@ -169,13 +177,15 @@ using AI4BayesCode::lda_collapsed_gibbs_block_config;
 class LdaCollapsedGibbs : public AI4BayesCode::kernel_control_mixin<LdaCollapsedGibbs> {
     friend class AI4BayesCode::kernel_control_mixin<LdaCollapsedGibbs>;
 public:
-    /// @param w        length-N integer-encoded word ids (1..V)
-    /// @param doc      length-N integer-encoded doc ids (1..M)
-    /// @param M        number of documents (>= 1)
-    /// @param V        vocabulary size (>= 2)
-    /// @param K        number of topics (>= 2)
-    /// @param alpha    length-K Dirichlet hyperparameter on theta_d
-    /// @param beta     length-V Dirichlet hyperparameter on phi_k
+    /// @param w        length-N integer-encoded word ids (1..V)      (DATA)
+    /// @param doc      length-N integer-encoded doc ids (1..M)       (DATA)
+    /// @param M        number of documents (>= 1)                    (STRUCTURE)
+    /// @param V        vocabulary size (>= 2)                        (STRUCTURE)
+    /// @param K        number of topics (>= 2)                       (STRUCTURE)
+    /// @param alpha    length-K Dirichlet hyperparameter on theta_d;
+    ///                 empty (the default) = (1, ..., 1)
+    /// @param beta     length-V Dirichlet hyperparameter on phi_k;
+    ///                 empty (the default) = (1, ..., 1)
     /// @param rng_seed RNG seed (0 = std::random_device)
     /// @param keep_history  store every draw if true
     LdaCollapsedGibbs(const arma::vec& w,
@@ -183,8 +193,8 @@ public:
                       int M,
                       int V,
                       int K,
-                      const arma::vec& alpha,
-                      const arma::vec& beta,
+                      const arma::vec& alpha = arma::vec(),
+                      const arma::vec& beta = arma::vec(),
                       int rng_seed = 1,
                       bool keep_history = false)
         : rng_(rng_seed == 0
@@ -202,9 +212,12 @@ public:
         if (M < 1)                    ai4b::stop("LdaCollapsedGibbs: M must be >= 1");
         if (V < 2)                    ai4b::stop("LdaCollapsedGibbs: V must be >= 2");
         if (K < 2)                    ai4b::stop("LdaCollapsedGibbs: K must be >= 2");
-        if (alpha.n_elem != static_cast<std::size_t>(K))
+        // An empty alpha / beta (the default) stands for (1, ..., 1).
+        const arma::vec alpha_in = alpha.n_elem ? alpha : arma::vec(K, arma::fill::ones);
+        const arma::vec beta_in  = beta.n_elem  ? beta  : arma::vec(V, arma::fill::ones);
+        if (alpha_in.n_elem != static_cast<std::size_t>(K))
             ai4b::stop("LdaCollapsedGibbs: alpha length must equal K");
-        if (beta.n_elem  != static_cast<std::size_t>(V))
+        if (beta_in.n_elem  != static_cast<std::size_t>(V))
             ai4b::stop("LdaCollapsedGibbs: beta length must equal V");
 
         N_ = static_cast<std::size_t>(w.n_elem);
@@ -237,18 +250,19 @@ public:
         // ---- Hyperparameters --------------------------------------
         arma::vec alpha_arma(K_);
         for (std::size_t k = 0; k < K_; ++k) {
-            const double a = alpha[k];
+            const double a = alpha_in[k];
             if (!(a > 0.0)) ai4b::stop("LdaCollapsedGibbs: alpha entries must be > 0");
             alpha_arma[k] = a;
         }
         arma::vec beta_arma(V_);
         for (std::size_t v = 0; v < V_; ++v) {
-            const double b = beta[v];
+            const double b = beta_in[v];
             if (!(b > 0.0)) ai4b::stop("LdaCollapsedGibbs: beta entries must be > 0");
             beta_arma[v] = b;
         }
-        // Stored in shared_data for diagnostic / get_current() exposure
-        // only (the block already holds its own copy).
+        // Stored in shared_data for the context edges of get_dag() only
+        // (the block holds its own copy; get_current() does not return
+        // them).
         impl_->data().set("alpha", alpha_arma);
         impl_->data().set("beta",  beta_arma);
 
@@ -267,17 +281,16 @@ public:
         impl_->data().declare_dependencies("lda", {"w", "doc"});
 
         // ---- Predict DAG + y_rep stochastic refresher -------------
-        // `doc` is observed at construction and never replaced at
-        // predict_at v0 (would require new-doc support -- see Heinrich
-        // 2009 Sec.3.2). We do NOT call declare_data_input("doc"),
-        // because doing so would mark doc as needing explicit
-        // replacement before y_rep's BFS can traverse to it. Instead,
-        // y_rep's stochastic refresher reads doc directly from
-        // shared_data -- that works without any predict-DAG edge.
-        // y_rep's predict-DAG parents are just theta and phi, both
-        // non-data-input keys (= available by default).
+        // y_rep is drawn from its direct parents theta, phi and doc. doc
+        // is the one data input: predict_at(list(doc = d_new)) with every
+        // entry in 1..M draws y_rep for new tokens of the training
+        // documents d_new, one entry per entry of d_new. A document
+        // outside 1..M would need a held-out-document routine (Heinrich
+        // 2009 Sec.3.2); predict_at raises an error for it.
         impl_->data().declare_predict_edges("theta", {"y_rep"});
         impl_->data().declare_predict_edges("phi",   {"y_rep"});
+        impl_->data().declare_predict_edges("doc",   {"y_rep"});
+        impl_->data().declare_data_input("doc");
 
         // ---- Generative-DAG context (VIZ-ONLY; predict_at BFS never
         //      reads context_edges_). theta_d ~ Dirichlet(alpha);
@@ -290,13 +303,14 @@ public:
         impl_->data().set("y_rep", arma::vec(N_, arma::fill::zeros));
         impl_->data().register_stochastic_refresher(
             "y_rep",
-            [N = N_, M = M_, K = K_, V = V_](
+            [M = M_, K = K_, V = V_](
                 const AI4BayesCode::shared_data_t& dat,
                 std::mt19937_64& rng) -> arma::vec {
                 const arma::vec& theta = dat.get("theta");
                 const arma::vec& phi   = dat.get("phi");
                 const arma::vec& doc   = dat.get("doc");
-                std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                const std::size_t N    = doc.n_elem;    // tokens to draw
+                std::uniform_real_distribution<double> uniform(0.0, 1.0);  // U[0, 1); E[X] = 0.5
                 arma::vec out(N);
                 for (std::size_t t = 0; t < N; ++t) {
                     const std::size_t d = static_cast<std::size_t>(
@@ -372,190 +386,162 @@ public:
     //           (theta[d + k*M] = theta_{d,k})
     //   phi   : length K*V, COLUMN-MAJOR flattening of the K x V matrix
     //           (phi[k + v*K] = phi_{k,v})
-    //   M, V, K : length-1 scalars (dimensions, for reshaping downstream)
-    //   alpha : length-K Dirichlet hyperparameter on theta
-    //   beta  : length-V Dirichlet hyperparameter on phi
     // A KxD matrix is intentionally returned FLAT (not reshaped) so the same
     // representation crosses both backends; reshape on the R/Python side using
-    // M, V, K (e.g. matrix(theta, M, K) in R; theta.reshape(K, M).T in numpy).
+    // the constructor's M, V, K (e.g. matrix(theta, M, K) in R;
+    // theta.reshape(K, M).T in numpy). M, V, K (STRUCTURE) and alpha, beta
+    // (fixed hyperparameters) are constructor arguments, not returned.
     AI4BayesCode::state_map get_current() const {
         AI4BayesCode::state_map out;
         out["z"]     = impl_->data().get("z");        // length-N flat
         out["theta"] = impl_->data().get("theta");    // length M*K, col-major
         out["phi"]   = impl_->data().get("phi");      // length K*V, col-major
-        out["M"]     = arma::vec{static_cast<double>(M_)};
-        out["V"]     = arma::vec{static_cast<double>(V_)};
-        out["K"]     = arma::vec{static_cast<double>(K_)};
-        out["alpha"] = impl_->data().get("alpha");
-        out["beta"]  = impl_->data().get("beta");
         return out;
     }
 
+    // include_data = true: also the DATA keys w and doc (length N, 1-based
+    // ids, as set_current takes them).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["w"]   = impl_->data().get("w");
+            out["doc"] = impl_->data().get("doc");
+        }
+        return out;
+    }
+
+    // Accepted keys, any subset: z (parameter); theta and phi (read-only:
+    // each sweep draws them from their Dirichlet posteriors given z, and
+    // the block has no setter for them, so they change nothing); w and doc
+    // (DATA, each alone or both). Any other key -- M, V, K included -- is
+    // ignored with one warning. Every key is checked before anything is
+    // written, so a call that raises changes nothing. N is fixed. No
+    // history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
-        // Only z is settable. theta and phi are deterministic functions
-        // of z (via the conjugate posterior + an rng draw); rebuild
-        // them with the next step() call. Setting theta or phi alone
-        // is incoherent with the count tables in the block, so we
-        // reject them with a clear message. Unknown keys are silently
-        // ignored (system_design.md Sec.7).
-        if (params.count("theta") || params.count("phi")) {
-            ai4b::stop(
-                "LdaCollapsedGibbs::set_current: cannot overwrite theta "
-                "or phi directly (they are deterministic Dirichlet "
-                "posterior draws conditional on z and the count "
-                "tables). Update z instead and call step().");
-        }
-        // z, w and doc are checked before anything is written, so a call
-        // that throws leaves the model unchanged.
-        auto it_z = params.find("z");
-        arma::vec z_new;
-        if (it_z != params.end()) {
-            z_new = it_z->second;
-            if (z_new.n_elem != N_) {
-                ai4b::stop("LdaCollapsedGibbs::set_current: z length "
-                           "must equal N");
-            }
+        ai4b::warn_ignored_set_current_keys("LdaCollapsedGibbs::set_current", params,
+            {"z",                  // parameter
+             "theta", "phi",       // read-only keys of get_current()
+             "w", "doc"});         // DATA, constructor names
+        const auto end    = params.end();
+        const auto it_z   = params.find("z");
+        const auto it_w   = params.find("w");
+        const auto it_doc = params.find("doc");
+
+        // Length N and integer ids in 1..n_max, rounded as the constructor
+        // rounds them.
+        const auto ids = [this](const char* key, const arma::vec& v,
+                                std::size_t n_max, const char* range) {
+            if (v.n_elem != N_)
+                ai4b::stop("LdaCollapsedGibbs::set_current: %s has length %d; "
+                           "N = %d is fixed (z and the count tables of the "
+                           "collapsed sampler have one entry per token): "
+                           "construct a new model to change N",
+                           key, static_cast<int>(v.n_elem), static_cast<int>(N_));
+            arma::vec out(N_);
             for (std::size_t t = 0; t < N_; ++t) {
-                const long zk = static_cast<long>(std::lround(z_new[t]));
-                if (zk < 1 || static_cast<std::size_t>(zk) > K_) {
-                    ai4b::stop("LdaCollapsedGibbs::set_current: z[%d] "
-                               "out of {1, ..., K}",
-                               static_cast<int>(t + 1));
-                }
-                // Block stores z as integer-valued doubles; round to avoid
-                // any floating drift from the numpy/R round-trip.
-                z_new[t] = static_cast<double>(zk);
+                const long id = std::isfinite(v[t]) ? std::lround(v[t]) : 0L;
+                if (id < 1 || static_cast<std::size_t>(id) > n_max)
+                    ai4b::stop("LdaCollapsedGibbs::set_current: %s[%d] = %g "
+                               "does not round to an integer in %s", key,
+                               static_cast<int>(t + 1), v[t], range);
+                out[t] = static_cast<double>(id);
             }
+            return out;
+        };
+        arma::vec z_new, w_new, doc_new;
+        if (it_z   != end) z_new   = ids("z",   it_z->second,   K_, "{1, ..., K}");
+        if (it_w   != end) w_new   = ids("w",   it_w->second,   V_, "{1, ..., V}");
+        if (it_doc != end) doc_new = ids("doc", it_doc->second, M_, "{1, ..., M}");
+
+        if (it_w != end)   impl_->data().set("w",   w_new);
+        if (it_doc != end) impl_->data().set("doc", doc_new);
+        if (it_w != end || it_doc != end) {
+            // The block's own copy: set_context reloads w and doc when they
+            // differ from the loaded ones and rebuilds the count tables from
+            // the current z (the context of every later sweep is the same).
+            impl_->child(0).set_context(impl_->data().build_context_for("lda"));
         }
-        // Allow the user to swap the observed token data (rare, but
-        // useful for reproducibility / ablation):
-        //   set_current(list(w = ..., doc = ...))
-        // Both must be supplied together since they are correlated.
-        auto it_w   = params.find("w");
-        auto it_doc = params.find("doc");
-        const bool has_w   = (it_w   != params.end());
-        const bool has_doc = (it_doc != params.end());
-        if (has_w != has_doc) {
-            ai4b::stop("LdaCollapsedGibbs::set_current: w and doc must "
-                       "be supplied together (they are correlated "
-                       "observed data).");
-        }
-        arma::vec w_arma, doc_arma;
-        if (has_w && has_doc) {
-            const arma::vec& w_new   = it_w->second;
-            const arma::vec& doc_new = it_doc->second;
-            if (w_new.n_elem   != N_)
-                ai4b::stop("LdaCollapsedGibbs::set_current: w length must equal N");
-            if (doc_new.n_elem != N_)
-                ai4b::stop("LdaCollapsedGibbs::set_current: doc length must equal N");
-            w_arma.set_size(N_);
-            doc_arma.set_size(N_);
-            for (std::size_t t = 0; t < N_; ++t) {
-                const long wt = std::lround(w_new[t]);
-                const long dt = std::lround(doc_new[t]);
-                if (wt < 1 || static_cast<std::size_t>(wt) > V_)
-                    ai4b::stop("LdaCollapsedGibbs::set_current: w[%d] out of {1..V}",
-                               static_cast<int>(t + 1));
-                if (dt < 1 || static_cast<std::size_t>(dt) > M_)
-                    ai4b::stop("LdaCollapsedGibbs::set_current: doc[%d] out of {1..M}",
-                               static_cast<int>(t + 1));
-                w_arma[t]   = static_cast<double>(wt);
-                doc_arma[t] = static_cast<double>(dt);
-            }
-        }
-        if (it_z != params.end()) {
+        if (it_z != end) {
             dynamic_cast<lda_collapsed_gibbs_block&>(impl_->child(0))
                 .set_current(z_new);
             impl_->data().set("z", z_new);
-        }
-        if (has_w && has_doc) {
-            impl_->data().set("w",   w_arma);
-            impl_->data().set("doc", doc_arma);
-            // The next step() passes the new w/doc to the block's
-            // set_context, which reloads them and rebuilds its counts
-            // from the current z (also before the first step: the
-            // constructor makes the block's first set_context call).
         }
     }
 
     // Backend-neutral predict_at(). Returns a history_map (string -> arma::mat)
     // exposed to R as a named list of matrices and to Python as a dict of 2-D
-    // numpy arrays. y_rep holds 1-indexed word ids (as doubles).
-    //   - history mode    : y_rep is n_draws x N (one posterior-predictive
-    //                        replicate per stored draw).
-    //   - no-history mode  : y_rep is 1 x N (one replicate at the current draw).
-    /// Unchanged one-argument form: predict_at(new_data) means exactly what
-    /// it always did. The overload below adds the trailing switch.
+    // numpy arrays. y_rep holds 1-indexed word ids (as doubles), one entry
+    // per entry of doc: the training doc, or the doc of new_data (ids in
+    // 1..M; new tokens of the training documents).
+    //   - history mode    : y_rep has one row per stored draw, drawn from the
+    //                        theta and phi of that draw.
+    //   - no-history mode  : one row, from the current theta and phi.
+    // Any key of new_data other than doc is ignored with one warning.
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data) const {
         return predict_at(new_data, /*last_draw_only=*/false);
     }
 
-    /// last_draw_only = true takes the SINGLE-DRAW path -- the one this
-    /// function already takes when keep_history is false -- without giving up
-    /// the retained history.
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("LdaCollapsedGibbs::predict_at", new_data,
+                                        inputs);
 
-        if (!new_data.empty()) {
-            ai4b::stop(
-                "LdaCollapsedGibbs::predict_at: new_data is not "
-                "supported at v0 (held-out doc scoring needs a "
-                "separate predictive density routine — see Heinrich "
-                "2009 §3.2). Pass an empty map/list to draw y_rep at "
-                "the training tokens.");
-        }
-        AI4BayesCode::history_map out;
-
-        if (use_history) {
-            // History mode: theta and phi are sub-outputs of "lda" block.
-            // Manual-compute y_rep per draw.
-            AI4BayesCode::history_map hist = impl_->get_history();
-            const arma::mat& theta_hist = hist.at("theta");  // n_draws x (M*K)
-            const arma::mat& phi_hist   = hist.at("phi");    // n_draws x (K*V)
-            const arma::vec& doc        = impl_->data().get("doc");
-            const std::size_t n_draws = theta_hist.n_rows;
-            arma::mat yrep_mat(n_draws, N_);
-            std::uniform_real_distribution<double> unif(0.0, 1.0);
-            for (std::size_t draw = 0; draw < n_draws; ++draw) {
-                for (std::size_t t = 0; t < N_; ++t) {
-                    const std::size_t d = static_cast<std::size_t>(
-                        std::lround(doc[t])) - 1;
-                    const double u1 = unif(predict_rng_);
-                    double cum = 0.0;
-                    std::size_t z_rep = K_ - 1;
-                    for (std::size_t k = 0; k < K_; ++k) {
-                        cum += theta_hist(draw, d + k * M_);
-                        if (u1 < cum) { z_rep = k; break; }
-                    }
-                    const double u2 = unif(predict_rng_);
-                    double cum2 = 0.0;
-                    std::size_t w_rep = V_ - 1;
-                    for (std::size_t v = 0; v < V_; ++v) {
-                        cum2 += phi_hist(draw, z_rep + v * K_);
-                        if (u2 < cum2) { w_rep = v; break; }
-                    }
-                    yrep_mat(draw, t) = static_cast<double>(w_rep + 1);
-                }
+        // Data input doc: the supplied value, else the training value.
+        block_context data_in;
+        data_in["doc"] = impl_->data().get("doc");
+        const auto it_doc = new_data.find("doc");
+        if (it_doc != new_data.end()) {
+            const arma::vec& d_new = it_doc->second;
+            if (d_new.n_elem == 0)
+                ai4b::stop("LdaCollapsedGibbs::predict_at: doc is empty; "
+                           "expected at least one document id in {1, ..., M}");
+            arma::vec d_ids(d_new.n_elem);
+            for (std::size_t t = 0; t < d_new.n_elem; ++t) {
+                const long id = std::isfinite(d_new[t]) ? std::lround(d_new[t]) : 0L;
+                if (id < 1 || static_cast<std::size_t>(id) > M_)
+                    ai4b::stop("LdaCollapsedGibbs::predict_at: doc[%d] = %g "
+                               "does not round to a training document id in "
+                               "{1, ..., M = %d} (a held-out document needs a separate "
+                               "predictive density routine, Heinrich 2009 "
+                               "Sec.3.2)", static_cast<int>(t + 1), d_new[t],
+                               static_cast<int>(M_));
+                d_ids[t] = static_cast<double>(id);
             }
-            out.emplace("y_rep", std::move(yrep_mat));
+            data_in["doc"] = d_ids;
+        }
+
+        AI4BayesCode::history_map out;
+        if (!use_history) {
+            // The current theta and phi, the keys the history loop installs
+            // per draw.
+            block_context replaced = data_in;
+            replaced["theta"] = impl_->data().get("theta");
+            replaced["phi"]   = impl_->data().get("phi");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        block_context replaced;
-        block_context result = impl_->predict_at(replaced, predict_rng_);
-        for (const auto& kv : result) {
-            const arma::vec& v = kv.second;
-            arma::mat m(1, v.n_elem);
-            if (kv.first == "y_rep") {
-                for (std::size_t i = 0; i < v.n_elem; ++i)
-                    m(0, i) = static_cast<double>(std::lround(v[i]));
-            } else {
-                for (std::size_t i = 0; i < v.n_elem; ++i)
-                    m(0, i) = v[i];
+        // History mode: theta and phi (sub-outputs of the "lda" block) of
+        // each stored draw are installed as predict-DAG sources.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& theta_hist = hist.at("theta");  // n_draws x (M*K)
+        const arma::mat& phi_hist   = hist.at("phi");    // n_draws x (K*V)
+        const arma::uword n_draws   = theta_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced = data_in;
+            replaced["theta"] = theta_hist.row(d).t();
+            replaced["phi"]   = phi_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
-            out.emplace(kv.first, std::move(m));
         }
         return out;
     }
@@ -587,31 +573,49 @@ RCPP_MODULE(LdaCollapsedGibbs_module) {
         .constructor<arma::vec, arma::vec, int, int, int,
                      arma::vec, arma::vec, int, bool>(
             "Construct LdaCollapsedGibbs(w, doc, M, V, K, alpha, beta, "
-            "seed, keep_history). w / doc are length-N integer vectors "
-            "with entries in {1..V} and {1..M}. K is FIXED at "
-            "construction. alpha (length K) and beta (length V) are "
-            "the Dirichlet hyperparameters for theta and phi "
-            "(default uniform = (1, ..., 1)). Sampler: Griffiths & "
+            "rng_seed, keep_history). w / doc (DATA) are length-N integer "
+            "vectors with entries in {1..V} and {1..M}. M, V and K are "
+            "STRUCTURE, FIXED at construction. alpha (length K) and beta "
+            "(length V) are the Dirichlet hyperparameters for theta and "
+            "phi; the default, an empty vector, stands for (1, ..., 1). "
+            "rng_seed = 1, keep_history = FALSE. Sampler: Griffiths & "
             "Steyvers 2004 collapsed Gibbs over z, then conjugate "
             "Dirichlet draws of theta and phi from z-induced counts.")
         .method("step", (void (LdaCollapsedGibbs::*)())    &LdaCollapsedGibbs::step, "Run one sweep.")
         .method("step", (void (LdaCollapsedGibbs::*)(int)) &LdaCollapsedGibbs::step, "Run n sweeps.")
-        .method("get_current", &LdaCollapsedGibbs::get_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(LdaCollapsedGibbs)
         .method("set_current", &LdaCollapsedGibbs::set_current,
-                "Overwrite z (length-N integer in {1..K}), or together "
-                "(w, doc). theta and phi are deterministic functions of "
-                "z and cannot be set directly. Unknown keys are "
-                "silently ignored.")
+                "set_current(list(...)), any subset of the accepted keys. "
+                "Parameter: z (length N topic labels in {1..K}, rounded to "
+                "integers). DATA, under the constructor names: w (length N "
+                "word ids in {1..V}) and doc (length N document ids in "
+                "{1..M}), 1-based, each can be written alone; the block "
+                "reloads the tokens and rebuilds its count tables from the "
+                "current z. N is fixed: a w or doc of another length raises "
+                "an error (z and the count tables have one entry per token; "
+                "construct a new model to change N). Read-only keys: theta "
+                "(M*K, col-major) and phi (K*V, col-major), the Dirichlet "
+                "draws given z of every sweep; they are accepted and change "
+                "nothing (write z and call step()). M, V and K are "
+                "STRUCTURE, fixed at construction: these names, like any "
+                "other key, are ignored with one warning. Every key is "
+                "checked before anything is written; no history row is "
+                "added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (LdaCollapsedGibbs::*)(const AI4BayesCode::state_map&) const)
                     &LdaCollapsedGibbs::predict_at,
-                "Posterior predictive y_rep at training tokens. Empty "
-                "list only.")
+                "Posterior predictive y_rep (word ids), one entry per entry "
+                "of doc: predict_at(list()) at the training tokens; "
+                "predict_at(list(doc = d)) for new tokens of the training "
+                "documents d (ids in {1..M}). keep_history = TRUE: one row "
+                "per stored draw of theta and phi; else one row from the "
+                "current ones. Any other key is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (LdaCollapsedGibbs::*)(const AI4BayesCode::state_map&, bool) const)
                     &LdaCollapsedGibbs::predict_at,
-                "predict_at(new_data, last_draw_only): TRUE takes the "
-                "single-draw path without discarding the history.")
+                "predict_at(new_data, last_draw_only): TRUE returns one row, "
+                "from the current theta and phi, without discarding the "
+                "history.")
         .method("get_dag",     &LdaCollapsedGibbs::get_dag)
         .method("get_history", &LdaCollapsedGibbs::get_history)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(LdaCollapsedGibbs);
@@ -637,13 +641,13 @@ PYBIND11_MODULE(LdaCollapsedGibbs, m) {
              pybind11::arg("M"),
              pybind11::arg("V"),
              pybind11::arg("K"),
-             pybind11::arg("alpha"),
-             pybind11::arg("beta"),
+             pybind11::arg("alpha") = arma::vec(),
+             pybind11::arg("beta") = arma::vec(),
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false)
         .def("step", (void (LdaCollapsedGibbs::*)())    &LdaCollapsedGibbs::step, "Run one sweep.")
         .def("step", (void (LdaCollapsedGibbs::*)(int)) &LdaCollapsedGibbs::step, pybind11::arg("n_steps"))
-        .def("get_current", &LdaCollapsedGibbs::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(LdaCollapsedGibbs)
         .def("set_current", &LdaCollapsedGibbs::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (LdaCollapsedGibbs::*)(const AI4BayesCode::state_map&, bool) const)
@@ -685,7 +689,7 @@ int main() {
     phi_true.row(1) = arma::rowvec{0.02, 0.03, 0.05, 0.15, 0.35, 0.40};
 
     std::mt19937_64 sim_rng(2024);
-    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    std::uniform_real_distribution<double> unif(0.0, 1.0);  // U[0, 1); E[X] = 0.5
 
     // Per-document topic mixing weight (theta_d over the 2 topics). Each doc
     // is dominated by one topic, drawn at random, with some mixing.

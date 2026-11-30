@@ -49,8 +49,8 @@
 //  (bart_rng::set_seed) under that backend, so two SoftBartNoise objects
 //  built with DIFFERENT seeds produce independent chains. Under the Rcpp
 //  backend the kernel uses R's global RNG instead; R runs call set.seed()
-//  before step() and the seed argument there only drives the mutable
-//  predict_at RNG stream.
+//  before step(), and rng_seed there seeds rng_ (the stream of the sigma
+//  slice sampler) and the mutable predict_at RNG stream.
 //
 //  LICENSE WARNING
 //  ---------------
@@ -76,8 +76,7 @@
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(SoftBartNoise, X, y, rng_seed = 42L)   # every tuning knob defaulted
-//   #          X,  y, ntrees, k, tau_rate, dart, seed
+//   m <- new(SoftBartNoise, X, y, rng_seed = 42L, keep_tree = TRUE)   # every tuning knob defaulted
 //   m$step(2000); str(m$get_current())             # $f_softbart, $sigma
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -96,7 +95,7 @@
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.SoftBartNoise(X, y, rng_seed=42)   # every tuning knob defaulted
+//   m = Mod.SoftBartNoise(X, y, rng_seed=42, keep_tree=True)   # every tuning knob defaulted
 //   m.step(2000); print(m.get_current())            # f_softbart, sigma
 // @example:end
 // ============================================================================
@@ -131,6 +130,7 @@
 #include "AI4BayesCode/softbart_block.hpp"
 #include "AI4BayesCode/kernel_control_mixin.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -243,6 +243,7 @@ public:
         // softbart_block_config).
         impl_->data().set("X", arma::vec(arma::vectorise(X)));
         x_ncol_ = static_cast<std::size_t>(X.n_cols);
+        N_      = N;
 
         impl_->data().set("sigma",      arma::vec{arma::stddev(y)});
         impl_->data().set("f_softbart", arma::vec(N, arma::fill::zeros));
@@ -275,7 +276,7 @@ public:
             [](const AI4BayesCode::shared_data_t& d, std::mt19937_64& rng) {
                 const arma::vec& f = d.get("f_softbart");
                 const double s     = d.get("sigma")[0];
-                std::normal_distribution<double> norm(0.0, 1.0);
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(f.n_elem);
                 for (std::size_t i = 0; i < f.n_elem; ++i) {
                     y_rep[i] = f[i] + s * norm(rng);
@@ -367,6 +368,17 @@ public:
         return out;
     }
 
+    // include_data = true adds the DATA keys under their constructor names,
+    // in set_current's encoding: X (N x p, flattened column-major) and y.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
     // Serialized SoftBart forest snapshot (round-trips through set_tree()).
     // Kept as a separate passthrough so the forest state stays reachable
     // from both backends without putting a string into the numeric
@@ -376,86 +388,101 @@ public:
         return sb_child.get_tree();
     }
 
-    // Update parameters / data inputs from an outer sampler.
-    // Supported keys (any subset; order independent):
-    //   sigma  : scalar > 0. Overwrites the current noise SD.
-    //   y      : length-n vector. Pushed into softbart_block as the new
-    //            working response for subsequent sweeps.
-    //   X      : FLATTENED column-major n x p matrix (length n*p).
-    //            Replaces the design matrix. Row/col count must match the
-    //            construction-time dimensions.
-    //   f_softbart : SILENTLY IGNORED -- derived from trees (no unique
-    //            inverse). Use the tree round-trip (get_tree / set_tree)
-    //            instead.
-    // Unknown keys are silently ignored per system_design.md Sec.7 so that
-    // set_current(get_current()) round-trips cleanly.
+    // Update parameters / data inputs from an outer sampler. Accepted keys
+    // (any subset; order independent):
+    //   sigma  : scalar > 0 (parameter). Overwrites the current noise SD.
+    //   y      : length-N vector (DATA). Pushed into softbart_block as the
+    //            new working response for subsequent sweeps.
+    //   X      : FLATTENED column-major N x p matrix (DATA, length N*p).
+    //            Replaces the design matrix; p is fixed at construction.
+    //   f_softbart : read-only (derived from trees, no unique inverse):
+    //            accepted, changes nothing. set_tree() restores the forest.
+    // A key outside this list is ignored, with one warning that names it and
+    // lists the accepted keys. N rule (fixed): X and y keep the N of
+    // construction, because the SoftBart kernel (softbart_model::set_X /
+    // set_Y) holds them with that N; another N raises, and a new N needs a
+    // new model. Every key is checked before anything is written; a value
+    // equal to the current one is not loaded again; no history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("SoftBartNoise::set_current", params,
+                                            {"sigma", "f_softbart", "X", "y"});
         auto* sb_blk = dynamic_cast<softbart_block*>(&impl_->child(0));
         auto* sg_blk = dynamic_cast<univariate_slice_sampling_block*>(&impl_->child(1));
 
-        // f_softbart is read-only output; silently ignored on input so
-        // that round-trip set_current(get_current()) is supported per
-        // system_design.md Sec.7 / Sec.16. Use set_tree() to restore the forest.
+        // f_softbart is read-only output: accepted and never accessed, so
+        // that set_current(get_current()) round-trips. Use set_tree() to
+        // restore the forest.
 
         const auto it_X = params.find("X");
         const auto it_y = params.find("y");
+        const auto it_s = params.find("sigma");
         const bool has_X = it_X != params.end();
         const bool has_y = it_y != params.end();
+        const bool has_s = it_s != params.end();
 
-        // Reshape flattened X (column-major) back into an n x p matrix.
-        auto reshape_X = [&](const arma::vec& x_flat) -> arma::mat {
-            const std::size_t p = x_ncol_;
-            if (p == 0 || (x_flat.n_elem % p) != 0) {
-                ai4b::stop("SoftBartNoise::set_current: flattened X length "
-                           "%d is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)p);
-            }
-            return arma::reshape(x_flat, x_flat.n_elem / p, p);
-        };
-
-        // sigma is checked before X and y are loaded, so a call that throws
-        // leaves the state unchanged (the softbart_block loaders check their
-        // input before they change anything).
-        const auto it_s = params.find("sigma");
-        if (it_s != params.end() && it_s->second.n_elem < 1)
-            ai4b::stop("sigma must have length 1");
-        if (it_s != params.end() && !(it_s->second[0] > 0.0))
-            ai4b::stop("sigma must be strictly positive");
-
-        if (has_X && has_y) {
-            arma::mat X_new = reshape_X(it_X->second);
-            const arma::vec& y_new = it_y->second;
-            {
-                no_history_row_ load(*sb_blk);
-                sb_blk->set_data(X_new, y_new);
-            }
-            impl_->data().set("softbart_target", y_new);
-            impl_->data().set("y", y_new);
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_X) {
-            arma::mat X_new = reshape_X(it_X->second);
-            {
-                no_history_row_ load(*sb_blk);
-                sb_blk->set_X(X_new);
-            }
-            impl_->data().set("X", arma::vec(arma::vectorise(X_new)));
-        } else if (has_y) {
-            const arma::vec& y_new = it_y->second;
-            {
-                no_history_row_ load(*sb_blk);
-                sb_blk->set_Y(y_new);
-            }
-            impl_->data().set("softbart_target", y_new);
-            impl_->data().set("y", y_new);
+        // Every key is checked before anything is written, so a call that
+        // throws leaves the state unchanged.
+        const std::size_t p = x_ncol_;
+        if (has_X) {
+            const arma::vec& x = it_X->second;
+            if (p == 0 || x.n_elem == 0 || (x.n_elem % p) != 0)
+                ai4b::stop("SoftBartNoise::set_current: X has %d elements, not a "
+                           "positive multiple of p = %d (X is N x p, flattened "
+                           "column-major); construct a new model to change p",
+                           (int)x.n_elem, (int)p);
+            if (x.n_elem / p != N_)
+                ai4b::stop("SoftBartNoise::set_current: X has %d rows, but this "
+                           "model fixes N = %d at construction because the "
+                           "SoftBart kernel holds X and the working response "
+                           "with that N; to change N, construct a new model",
+                           (int)(x.n_elem / p), (int)N_);
+            if (!x.is_finite())
+                ai4b::stop("SoftBartNoise::set_current: X must be finite");
         }
-        // f_softbart = the forest's fit at the loaded X and y (get_current
-        // and predict_at({}) use it).
-        if (has_X || has_y) impl_->sync_child(0);
+        if (has_y) {
+            if (it_y->second.n_elem != N_)
+                ai4b::stop("SoftBartNoise::set_current: y has length %d, but this "
+                           "model fixes N = %d at construction because the "
+                           "SoftBart kernel holds X and the working response "
+                           "with that N; to change N, construct a new model",
+                           (int)it_y->second.n_elem, (int)N_);
+            if (!it_y->second.is_finite())
+                ai4b::stop("SoftBartNoise::set_current: y must be finite");
+        }
+        if (has_s && !(it_s->second.n_elem == 1 && it_s->second[0] > 0.0 &&
+                       std::isfinite(it_s->second[0])))
+            ai4b::stop("SoftBartNoise::set_current: sigma must be one positive, "
+                       "finite value (got %d value(s))", (int)it_s->second.n_elem);
 
-        if (it_s != params.end()) {
+        // sigma: the slice block and the shared key.
+        if (has_s && it_s->second[0] != impl_->data().get("sigma")[0]) {
             const double s = it_s->second[0];
             sg_blk->set_current(arma::vec{s});
             impl_->data().set("sigma", arma::vec{s});
+        }
+
+        // X and y: the shared keys (sigma's conditional uses "y"; the
+        // working response "softbart_target" is y) and the kernel's copy.
+        const bool X_changed = has_X && !same_values_(it_X->second, impl_->data().get("X"));
+        const bool y_changed = has_y && !same_values_(it_y->second, impl_->data().get("y"));
+        if (X_changed || y_changed) {
+            {
+                no_history_row_ load(*sb_blk);
+                if (X_changed && y_changed)
+                    sb_blk->set_data(arma::reshape(it_X->second, N_, p), it_y->second);
+                else if (X_changed)
+                    sb_blk->set_X(arma::reshape(it_X->second, N_, p));
+                else
+                    sb_blk->set_Y(it_y->second);
+            }
+            if (X_changed) impl_->data().set("X", it_X->second);
+            if (y_changed) {
+                impl_->data().set("softbart_target", it_y->second);
+                impl_->data().set("y", it_y->second);
+            }
+            // f_softbart = the forest's fit at the loaded X and y
+            // (get_current and predict_at({}) use it).
+            impl_->sync_child(0);
         }
     }
 
@@ -473,14 +500,16 @@ public:
         impl_->data().set("f_softbart", sb_blk->current());
     }
 
-    // Predict at new data. Takes a state_map with optional key "X".
+    // Predict at new data. Takes a state_map with optional key "X", the one
+    // declared data input; any other key is ignored with one warning that
+    // names it and the declared data inputs.
     //
     // Behavior depends on construction-time keep_history flag and whether
     // X was supplied (mirrors BartNoise::predict_at):
-    //   * keep_history = FALSE, X supplied:
+    //   * keep_history = FALSE (or last_draw_only = TRUE), X supplied:
     //       f_softbart: length N_new, from current trees.
     //       y_rep:      posterior-predictive at X_new from CURRENT draw.
-    //   * keep_history = FALSE, empty map:
+    //   * keep_history = FALSE (or last_draw_only = TRUE), empty map:
     //       f_softbart: length N_train, the current fit at the training X.
     //       y_rep:      posterior-predictive at TRAINING X from current draw.
     //   * keep_history = TRUE,  X supplied (with more than one stored draw
@@ -517,46 +546,41 @@ public:
     predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        // Validate keys.
-        const bool has_X = new_data.find("X") != new_data.end();
-        for (const auto& kv : new_data) {
-            if (kv.first != "X") {
-                ai4b::stop("SoftBartNoise::predict_at: unknown key '%s'. "
-                           "Valid keys: 'X' (flattened column-major "
-                           "N_new x p matrix) or empty map for posterior "
-                           "predictive at training X.",
-                           kv.first.c_str());
-            }
-        }
-
-        // Reconstruct X_new (N_new x p) from the flattened input if given.
-        arma::mat X_new;
-        if (has_X) {
-            const arma::vec& x_flat = new_data.at("X");
-            if (x_ncol_ == 0 || (x_flat.n_elem % x_ncol_) != 0) {
-                ai4b::stop("SoftBartNoise::predict_at: flattened X length %d "
-                           "is not a multiple of p = %d",
-                           (int)x_flat.n_elem, (int)x_ncol_);
-            }
-            const std::size_t n_new = x_flat.n_elem / x_ncol_;
-            X_new = arma::reshape(x_flat, n_new, x_ncol_);
-        }
+        // A key that is not a declared data input (X) is ignored, with one
+        // warning that names it and the declared data inputs.
+        ai4b::warn_ignored_predict_keys("SoftBartNoise::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
         auto& sb_child = dynamic_cast<softbart_block&>(impl_->child(0));
 
+        // X: the supplied X, else the training X. f_softbart is evaluated
+        // from the forests at X_new (N_new x p) when X is supplied; otherwise
+        // it is the fit at the training X.
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const bool at_new_X = has_X;
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_ncol_ == 0 || x_flat.n_elem == 0 || (x_flat.n_elem % x_ncol_) != 0) {
+            ai4b::stop("SoftBartNoise::predict_at: flattened X length %d "
+                       "is not a positive multiple of p = %d",
+                       (int)x_flat.n_elem, (int)x_ncol_);
+        }
+        arma::mat X_new;
+        if (at_new_X) X_new = arma::reshape(x_flat, x_flat.n_elem / x_ncol_, x_ncol_);
+
         if (!use_history) {
-            // ---- Stateful mode -----------------------------------------
+            // ---- Single draw: the current state --------------------------
+            // replaced holds X, f_softbart (the current forest at X_new, or
+            // the current fit at the training X) and the current sigma, the
+            // keys the history path installs per draw. f_softbart is added
+            // to the output, since composite_block::predict_at returns no key
+            // of `replaced`.
+            const arma::vec f_pred = at_new_X ? sb_child.predict(X_new)
+                                              : impl_->data().get("f_softbart");
             block_context replaced;
-            // f_softbart at the new X from the current trees, or the current
-            // fit at the training X: a node of the predict DAG
-            // (X -> f_softbart), returned in both cases.
-            arma::vec f_pred = impl_->data().get("f_softbart");
-            if (has_X) {
-                f_pred = sb_child.predict(X_new);
-                replaced["X"]          = arma::vec(arma::vectorise(X_new));
-                replaced["f_softbart"] = f_pred;
-            }
+            replaced["X"]          = x_flat;
+            replaced["f_softbart"] = f_pred;
+            replaced["sigma"]      = impl_->data().get("sigma");
             block_context result = impl_->predict_at(replaced, predict_rng_);
 
             AI4BayesCode::history_map out;
@@ -581,13 +605,11 @@ public:
         const std::size_t n_draws = sigma_hist.n_rows;
 
         arma::mat F_pred;
-        arma::vec x_flat;
         // f_softbart (row d from draw d) is returned in both cases: it is a
         // node of the predict DAG (X -> f_softbart).
         const bool echo_f = true;
-        if (has_X) {
+        if (at_new_X) {
             F_pred = sb_child.predict_history(X_new);
-            x_flat = arma::vec(arma::vectorise(X_new));
         } else {
             AI4BayesCode::history_map sb_hist_list = sb_child.get_history();
             F_pred = sb_hist_list.at("f_softbart");
@@ -598,7 +620,7 @@ public:
             // forests are stored only with keep_tree = TRUE; without them
             // predict_history returns one row (the current forest), which
             // differs from n_draws once more than one draw is stored.
-            if (has_X && !keep_tree_) {
+            if (at_new_X && !keep_tree_) {
 #ifdef AI4BAYESCODE_PYBIND_MODULE
                 const std::string yes = "True";
 #else
@@ -623,7 +645,7 @@ public:
 
         for (std::size_t d = 0; d < n_draws; ++d) {
             block_context replaced;
-            if (has_X) replaced["X"] = x_flat;
+            replaced["X"]          = x_flat;
             replaced["f_softbart"] = F_pred.row(d).t();
             replaced["sigma"]      = arma::vec{sigma_hist(d, 0)};
 
@@ -712,6 +734,12 @@ private:
         no_history_row_& operator=(const no_history_row_&) = delete;
     };
 
+    // Same length and same values: set_current does not load such data
+    // again, so the derived keys stay bit-identical.
+    static bool same_values_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem && std::equal(a.begin(), a.end(), b.begin());
+    }
+
     std::mt19937_64                  rng_;
     // predict_rng_ is mutable so `predict_at() const` can advance it when
     // sampling y_rep. Seeded once at construction (derived from rng_seed
@@ -721,6 +749,7 @@ private:
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
     std::size_t                      x_ncol_ = 0;
+    std::size_t                      N_      = 0;   // N, fixed at construction
     bool                             keep_tree_    = false;
     bool                             keep_history_ = false;
 };
@@ -738,12 +767,12 @@ RCPP_MODULE(SoftBartNoise_module) {
             "Construct (short): X (N x p), y (length N), ntrees, k "
             "(prior SD scale, default 2), tau_rate (bandwidth Gamma "
             "rate, default 10), dart (DART sparsity, default FALSE), "
-            "seed (RNG seed, 0 = random). nu defaults to 3, keep_tree "
+            "rng_seed (RNG seed, 0 = random). nu defaults to 3, keep_tree "
             "and keep_history default FALSE.")
         // Full constructor: nu + keep_tree + keep_history.
         .constructor<arma::mat, arma::vec,
                      int, double, double, bool, int, double, bool, bool>(
-            "Construct (full): X, y, ntrees, k, tau_rate, dart, seed, "
+            "Construct (full): X, y, ntrees, k, tau_rate, dart, rng_seed, "
             "nu (sigma prior df, default 3), keep_tree (record forest "
             "snapshots per step, required by predict_at at new X with "
             "keep_history = TRUE and more than one stored draw; EXPENSIVE; "
@@ -751,27 +780,30 @@ RCPP_MODULE(SoftBartNoise_module) {
             "cheap; default FALSE).")
         .method("step", (void (SoftBartNoise::*)())    &SoftBartNoise::step, "Run one sweep.")
         .method("step", (void (SoftBartNoise::*)(int)) &SoftBartNoise::step, "Run n Gibbs sweeps.")
-        .method("get_current", &SoftBartNoise::get_current,
-                "Return the current draw as a named list with $f_softbart "
-                "and $sigma. The serialized SoftBart forest is available "
-                "separately via get_tree().")
-        .method("get_tree",    &SoftBartNoise::get_tree,
-                "Return the serialized SoftBart forest as a length-1 "
-                "string (round-trips through set_tree()).")
+        AI4BAYESCODE_BIND_GET_CURRENT(SoftBartNoise)
         .method("set_current", &SoftBartNoise::set_current,
-                "Overwrite sigma, working response (y), and/or X from a "
-                "named list. Supported keys: sigma, y, X (flattened "
-                "column-major n x p). f_softbart is read-only.")
-        .method("set_tree",    &SoftBartNoise::set_tree,
-                "Restore the SoftBart forest from a serialized snapshot "
-                "string previously obtained from get_tree().")
+                "Overwrite parameters and/or data from a named list (any "
+                "subset). Parameter: sigma (noise SD, one value > 0). DATA: "
+                "X (N x p, flattened column-major; p fixed at construction) "
+                "and y (length N, also the SoftBart working response). N "
+                "rule: fixed -- X and y keep the N of construction (the "
+                "SoftBart kernel holds them with that N); another N raises; "
+                "construct a new model to change N. Read-only: "
+                "f_softbart (the forest's fit at the training X; restored by "
+                "set_tree()), accepted and unchanged. STRUCTURE arguments: "
+                "none. Any other key is ignored with one warning. Every key "
+                "is checked before anything is written; no history row is "
+                "added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (SoftBartNoise::*)(Rcpp::List) const)
                     &SoftBartNoise::predict_at_r,
-                "Predict at new data. Pass list(X = as.vector(X_new)) "
-                "(flattened column-major) or list(). Returns a named list "
-                "with $f_softbart and any derived quantities. Const, no "
-                "state mutation.")
+                "Predict at new data. Pass list(X = X_new) (an N_new x p "
+                "matrix, or its column-major vector) or list(). Returns a "
+                "named list with $f_softbart and $y_rep; one row per stored "
+                "draw with keep_history = TRUE (at new X this needs "
+                "keep_tree = TRUE once more than one draw is stored), else "
+                "one row. A key other than X is ignored with one warning. "
+                "Const, no state mutation.")
         .method("predict_at",
                 (AI4BayesCode::history_map (SoftBartNoise::*)(Rcpp::List, bool) const)
                     &SoftBartNoise::predict_at_r,
@@ -782,6 +814,12 @@ RCPP_MODULE(SoftBartNoise_module) {
         .method("get_history", &SoftBartNoise::get_history,
                 "Return the history as a named list of matrices "
                 "(f_softbart [n_draws x N], sigma [n_draws x 1]).")
+        .method("get_tree",    &SoftBartNoise::get_tree,
+                "Return the serialized SoftBart forest as a length-1 "
+                "string (round-trips through set_tree()).")
+        .method("set_tree",    &SoftBartNoise::set_tree,
+                "Restore the SoftBart forest from a serialized snapshot "
+                "string previously obtained from get_tree().")
         .method("get_tree_history", &SoftBartNoise::get_tree_history,
                 "Return per-draw serialized SoftBart forests (one per "
                 "stored draw when keep_tree=TRUE; else the current forest).")
@@ -813,16 +851,16 @@ PYBIND11_MODULE(SoftBartNoise, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (SoftBartNoise::*)())    &SoftBartNoise::step, "Run one sweep.")
         .def("step", (void (SoftBartNoise::*)(int)) &SoftBartNoise::step, pybind11::arg("n_steps"))
-        .def("get_current",     &SoftBartNoise::get_current)
-        .def("get_tree",        &SoftBartNoise::get_tree)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(SoftBartNoise)
         .def("set_current",     &SoftBartNoise::set_current, pybind11::arg("params"))
-        .def("set_tree",        &SoftBartNoise::set_tree, pybind11::arg("tree_s"))
         .def("predict_at",
              &SoftBartNoise::predict_at_py,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",         &SoftBartNoise::get_dag)
         .def("get_history",     &SoftBartNoise::get_history)
+        .def("get_tree",        &SoftBartNoise::get_tree)
+        .def("set_tree",        &SoftBartNoise::set_tree, pybind11::arg("tree_s"))
         .def("get_tree_history", &SoftBartNoise::get_tree_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(SoftBartNoise);
 }
@@ -844,8 +882,8 @@ int main() {
     const double sigma_true = 0.5;
 
     std::mt19937_64 gen(20260622ULL);
-    std::uniform_real_distribution<double> unif(-1.0, 1.0);
-    std::normal_distribution<double>       noise(0.0, sigma_true);
+    std::uniform_real_distribution<double> unif(-1.0, 1.0);          // Uniform(a = -1, b = 1); E[X] = (a + b) / 2 = 0
+    std::normal_distribution<double>       noise(0.0, sigma_true);   // N(mean 0, SD sigma_true = 0.5), SD not variance; E[X] = 0
 
     arma::mat X(N, p);
     arma::vec y(N);

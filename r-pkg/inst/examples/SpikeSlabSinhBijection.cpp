@@ -61,7 +61,8 @@
 //   x_test <- rnorm(5)                             # 5 held-out inputs
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(SpikeSlabSinhBijection, y, x, sigma, slab_sd, pi_incl, seed, TRUE),
+//       function(seed) new(SpikeSlabSinhBijection, y, x, sigma, slab_sd = slab_sd,
+//                          pi_inclusion = pi_incl, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
@@ -69,10 +70,10 @@
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
 //   m <- new(SpikeSlabSinhBijection,
-//            y, x,                                 # data: response y, predictor x
-//            sigma, slab_sd, pi_incl,              # fixed hypers
-//            7L,                                   # rng_seed (0 = random)
-//            TRUE)                                 # keep_history
+//            y, x, sigma,                          # data: response y, predictor x, noise SD
+//            slab_sd = slab_sd, pi_inclusion = pi_incl,   # fixed hypers
+//            rng_seed = 7L,                        # 0 = random
+//            keep_history = TRUE)
 //   m$step(2000); str(m$get_current())            # gamma (~1 here), beta (~1.5)
 //   mean(m$get_history()$gamma)                    # sampled inclusion prob (~1)
 // @example:python
@@ -85,14 +86,16 @@
 //   Mod = AI4BayesCode.example("SpikeSlabSinhBijection")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.SpikeSlabSinhBijection(y, x, sigma, slab_sd, pi_incl, seed, True),
+//       lambda seed: Mod.SpikeSlabSinhBijection(y, x, sigma, slab_sd=slab_sd, pi_inclusion=pi_incl,
+//                                               rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"x": x_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.SpikeSlabSinhBijection(y, x, sigma, slab_sd, pi_incl, 7, True)
+//   m = Mod.SpikeSlabSinhBijection(y, x, sigma, slab_sd=slab_sd, pi_inclusion=pi_incl,
+//                                  rng_seed=7, keep_history=True)
 //   m.step(2000); print(m.get_current())            # dict: gamma (~1), beta (~1.5)
 // @example:end
 
@@ -174,8 +177,8 @@ public:
     SpikeSlabSinhBijection(const arma::vec& y,
                            const arma::vec& x,
                            double sigma,
-                           double slab_sd,
-                           double pi_inclusion,
+                           double slab_sd = 5.0,
+                           double pi_inclusion = 0.5,
                            int    rng_seed = 1,
                            bool   keep_history = false)
         : rng_(rng_seed == 0
@@ -186,7 +189,6 @@ public:
                    : std::mt19937_64{static_cast<std::uint64_t>(rng_seed)
                                      ^ 0x9E3779B97F4A7C15ULL}),
           impl_(std::make_unique<composite_block>("SpikeSlabSinhBijection")),
-          sigma_(sigma),
           keep_history_(keep_history)
     {
         if (y.n_elem != x.n_elem) {
@@ -201,11 +203,13 @@ public:
 
         N_ = static_cast<std::size_t>(y.n_elem);
 
-        const double xtx = arma::dot(x, x);
-        const double xty = arma::dot(x, y);
-
-        // ---- Install data (x stored column-major flat, length N) ----------
+        // ---- Install data: y, x (length N) and the known noise SD sigma ----
+        // log_joint and continuous_update evaluate ctx.at("y"), ctx.at("x")
+        // and ctx.at("sigma"), so a set_current write is in effect at the
+        // next step().
+        impl_->data().set("y",     y);
         impl_->data().set("x",     x);
+        impl_->data().set("sigma", arma::vec{sigma});
         impl_->data().set("gamma", arma::vec{0.0});
         impl_->data().set("beta",  arma::vec{0.0});
 
@@ -225,29 +229,37 @@ public:
         cfg.beta_init  = arma::vec({0.0});
 
         // continuous_update: closed-form Gibbs for beta | gamma=1, y, sigma, slab_sd.
-        const double sigma2 = sigma * sigma;
+        // Sampling note: beta | gamma = 1 is drawn exactly from its Normal full
+        // conditional; the continuous_update hook of rjmcmc_block is a direct
+        // conditional draw.
         const double slab2  = slab_sd * slab_sd;
         cfg.continuous_update =
-            [sigma2, slab2, xtx, xty]
-            (std::mt19937_64& rng, std::size_t /*j*/, const block_context& /*ctx*/)
+            [slab2]
+            (std::mt19937_64& rng, std::size_t /*j*/, const block_context& ctx)
             -> double {
+                const arma::vec& x_c    = ctx.at("x");
+                const arma::vec& y_c    = ctx.at("y");
+                const double     sigma_c = ctx.at("sigma")[0];
+                const double sigma2 = sigma_c * sigma_c;
+                const double xtx    = arma::dot(x_c, x_c);
+                const double xty    = arma::dot(x_c, y_c);
                 const double prec = xtx / sigma2 + 1.0 / slab2;
                 const double v    = 1.0 / prec;
                 const double m    = v * (xty / sigma2);
-                std::normal_distribution<double> nrm(m, std::sqrt(v));
+                std::normal_distribution<double> nrm(m, std::sqrt(v));   // N(mean m, SD sqrt(v)), SD not variance; E[X] = m
                 return nrm(rng);
             };
 
         // log_joint(gamma_1, beta_1).
-        const arma::vec  y_loc = y;
-        const arma::vec  x_loc = x;
         const double slab_sd_loc = slab_sd;
-        const double sigma_loc   = sigma;
         const double pi_loc      = pi_inclusion;
         cfg.log_joint =
-            [y_loc, x_loc, sigma_loc, slab_sd_loc, pi_loc]
+            [slab_sd_loc, pi_loc]
             (const arma::vec& gamma, const arma::vec& beta,
-             const block_context& /*ctx*/) -> double {
+             const block_context& ctx) -> double {
+                const arma::vec& y_loc     = ctx.at("y");
+                const arma::vec& x_loc     = ctx.at("x");
+                const double     sigma_loc = ctx.at("sigma")[0];
                 const double g = gamma[0];
                 const double b = beta[0];
                 double lp = 0.0;
@@ -278,7 +290,7 @@ public:
         cfg.propose_sample =
             [](std::mt19937_64& rng, std::size_t /*j*/, const block_context& /*ctx*/)
             -> double {
-                std::normal_distribution<double> nrm(0.0, 1.0);
+                std::normal_distribution<double> nrm(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
                 return nrm(rng);
             };
         cfg.propose_logq =
@@ -287,26 +299,31 @@ public:
                 return -0.5 * u * u - 0.5 * std::log(2.0 * M_PI);
             };
 
+        // y, x and sigma are in the context of gamma_beta_rj (log_joint,
+        // continuous_update).
+        impl_->data().declare_dependencies("gamma_beta_rj", {"y", "x", "sigma"});
+
         // ---- Predict DAG + y_rep stochastic refresher ---------------------
         // Posterior-predictive: y_rep_i ~ N(beta * x_i, sigma^2) (length N).
         impl_->data().declare_data_input("x");
-        impl_->data().declare_predict_edges("beta", {"y_rep"});
-        impl_->data().declare_predict_edges("x",    {"y_rep"});
+        impl_->data().declare_predict_edges("beta",  {"y_rep"});
+        impl_->data().declare_predict_edges("x",     {"y_rep"});
+        impl_->data().declare_predict_edges("sigma", {"y_rep"});
         // Generative-DAG context (VIZ-ONLY; predict_at BFS never reads it).
         impl_->data().declare_context_edges("gamma", {"beta"});
 
         impl_->data().set("y_rep", arma::vec(N_, arma::fill::zeros));
-        const double sigma_ref = sigma;
         impl_->data().register_stochastic_refresher(
             "y_rep",
-            [sigma_ref](const AI4BayesCode::shared_data_t& d,
-                        std::mt19937_64& rng) {
-                const arma::vec& x = d.get("x");
-                const double     b = d.get("beta")[0];
-                std::normal_distribution<double> norm01(0.0, 1.0);
+            [](const AI4BayesCode::shared_data_t& d,
+               std::mt19937_64& rng) {
+                const arma::vec& x  = d.get("x");
+                const double     b  = d.get("beta")[0];
+                const double     sg = d.get("sigma")[0];
+                std::normal_distribution<double> norm01(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec out(x.n_elem);
                 for (std::size_t i = 0; i < x.n_elem; ++i)
-                    out[i] = b * x[i] + sigma_ref * norm01(rng);
+                    out[i] = b * x[i] + sg * norm01(rng);
                 return out;
             });
 
@@ -318,6 +335,16 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
+        // x may be written alone with a new N and y afterwards (set_current);
+        // while their lengths differ, no sweep runs.
+        if (n_steps > 0) {
+            const std::size_t N_x = impl_->data().get("x").n_elem;
+            const std::size_t N_y = impl_->data().get("y").n_elem;
+            if (N_x != N_y)
+                ai4b::stop("SpikeSlabSinhBijection::step: x has length %d and y "
+                           "has length %d; write the other key with the same N "
+                           "first", (int)N_x, (int)N_y);
+        }
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -328,44 +355,94 @@ public:
         return out;
     }
 
-    void set_current(const AI4BayesCode::state_map& params) {
-        // rjmcmc_block::set_current takes the concatenated length-2p vector
-        // [gamma(0..p-1), beta(0..p-1)] (here p = 1) and enforces the
-        // gamma=0 => beta=0 coupling.
-        auto& rj_blk = dynamic_cast<rjmcmc_block&>(impl_->child(0));
-        arma::vec cat = rj_blk.current();   // [gamma, beta], length 2
-        bool touched = false;
+    /// include_data = true adds the DATA keys under their constructor names:
+    /// y and x (length N) and sigma (length 1).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["y"]     = impl_->data().get("y");
+            out["x"]     = impl_->data().get("x");
+            out["sigma"] = impl_->data().get("sigma");
+        }
+        return out;
+    }
 
-        auto it_g = params.find("gamma");
-        if (it_g != params.end()) {
-            if (it_g->second.n_elem < 1)
-                ai4b::stop("gamma must have length 1");
-            const double g = (it_g->second[0] >= 0.5) ? 1.0 : 0.0;
-            cat[0] = g;
-            touched = true;
+    void set_current(const AI4BayesCode::state_map& params) {
+        // A key outside this list changes nothing and gives one warning.
+        ai4b::warn_ignored_set_current_keys("SpikeSlabSinhBijection::set_current",
+            params, {"gamma", "beta",          // parameters
+                     "y", "x", "sigma"});      // DATA, constructor names
+        // rjmcmc_block::set_current takes the concatenated length-2p vector
+        // [gamma(0..p-1), beta(0..p-1)] (here p = 1).
+        auto& rj_blk = dynamic_cast<rjmcmc_block&>(impl_->child(0));
+        const auto end  = params.end();
+        const auto it_g = params.find("gamma");
+        const auto it_b = params.find("beta");
+        const auto it_y = params.find("y");
+        const auto it_x = params.find("x");
+        const auto it_s = params.find("sigma");
+
+        // Every key is checked before the first write, so a call that raises
+        // changes nothing.
+        if (it_g != end && it_g->second.n_elem != 1)
+            ai4b::stop("SpikeSlabSinhBijection::set_current: gamma has length "
+                       "%d, expected 1", (int)it_g->second.n_elem);
+        if (it_b != end &&
+            !(it_b->second.n_elem == 1 && std::isfinite(it_b->second[0])))
+            ai4b::stop("SpikeSlabSinhBijection::set_current: beta must be one "
+                       "finite value (got length %d)", (int)it_b->second.n_elem);
+        arma::vec cat = rj_blk.current();   // [gamma, beta], length 2
+        if (it_g != end) cat[0] = (it_g->second[0] >= 0.5) ? 1.0 : 0.0;
+        if (it_b != end) cat[1] = it_b->second[0];
+        if (cat[0] == 0.0 && cat[1] != 0.0)
+            ai4b::stop("SpikeSlabSinhBijection::set_current: beta must be 0 "
+                       "when gamma = 0 (Dirac spike)");
+        // DATA: dynamic N, x leads (codegen_cpp.md Sec.7a): x may be written
+        // alone with a new N, y afterwards with that N.
+        std::size_t N_new = N_;
+        if (it_x != end) {
+            if (it_x->second.n_elem == 0)
+                ai4b::stop("SpikeSlabSinhBijection::set_current: x has length 0");
+            N_new = it_x->second.n_elem;
         }
-        auto it_b = params.find("beta");
-        if (it_b != params.end()) {
-            if (it_b->second.n_elem < 1)
-                ai4b::stop("beta must have length 1");
-            cat[1] = it_b->second[0];
-            touched = true;
-        }
-        if (touched) {
-            rj_blk.set_current(cat);   // validates gamma=0 => beta=0
+        if (it_y != end && it_y->second.n_elem != N_new)
+            ai4b::stop("SpikeSlabSinhBijection::set_current: y has length %d, "
+                       "N = %d (the length of x; set x first to change N)",
+                       (int)it_y->second.n_elem, (int)N_new);
+        if (it_s != end && !(it_s->second.n_elem == 1 && it_s->second[0] > 0.0))
+            ai4b::stop("SpikeSlabSinhBijection::set_current: sigma must be one "
+                       "value > 0");
+
+        // Writes go to the block and to shared_data; the context of
+        // gamma_beta_rj and the y_rep refresher use the shared_data values.
+        if (it_g != end || it_b != end) {
+            rj_blk.set_current(cat);
             impl_->data().set("gamma", arma::vec{cat[0]});
             impl_->data().set("beta",  arma::vec{cat[1]});
         }
+        if (it_x != end) {
+            impl_->data().set("x", it_x->second);
+            if (N_new != N_) {
+                impl_->data().set("y_rep", arma::vec(N_new, arma::fill::zeros));
+                // The stored draws are discarded when N changes (the mixin's
+                // clear_history()).
+                if (keep_history_) clear_history();
+                N_ = N_new;
+            }
+        }
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        if (it_s != end) impl_->data().set("sigma", it_s->second);
     }
 
     // Posterior-predictive y_rep_i ~ N(beta * x_i, sigma^2).
     //   * INPUT  : new_data["x"] is a length-N_new arma::vec of predictors
     //              (frontend passes as.vector(x_new) / x_new). Empty map =>
-    //              predict at the training x.
-    //   * OUTPUT : every key is an arma::mat. keep_history = FALSE returns a
-    //              1-row matrix (single predict at the current draw);
-    //              keep_history = TRUE returns an n_draws-row matrix
-    //              (posterior predictive over all kept draws).
+    //              predict at the training x. A key other than x is ignored,
+    //              with one warning.
+    //   * OUTPUT : every key is an arma::mat. keep_history = FALSE, or
+    //              last_draw_only = TRUE, returns a 1-row matrix (the
+    //              current draw); keep_history = TRUE returns an n_draws-row
+    //              matrix, row d from stored draw d.
     //
     // NOTE: the original R-only free function had no predict_at; this is a
     // minimal posterior-predictive added to give the dual class the standard
@@ -384,56 +461,47 @@ public:
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("SpikeSlabSinhBijection::predict_at",
+                                        new_data, inputs);
 
-        // ---- Parse optional x (length N_new) ------------------------------
-        bool has_x = false;
-        arma::vec x_use;
-        for (const auto& kv : new_data) {
-            if (kv.first != "x")
-                ai4b::stop("SpikeSlabSinhBijection::predict_at: unknown key '%s'. "
-                           "Valid keys: 'x' (or empty map).", kv.first.c_str());
-        }
-        auto it_x = new_data.find("x");
-        if (it_x != new_data.end()) {
-            x_use = it_x->second;
-            has_x = true;
-        } else {
-            x_use = impl_->data().get("x");
-        }
-        const std::size_t N_pred = x_use.n_elem;
+        // Data input x: the supplied value, else the training x.
+        block_context data_in;
+        data_in["x"] = impl_->data().get("x");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        if (data_in.at("x").n_elem == 0)
+            ai4b::stop("SpikeSlabSinhBijection::predict_at: x has length 0");
 
         AI4BayesCode::history_map out;
-        std::normal_distribution<double> norm01(0.0, 1.0);
 
         if (!use_history) {
-            // Single predict at the current draw.
-            const double b = impl_->data().get("beta")[0];
-            arma::mat yrep_mat(1, N_pred);
-            for (std::size_t i = 0; i < N_pred; ++i)
-                yrep_mat(0, i) = b * x_use[i] + sigma_ * norm01(predict_rng_);
-            out.emplace("y_rep", std::move(yrep_mat));
+            // Single-draw path: the current beta.
+            block_context replaced = data_in;
+            replaced["beta"] = impl_->data().get("beta");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: beta is a sub-output of the rjmcmc block (block name
-        // "gamma_beta_rj" writes both gamma and beta to shared_data, keyed by
-        // sub-param name in get_history()). Read the sampled beta history and
-        // draw one y_rep per posterior draw (cf. SpikeSlabRJMCMC / ARDLasso).
-        AI4BayesCode::history_map hist = impl_->get_history();
-        if (!hist.count("beta")) {
-            ai4b::stop("SpikeSlabSinhBijection::predict_at: keep_history = TRUE "
-                       "requires beta history, but get_history() lacks it.");
-        }
+        // History path: beta (a sub-output of the rjmcmc block
+        // "gamma_beta_rj") is a declared predict-DAG source, so
+        // composite_block::predict_at accepts it in `replaced` and draws
+        // y_rep = beta_d * x + sigma * N(0, 1) for each stored draw d.
+        const AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& beta_hist = hist.at("beta");   // n_draws x 1
-        const std::size_t n_draws  = beta_hist.n_rows;
-
-        arma::mat yrep_mat(n_draws, N_pred);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double b = beta_hist(d, 0);
-            for (std::size_t i = 0; i < N_pred; ++i)
-                yrep_mat(d, i) = b * x_use[i] + sigma_ * norm01(predict_rng_);
+        const arma::uword n_draws  = beta_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced = data_in;
+            replaced["beta"] = beta_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
-        out.emplace("y_rep", std::move(yrep_mat));
         return out;
     }
 
@@ -444,7 +512,6 @@ private:
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
-    double                           sigma_ = 1.0;
     std::size_t                      N_ = 0;
     bool                             keep_history_ = false;
 };
@@ -460,16 +527,29 @@ RCPP_MODULE(SpikeSlabSinhBijection_module) {
         .constructor<arma::vec, arma::vec, double, double, double, int, bool>(
             "Dirac spike-and-slab via rjmcmc_block with a custom sinh/asinh "
             "birth bijection (runtime-AD Jacobian). Construct with: y, x "
-            "(equal length), sigma, slab_sd (both > 0), pi_inclusion in (0,1), "
-            "rng_seed (0 = random), and keep_history (default FALSE).")
+            "(equal length), sigma (known noise SD, > 0), slab_sd (> 0, "
+            "default 5), pi_inclusion in (0,1) (default 0.5), rng_seed "
+            "(0 = random), and keep_history (default FALSE).")
         .method("step", (void (SpikeSlabSinhBijection::*)())    &SpikeSlabSinhBijection::step, "Run one sweep.")
         .method("step", (void (SpikeSlabSinhBijection::*)(int)) &SpikeSlabSinhBijection::step, "Run n sweeps.")
-        .method("get_current",  &SpikeSlabSinhBijection::get_current)
-        .method("set_current",  &SpikeSlabSinhBijection::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(SpikeSlabSinhBijection)
+        .method("set_current",  &SpikeSlabSinhBijection::set_current,
+                "set_current(list(...)): any subset, in any order, of the "
+                "parameters gamma (length 1, 0/1) and beta (length 1; 0 when "
+                "gamma = 0), and the DATA y and x (length N) and sigma (the "
+                "known noise SD, one value > 0). N is dynamic and x leads: x "
+                "may be written alone with a new N (which clears the history "
+                "when keep_history = TRUE), y afterwards with that N; step() "
+                "raises while the two differ. There are no read-only keys and "
+                "no STRUCTURE arguments. Any other key is ignored with one "
+                "warning; every value is checked before the first write.")
         .method("predict_at",
                 (AI4BayesCode::history_map (SpikeSlabSinhBijection::*)(const AI4BayesCode::state_map&) const)
                     &SpikeSlabSinhBijection::predict_at,
-                "Predict at new_data. Unchanged.")
+                "predict_at(list(x = x_new)): y_rep, one row per stored draw "
+                "(keep_history = TRUE) or one row from the current draw; "
+                "list() uses the training x. A key other than x is ignored "
+                "with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (SpikeSlabSinhBijection::*)(const AI4BayesCode::state_map&, bool) const)
                     &SpikeSlabSinhBijection::predict_at,
@@ -491,14 +571,23 @@ PYBIND11_MODULE(SpikeSlabSinhBijection, m) {
              pybind11::arg("y"),
              pybind11::arg("x"),
              pybind11::arg("sigma"),
-             pybind11::arg("slab_sd"),
-             pybind11::arg("pi_inclusion"),
+             pybind11::arg("slab_sd") = 5.0,
+             pybind11::arg("pi_inclusion") = 0.5,
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false)
         .def("step", (void (SpikeSlabSinhBijection::*)())    &SpikeSlabSinhBijection::step, "Run one sweep.")
         .def("step", (void (SpikeSlabSinhBijection::*)(int)) &SpikeSlabSinhBijection::step, pybind11::arg("n_steps"))
-        .def("get_current",  &SpikeSlabSinhBijection::get_current)
-        .def("set_current",  &SpikeSlabSinhBijection::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(SpikeSlabSinhBijection)
+        .def("set_current",  &SpikeSlabSinhBijection::set_current, pybind11::arg("params"),
+             "set_current({...}): any subset, in any order, of the "
+             "parameters gamma (length 1, 0/1) and beta (length 1; 0 when "
+             "gamma = 0), and the DATA y and x (length N) and sigma (the "
+             "known noise SD, one value > 0). N is dynamic and x leads: x "
+             "may be written alone with a new N (which clears the history "
+             "when keep_history = TRUE), y afterwards with that N; step() "
+             "raises while the two differ. There are no read-only keys and "
+             "no STRUCTURE arguments. Any other key is ignored with one "
+             "warning; every value is checked before the first write.")
         .def("predict_at",
              (AI4BayesCode::history_map (SpikeSlabSinhBijection::*)(const AI4BayesCode::state_map&, bool) const)
                  &SpikeSlabSinhBijection::predict_at,
@@ -535,8 +624,8 @@ int main() {
 
     // ---- simulate data ----
     std::mt19937_64 sim_rng(123);
-    std::normal_distribution<double> xgen(0.0, 1.0);
-    std::normal_distribution<double> egen(0.0, sigma);
+    std::normal_distribution<double> xgen(0.0, 1.0);     // N(mean 0, SD 1), SD not variance; E[X] = 0
+    std::normal_distribution<double> egen(0.0, sigma);   // N(mean 0, SD sigma), SD not variance; E[X] = 0
     arma::vec x(N), y(N);
     for (std::size_t i = 0; i < N; ++i) {
         x[i] = xgen(sim_rng);

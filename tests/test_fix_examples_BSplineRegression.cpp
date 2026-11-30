@@ -3,14 +3,16 @@
 // ============================================================================
 //  test_fix_examples_BSplineRegression.cpp
 //
-//  examples/BSplineRegression.cpp: the derived keys s = exp(log_sds) z,
-//  f = Bsp s and mu = Intercept + f, and the loader set_current.
+//  examples/BSplineRegression.cpp: the derived keys s = sds z (sds a
+//  POSITIVE slice of the joint block), f = Bsp s and mu = Intercept + f, and
+//  the loader set_current.
 //    C1  after construction, s, f and mu equal the values at the initial
 //        state, and y_rep from predict_at({}) is centred on mu;
-//    C2  after one sweep, set_current of Intercept, log_sds and z loads the
+//    C2  after one sweep, set_current of Intercept, sds and z loads the
 //        values into the joint block (its current value and the fallback
-//        rows of get_history() equal the loaded values) and s, f and mu equal
-//        the values at the loaded state;
+//        rows of get_history() equal the loaded values; sds, a POSITIVE
+//        slice, within 1e-15) and s, f and mu equal the values at the loaded
+//        state;
 //    C3  the next sweep starts from the loaded state: it equals the sweep of
 //        a second model with the same seed and history whose block was
 //        loaded with the same values through composite_block::set_current;
@@ -21,8 +23,8 @@
 //    C6  keep_history = true: predict_at({}) and predict_at({Bsp: new basis})
 //        return s, f, mu and y_rep (the computed nodes of the predict DAG)
 //        with one row per stored draw; row d of s, f and mu is computed from
-//        Intercept, log_sds and z of stored draw d, and row d of y_rep is
-//        centred on row d of mu with sd exp(log_sigma_d);
+//        Intercept, sds and z of stored draw d, and row d of y_rep is
+//        centred on row d of mu with sd sigma_d;
 //        predict_at(new_data, true) returns one row, equal for f and mu to
 //        the last row of the history-mode output;
 //    C7  keep_history = false: predict_at returns one row from the current
@@ -85,12 +87,12 @@ double rel_err(const arma::vec& a, const arma::vec& b) {
     return e;
 }
 
-// mu = Intercept + Bsp (exp(log_sds) z) from the current shared values.
+// mu = Intercept + Bsp (sds z) from the current shared values.
 arma::vec mu_ref(const BSplineRegression& m) {
     const auto& d = impl(m).data();
     const arma::vec& B = d.get("Bsp");
     const arma::vec& z = d.get("z");
-    const double sds = std::exp(d.get("log_sds")[0]);
+    const double sds = d.get("sds")[0];
     const std::size_t K = z.n_elem, N = B.n_elem / K;
     arma::vec mu(N);
     for (std::size_t n = 0; n < N; ++n) {
@@ -103,7 +105,7 @@ arma::vec mu_ref(const BSplineRegression& m) {
 
 double derived_error(const BSplineRegression& m) {
     const auto& d = impl(m).data();
-    const arma::vec s = std::exp(d.get("log_sds")[0]) * d.get("z");
+    const arma::vec s = d.get("sds")[0] * d.get("z");
     const arma::vec mu = mu_ref(m);
     return std::max(std::max(rel_err(d.get("s"), s), rel_err(d.get("mu"), mu)),
                     rel_err(d.get("f"), mu - d.get("Intercept")[0]));
@@ -112,7 +114,7 @@ double derived_error(const BSplineRegression& m) {
 double yrep_z(const BSplineRegression& m) {
     const arma::mat yr = m.predict_at(AI4BayesCode::state_map{}).at("y_rep");
     const arma::vec mu = mu_ref(m);
-    const double sigma = std::exp(impl(m).data().get("log_sigma")[0]);
+    const double sigma = impl(m).data().get("sigma")[0];
     double s = 0.0;
     for (std::size_t n = 0; n < mu.n_elem; ++n) s += (yr[n] - mu[n]) / sigma;
     return s / std::sqrt(static_cast<double>(mu.n_elem));
@@ -141,23 +143,23 @@ std::string shape(const arma::mat& a) {
 }
 
 // f and mu at the basis Bm (N_new x K_s), one row per row of the history h:
-// row d from Intercept, log_sds and z of row d.
-// s = exp(log_sds) z, one row per row of the history.
+// row d from Intercept, sds and z of row d.
+// s = sds z, one row per row of the history.
 arma::mat s_ref(const AI4BayesCode::history_map& h) {
     arma::mat s = h.at("z");
-    for (std::size_t d = 0; d < s.n_rows; ++d) s.row(d) *= std::exp(h.at("log_sds")(d, 0));
+    for (std::size_t d = 0; d < s.n_rows; ++d) s.row(d) *= h.at("sds")(d, 0);
     return s;
 }
 
 void f_mu_ref(const AI4BayesCode::history_map& h, const arma::mat& Bm,
               arma::mat& f, arma::mat& mu) {
     const arma::mat& I  = h.at("Intercept");
-    const arma::mat& ls = h.at("log_sds");
+    const arma::mat& ls = h.at("sds");
     const arma::mat& z  = h.at("z");
     f.set_size(I.n_rows, Bm.n_rows);
     mu.set_size(I.n_rows, Bm.n_rows);
     for (std::size_t d = 0; d < I.n_rows; ++d) {
-        const double sds = std::exp(ls(d, 0));
+        const double sds = ls(d, 0);
         for (std::size_t n = 0; n < Bm.n_rows; ++n) {
             double v = 0.0;
             for (std::size_t k = 0; k < Bm.n_cols; ++k) v += sds * z(d, k) * Bm(n, k);
@@ -167,13 +169,13 @@ void f_mu_ref(const AI4BayesCode::history_map& h, const arma::mat& Bm,
     }
 }
 
-// Sum over every entry of (y_rep - mu) / exp(log_sigma_d), divided by
+// Sum over every entry of (y_rep - mu) / sigma_d, divided by
 // sqrt(number of entries).
-double yrep_z_rows(const arma::mat& yr, const arma::mat& mu, const arma::mat& log_sigma) {
+double yrep_z_rows(const arma::mat& yr, const arma::mat& mu, const arma::mat& sigma) {
     double s = 0.0;
     for (std::size_t d = 0; d < yr.n_rows; ++d)
         for (std::size_t n = 0; n < yr.n_cols; ++n)
-            s += (yr(d, n) - mu(d, n)) / std::exp(log_sigma(d, 0));
+            s += (yr(d, n) - mu(d, n)) / sigma(d, 0);
     return s / std::sqrt(static_cast<double>(yr.n_elem));
 }
 
@@ -233,16 +235,18 @@ int main() {
     m.step(1);
     AI4BayesCode::state_map s;
     s["Intercept"] = arma::vec{-4.0};
-    s["log_sds"]   = arma::vec{0.3};
+    s["sds"]       = arma::vec{0.3};
     s["z"]         = arma::vec{1.0, -1.0, 0.5, 2.0, -0.5, 0.25};
     m.set_current(s);
     const arma::vec cur = impl(m).child(0).current();
     const auto hist = m.get_history();
-    const bool loaded = cur[0] == -4.0 && cur[1] == 0.3 &&
+    // sds is a POSITIVE slice: the block stores log(sds), so the value it
+    // returns is exp(log(0.3)).
+    const bool loaded = cur[0] == -4.0 && std::abs(cur[1] - 0.3) <= 1e-15 &&
                         same_bits(cur.subvec(3, 3 + K - 1), s.at("z")) &&
                         hist.at("Intercept")(0, 0) == -4.0 &&
-                        hist.at("log_sds")(0, 0) == 0.3;
-    std::printf("C2 set_current: block Intercept %.3f log_sds %.3f, history row "
+                        hist.at("sds")(0, 0) == cur[1];
+    std::printf("C2 set_current: block Intercept %.3f sds %.3f, history row "
                 "Intercept %.3f; max rel error of s, f, mu = %.3g\n",
                 cur[0], cur[1], hist.at("Intercept")(0, 0), derived_error(m));
     check(loaded, "C2 the joint block and get_history() hold the loaded values");
@@ -262,7 +266,7 @@ int main() {
     m.step(1); t.step(1);
     const auto cm = m.get_current(), ct = t.get_current();
     bool same = true;
-    for (const char* k : {"Intercept", "log_sds", "log_sigma", "z"})
+    for (const char* k : {"Intercept", "sds", "sigma", "z"})
         same = same && same_bits(cm.at(k), ct.at(k));
     check(same, "C3 the next sweep starts from the loaded state");
 
@@ -289,7 +293,7 @@ int main() {
     m.set_current(b5);
     const auto a5 = m.get_current();
     bool same5 = true;
-    for (const char* k : {"Intercept", "log_sds", "log_sigma", "z", "sds", "sigma"})
+    for (const char* k : {"Intercept", "sds", "sigma", "z"})
         same5 = same5 && same_bits(b5.at(k), a5.at(k));
     check(same5 && derived_error(m) <= 1e-12,
           "C5 set_current(get_current()) leaves the state unchanged and s, f, mu exact");
@@ -324,16 +328,16 @@ int main() {
                 std::max(max_rel(p_tr.at("f"), f_tr), max_rel(p_tr.at("mu"), mu_tr)),
                 std::max(max_rel(p_nw.at("f"), f_nw), max_rel(p_nw.at("mu"), mu_nw))),
                 std::max(max_rel(p_tr.at("s"), s_ref(hist)), max_rel(p_nw.at("s"), s_ref(hist))));
-            const double z_tr = yrep_z_rows(p_tr.at("y_rep"), p_tr.at("mu"), hist.at("log_sigma"));
-            const double z_nw = yrep_z_rows(p_nw.at("y_rep"), p_nw.at("mu"), hist.at("log_sigma"));
+            const double z_tr = yrep_z_rows(p_tr.at("y_rep"), p_tr.at("mu"), hist.at("sigma"));
+            const double z_nw = yrep_z_rows(p_nw.at("y_rep"), p_nw.at("mu"), hist.at("sigma"));
             std::printf("C6 history mode: y_rep %s ({}) and %s ({Bsp}); max rel error of "
                         "f, mu = %.3g; y_rep z = %.3f, %.3f\n",
                         shape(p_tr.at("y_rep")).c_str(), shape(p_nw.at("y_rep")).c_str(),
                         e, z_tr, z_nw);
             check(rows, "C6 one row per stored draw: D x N for {}, D x N_new for {Bsp}");
-            check(e <= 1e-12, "C6 row d of s, f and mu from Intercept, log_sds and z of stored draw d");
+            check(e <= 1e-12, "C6 row d of s, f and mu from Intercept, sds and z of stored draw d");
             check(std::abs(z_tr) < 5.0 && std::abs(z_nw) < 5.0,
-                  "C6 row d of y_rep centred on row d of mu, sd exp(log_sigma_d)");
+                  "C6 row d of y_rep centred on row d of mu, sd sigma_d");
             const auto p_last = h6.predict_at(nd_new, true);
             const bool last_ok =
                 p_last.size() == 4 && p_last.at("y_rep").n_rows == 1 &&

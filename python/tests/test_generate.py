@@ -17,16 +17,16 @@ def test_validate_launches_runner_without_doubling_folder(tmp_path, monkeypatch)
     # Regression: with a RELATIVE output_path (the default "./generated"), _validate
     # must launch the runner by its ABSOLUTE path. The old code passed the relative
     # runner_path as the script arg WHILE setting cwd to its parent, so Python
-    # resolved it against that cwd -> "generated/generated/X_runner.py: can't open
+    # resolved it against that cwd -> "generated/generated/run_X.py: can't open
     # file" and EVERY attempt failed as `incomplete` (the bug the user hit).
     # Patch the compile step (_compile_check compiles in a child Python).
     monkeypatch.setattr(gen, "_compile_check", lambda *a, **k: None)
     gen_dir = tmp_path / "generated"
     gen_dir.mkdir()
     (gen_dir / "X.cpp").write_text("// dummy\n", encoding="utf-8")
-    (gen_dir / "X_runner.py").write_text("print('AI4BAYES_VALIDATE: PASS')\n", encoding="utf-8")
+    (gen_dir / "run_X.py").write_text("print('AI4BAYES_VALIDATE: PASS')\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)                                  # cwd has ./generated as a subdir
-    res = gen._validate("generated/X.cpp", "generated/X_runner.py", "X", verbose=False)
+    res = gen._validate("generated/X.cpp", "generated/run_X.py", "X", verbose=False)
     assert res["ok"] and res["stage"] == "converged", res
 
 
@@ -41,12 +41,12 @@ def test_validate_retries_parent_cwd_for_root_relative_cpp(tmp_path, monkeypatch
     (gen_dir / "X.cpp").write_text("// dummy\n", encoding="utf-8")
     # Runner opens a ROOT-relative path "generated/X.cpp": resolves ONLY when cwd is the
     # project root, NOT when cwd is generated/ (there it would be generated/generated/X.cpp).
-    (gen_dir / "X_runner.py").write_text(
+    (gen_dir / "run_X.py").write_text(
         "import os\n"
         "open(os.path.join('generated', 'X.cpp')).close()\n"
         "print('AI4BAYES_VALIDATE: PASS')\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    res = gen._validate("generated/X.cpp", "generated/X_runner.py", "X", verbose=False)
+    res = gen._validate("generated/X.cpp", "generated/run_X.py", "X", verbose=False)
     assert res["ok"] and res["stage"] == "converged", res
 
 
@@ -58,9 +58,9 @@ def test_validate_surfaces_launch_failure_exit_status(tmp_path, monkeypatch):
     gen_dir = tmp_path / "generated"
     gen_dir.mkdir()
     (gen_dir / "X.cpp").write_text("// dummy\n", encoding="utf-8")
-    (gen_dir / "X_runner.py").write_text("import sys\nsys.exit(3)\n", encoding="utf-8")   # no output, nonzero exit
+    (gen_dir / "run_X.py").write_text("import sys\nsys.exit(3)\n", encoding="utf-8")   # no output, nonzero exit
     monkeypatch.chdir(tmp_path)
-    res = gen._validate("generated/X.cpp", "generated/X_runner.py", "X", verbose=False)
+    res = gen._validate("generated/X.cpp", "generated/run_X.py", "X", verbose=False)
     assert not res["ok"]
     assert res["stage"] == "runtime"                # NOT a blank 'incomplete'
     assert "status 3" in res["detail"]
@@ -75,14 +75,14 @@ def test_validate_detail_anchors_on_sentinel_not_stderr_noise(tmp_path, monkeypa
     gen_dir = tmp_path / "generated"
     gen_dir.mkdir()
     (gen_dir / "X.cpp").write_text("// dummy\n", encoding="utf-8")
-    (gen_dir / "X_runner.py").write_text(
+    (gen_dir / "run_X.py").write_text(
         "import sys\n"
         "print('R1 smoke OK')\n"
         "print('  beta   max Rhat=1.000')\n"
         "print('AI4BAYES_VALIDATE: PASS')\n"
         "sys.stderr.write('\\n'.join('bottleneck _ARRAY_API not found %d' % i for i in range(30)))\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    res = gen._validate("generated/X.cpp", "generated/X_runner.py", "X", verbose=False)
+    res = gen._validate("generated/X.cpp", "generated/run_X.py", "X", verbose=False)
     assert res["ok"] and res["stage"] == "converged", res
     assert "AI4BAYES_VALIDATE: PASS" in res["detail"]     # the verdict is shown
     assert "R1 smoke OK" in res["detail"]                 # ...with the R-hat summary
@@ -94,7 +94,7 @@ def test_generate_result_repr_is_compact_but_keeps_data():
     # Spyder `Out[..]` echo does not dump the whole transcript + prompt (start.md) +
     # every file. The full data must still be reachable by key.
     res = gen.GenerateResult({
-        "files": ["generated/LR.cpp", "generated/LR_runner.py"],
+        "files": ["generated/LR.cpp", "generated/run_LR.py"],
         "prompt": {"system": "S" * 30000, "user": "U" * 3000},
         "transcript": "Z" * 40000, "called_api": True,
         "validated": True, "attempts": 1, "validation": {"stage": "converged"},
@@ -234,7 +234,7 @@ def test_generate_confirm_model_end_to_end_confirmation_reaches_ask(tmp_path):
                        _validate=lambda *a, **k: {"ok": True})
     assert res["validated"] is True
     assert any("Correct?" in q for q in asked)   # the confirmation question reached the ask stub
-    assert state["turn"] == 2
+    assert state["turn"] == 3                     # ask, code, then the usage-example request
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +316,7 @@ def test_ask_user_loop_elicits_and_extracts_code(tmp_path):
     assert res["cpp_path"].endswith("GenFoo.cpp")
     assert (td / "GenFoo.cpp").is_file()
     assert "Prior for beta" in asked[0]          # the model's question reached the console
-    assert state["turn"] == 2                     # exactly two transport calls
+    assert state["turn"] == 3                     # ask, code, then the usage-example request
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +327,7 @@ def test_validate_repair_repairs_on_attempt_2(tmp_path):
     def responder(messages):
         return {"stop_reason": "end_turn", "content": [{"type": "text", "text": (
             "```cpp\n// path: Foo.cpp\n#include <pybind11/pybind11.h>\nclass Foo {};\n```\n"
-            "```python\n# path: Foo_runner.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")}]}
+            "```python\n# path: run_Foo.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")}]}
 
     # injected _validate: FAIL (compile) on its first call, PASS on its second.
     state = {"n": 0}
@@ -352,7 +352,7 @@ def test_validates_on_attempt_1(tmp_path):
     def responder(messages):
         return {"stop_reason": "end_turn", "content": [{"type": "text", "text":
             "```cpp\n// path: Bar.cpp\n#include <x>\nclass Bar{};\n```\n"
-            "```python\n# path: Bar_runner.py\nprint('AI4BAYES_VALIDATE: PASS')\n```"}]}
+            "```python\n# path: run_Bar.py\nprint('AI4BAYES_VALIDATE: PASS')\n```"}]}
 
     td = tmp_path / "pass1"
     res = gen.generate("Model with parameter mu.", classname="Bar",
@@ -363,12 +363,52 @@ def test_validates_on_attempt_1(tmp_path):
     assert res["validated"] is True
 
 
+def test_run_star_runner_and_usage_example_after_pass(tmp_path):
+    p = gen.prompt("Poisson GLM", backend="Python", classname="PG")
+    assert "run_PG.py" in p["user"]
+    assert "max rank-R-hat < 1.05" in p["user"] and "1.01" not in p["user"]
+
+    td = tmp_path / "example"
+    state = {"turn": 0, "last_user": []}
+
+    def responder(messages):
+        state["turn"] += 1
+        state["last_user"].append(messages[-1]["content"])
+        if state["turn"] == 1:
+            txt = ("```cpp\n// path: X.cpp\n#include <x>\nclass X{}; // attempt 1\n```\n"
+                   "```python\n# path: example_X.py\nprint('before PASS')\n```\n"
+                   "```python\n# path: run_X.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")
+        else:
+            txt = ("```python\n# path: example_X.py\nprint('after PASS')\n```\n"
+                   "```cpp\n// path: X.cpp\nclass X{}; // not written\n```")
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": txt}]}
+
+    at_validate = {}
+
+    def validate_stub(cpp_path, runner_path, classname, verbose=False):
+        at_validate["runner"] = runner_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        at_validate["example"] = (td / "example_X.py").exists()
+        return {"ok": True}
+
+    res = gen.generate("Model with parameter mu.", classname="X", output_path=str(td),
+                       backend="Python", interactive=False, verbose=False,
+                       _responder=responder, _ask=lambda *a, **k: "",
+                       _validate=validate_stub)
+    assert res["validated"] is True
+    assert at_validate == {"runner": "run_X.py", "example": False}   # run_*; no example yet
+    assert state["turn"] == 2                     # code, then the usage-example request
+    assert "Validation PASSED" in state["last_user"][1]
+    assert (td / "example_X.py").read_text(encoding="utf-8") == "print('after PASS')"
+    assert "attempt 1" in (td / "X.cpp").read_text(encoding="utf-8")
+    assert str(td / "example_X.py") in res["files"]
+
+
 def test_repair_loop_exhausts_attempts(tmp_path):
     # always-FAIL validator -> loop runs the full max_attempts then stops.
     def responder(messages):
         return {"stop_reason": "end_turn", "content": [{"type": "text", "text":
             "```cpp\n// path: Baz.cpp\n#include <x>\nclass Baz{};\n```\n"
-            "```python\n# path: Baz_runner.py\nprint('nope')\n```"}]}
+            "```python\n# path: run_Baz.py\nprint('nope')\n```"}]}
 
     td = tmp_path / "exhaust"
     res = gen.generate("Model with parameter mu.", classname="Baz",
@@ -456,19 +496,21 @@ def test_truncated_reply_is_flagged_as_truncated_no_code(tmp_path):
 def test_write_emitted_prefers_runner_py(tmp_path):
     txt = ("```cpp\n// path: M.cpp\n#include <x>\nclass M{};\n```\n"
            "```python\n# path: helper.py\nx = 1\n```\n"
-           "```python\n# path: M_runner.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")
+           "```python\n# path: run_M.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")
     files, cpp_path, runner_path = gen._write_emitted(txt, str(tmp_path), "M")
     assert cpp_path.endswith("M.cpp")
-    assert runner_path.endswith("M_runner.py")     # _runner.py preferred over plain .py
+    assert runner_path.endswith("run_M.py")        # run_*.py preferred over plain .py
     assert len(files) == 3
 
 
 def test_write_emitted_falls_back_to_plain_py(tmp_path):
     txt = ("```cpp\n// path: N.cpp\n#include <x>\nclass N{};\n```\n"
+           "```python\n# path: example_N.py\nprint('ex')\n```\n"
            "```python\n# path: driver.py\nprint('hi')\n```")
-    _, cpp_path, runner_path = gen._write_emitted(txt, str(tmp_path), "N")
+    files, cpp_path, runner_path = gen._write_emitted(txt, str(tmp_path), "N")
     assert cpp_path.endswith("N.cpp")
-    assert runner_path.endswith("driver.py")
+    assert runner_path.endswith("driver.py")       # example_*.py is never the runner ...
+    assert not (tmp_path / "example_N.py").exists() and len(files) == 2   # ... nor written before a PASS
 
 
 def test_write_emitted_no_runner_is_none(tmp_path):
@@ -514,13 +556,13 @@ def test_validate_converged_and_convergence_via_runner(tmp_path, monkeypatch):
     monkeypatch.setattr(gen, "_compile_check", lambda *a, **k: None)
     cpp = tmp_path / "Z.cpp"
     cpp.write_text("// stub", encoding="utf-8")
-    ok_runner = tmp_path / "Z_runner.py"
+    ok_runner = tmp_path / "run_Z.py"
     ok_runner.write_text("print('AI4BAYES_VALIDATE: PASS')\n", encoding="utf-8")
     r = gen._validate(str(cpp), str(ok_runner), "Z")
     assert r["ok"] is True
     assert r["stage"] == "converged"
 
-    bad_runner = tmp_path / "Z_bad_runner.py"
+    bad_runner = tmp_path / "run_Z_bad.py"
     bad_runner.write_text("print('AI4BAYES_VALIDATE: FAIL maxRhat=1.42')\n", encoding="utf-8")
     r2 = gen._validate(str(cpp), str(bad_runner), "Z")
     assert r2["ok"] is False

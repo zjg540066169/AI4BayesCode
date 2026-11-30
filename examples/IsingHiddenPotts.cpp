@@ -39,7 +39,8 @@
 //  z, mu, sigma -> y_rep). keep_history = TRUE: one row per stored draw d,
 //  from the labels z_d of that draw (row d of get_history()$z). keep_history
 //  = FALSE, or last_draw_only = TRUE: one row, from the current labels. The
-//  model has no covariate inputs, so predict_at() takes an empty map/list.
+//  model declares no data input, so every key of new_data is ignored with
+//  one warning.
 //
 //  Validation (demo, not a unit test): with a well-separated, spatially
 //  coherent truth the posterior label marginals recover the segmentation
@@ -63,8 +64,9 @@
 //   # emission field breaks the 0<->1 symmetry so there is no label switching.
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(IsingHiddenPotts, 16L, 0.7, 0.6, 0.0, 2.0, 1.0,
-//                          2024L, seed, 0L, TRUE),
+//       function(seed) new(IsingHiddenPotts, L = 16L, beta = 0.7, delta = 0.6,
+//                          mu0 = 0.0, mu1 = 2.0, sigma = 1.0, data_seed = 2024L,
+//                          rng_seed = seed, init_label = 0L, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
@@ -75,14 +77,14 @@
 //   ai4bayescode_close_models(run)                 # stop the worker processes
 //   # ---- Advanced: stateful single-chain control ----
 //   m <- new(IsingHiddenPotts,
-//            16L,        # L: lattice side (N = 256 sites)
-//            0.7,        # beta: spatial interaction strength (>= 0)
-//            0.6,        # delta: partial decoupling in [0,1]
-//            0.0, 2.0,   # mu0, mu1: class means
-//            1.0,        # sigma: emission sd (> 0)
-//            2024L,      # data_seed: synthetic-truth / noise seed
-//            42L,        # rng_seed
-//            0L)         # init_label: all-0 initial state
+//            L = 16L,               # lattice side (N = 256 sites)
+//            beta = 0.7,            # spatial interaction strength (>= 0)
+//            delta = 0.6,           # partial decoupling in [0,1]
+//            mu0 = 0.0, mu1 = 2.0,  # class means
+//            sigma = 1.0,           # emission sd (> 0)
+//            data_seed = 2024L,     # synthetic-truth / noise seed
+//            rng_seed = 42L,
+//            init_label = 0L)       # all-0 initial state
 //   m$step(2000)
 //   z <- m$get_current()$z            # length-256 recovered labels in {0,1}
 //   matrix(z, 16, 16)                 # segmentation: left half 0, right half 1
@@ -97,8 +99,10 @@
 //   Mod = AI4BayesCode.example("IsingHiddenPotts")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.IsingHiddenPotts(16, 0.7, 0.6, 0.0, 2.0, 1.0,
-//                                         2024, seed, 0, True),
+//       lambda seed: Mod.IsingHiddenPotts(L=16, beta=0.7, delta=0.6, mu0=0.0,
+//                                         mu1=2.0, sigma=1.0, data_seed=2024,
+//                                         rng_seed=seed, init_label=0,
+//                                         keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
@@ -107,14 +111,14 @@
 //   yrep = AI4BayesCode.predict(chains)["y_rep"]   # posterior predictive y_rep:
 //                                                  # (8000, 256), one row per kept draw
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.IsingHiddenPotts(16,        # L: lattice side (N = 256 sites)
-//                            0.7,       # beta: spatial interaction (>= 0)
-//                            0.6,       # delta: partial decoupling in [0,1]
-//                            0.0, 2.0,  # mu0, mu1: class means
-//                            1.0,       # sigma: emission sd (> 0)
-//                            2024,      # data_seed
-//                            42,        # rng_seed
-//                            0)         # init_label: all-0 initial state
+//   m = Mod.IsingHiddenPotts(L=16,              # lattice side (N = 256 sites)
+//                            beta=0.7,          # spatial interaction (>= 0)
+//                            delta=0.6,         # partial decoupling in [0,1]
+//                            mu0=0.0, mu1=2.0,  # class means
+//                            sigma=1.0,         # emission sd (> 0)
+//                            data_seed=2024,
+//                            rng_seed=42,
+//                            init_label=0)      # all-0 initial state
 //   m.step(2000)
 //   z = np.asarray(m.get_current()["z"])   # length-256 recovered labels {0,1}
 //   print(z.reshape(16, 16))               # left half 0, right half 1
@@ -158,9 +162,19 @@ using AI4BayesCode::make_2d_lattice_edges;
 class IsingHiddenPotts : public AI4BayesCode::kernel_control_mixin<IsingHiddenPotts> {
     friend class AI4BayesCode::kernel_control_mixin<IsingHiddenPotts>;
 public:
-    IsingHiddenPotts(int L, double beta, double delta,
-                     double mu0, double mu1, double sigma,
-                     int data_seed, int rng_seed = 1, int init_label = 0,
+    /// @param L          lattice side, N = L * L sites (STRUCTURE)
+    /// @param beta       spatial interaction strength, >= 0
+    /// @param delta      partial decoupling, in [0, 1]
+    /// @param mu0, mu1   class means of the emission
+    /// @param sigma      emission SD, > 0
+    /// @param data_seed  seed of the synthetic truth and noise
+    /// @param rng_seed   RNG seed of the sampler and of predict_at
+    /// @param init_label initial label of every site, 0 or 1
+    /// @param keep_history  store every draw if true
+    /// The defaults are the values the usage example passes.
+    IsingHiddenPotts(int L, double beta = 0.7, double delta = 0.6,
+                     double mu0 = 0.0, double mu1 = 2.0, double sigma = 1.0,
+                     int data_seed = 2024, int rng_seed = 1, int init_label = 0,
                      bool keep_history = false)
         : rng_(static_cast<std::uint64_t>(rng_seed)),
           predict_rng_(static_cast<std::uint64_t>(rng_seed)
@@ -184,7 +198,7 @@ public:
                     (c >= L_ / 2) ? 1.0 : 0.0;
 
         std::mt19937_64 dgen(static_cast<std::uint64_t>(data_seed));
-        std::normal_distribution<double> noise(0.0, sigma);
+        std::normal_distribution<double> noise(0.0, sigma);  // N(mean 0, SD sigma), SD not variance; E[X] = 0
         arma::vec y(N_);
         for (std::size_t i = 0; i < N_; ++i)
             y[i] = ((z_true_[i] > 0.5) ? mu1 : mu0) + noise(dgen);
@@ -224,7 +238,7 @@ public:
                 const arma::vec& z  = d.get("z");
                 const arma::vec& mu = d.get("mu");
                 const double     s  = d.get("sigma")[0];
-                std::normal_distribution<double> nd(0.0, 1.0);
+                std::normal_distribution<double> nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(z.n_elem);
                 for (std::size_t i = 0; i < z.n_elem; ++i)
                     y_rep[i] = ((z[i] > 0.5) ? mu[1] : mu[0]) + s * nd(rng);
@@ -249,7 +263,7 @@ public:
         // Without this the composite keeps only the current draw, and any
         // diagnostic computed from get_history() sees a single row -- sd,
         // R-hat and ESS all come back NA.
-        if (keep_history) impl_->set_keep_history(true);
+        if (keep_history_) impl_->set_keep_history(true);
     }
 
     // ---- Canonical backend-neutral interface ---------------------------
@@ -266,7 +280,19 @@ public:
         return out;
     }
 
+    // The model has no DATA argument (the observations are simulated in the
+    // constructor from data_seed), so include_data adds no key.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        (void)include_data;
+        return get_current();
+    }
+
+    // Accepted key: z; any other key (the STRUCTURE argument L included) is
+    // ignored with one warning. z is checked before it is written, so a call
+    // that raises changes nothing. No history row is added.
     void set_current(const AI4BayesCode::state_map& params) {
+        ai4b::warn_ignored_set_current_keys("IsingHiddenPotts::set_current",
+                                            params, {"z"});
         auto it_z = params.find("z");
         if (it_z != params.end()) {
             auto* z_blk = dynamic_cast<ising_cluster_block*>(
@@ -276,24 +302,19 @@ public:
             }
             const arma::vec& z_new = it_z->second;
             if (z_new.n_elem != N_) {
-                ai4b::stop("set_current: z length must equal L * L");
+                ai4b::stop("IsingHiddenPotts::set_current: z has length %d, "
+                           "expected L * L = %d", static_cast<int>(z_new.n_elem),
+                           static_cast<int>(N_));
             }
-            for (std::size_t i = 0; i < N_; ++i) {
-                // z + 0.5 truncated toward zero is 0 or 1.
-                const double v = z_new[i] + 0.5;
-                if (!(v > -1.0 && v < 2.0)) {
-                    ai4b::stop("set_current: z entries must be in {0,1}");
-                }
-            }
-            // The condition and exception of ising_cluster_block::set_current,
-            // which writes each entry as it checks it: an entry it rejects
-            // would leave it partly loaded.
+            // ising_cluster_block::set_current rounds each entry to a label
+            // and writes it as it checks it: an entry it rejects would leave
+            // it partly loaded, so the labels are checked here first.
             for (std::size_t i = 0; i < N_; ++i) {
                 const double lab = std::round(z_new[i]);
                 if (lab != 0.0 && lab != 1.0)
-                    throw std::invalid_argument(
-                        "ising_cluster_block 'z': x entries must be in "
-                        "{0..n_states-1}");
+                    ai4b::stop("IsingHiddenPotts::set_current: z[%d] = %g does "
+                               "not round to a label in {0, 1}",
+                               static_cast<int>(i + 1), z_new[i]);
             }
             z_blk->set_current(z_new);
             impl_->sync_child(0);   // shared z = the block's rounded labels
@@ -310,21 +331,22 @@ public:
     /// keep_history = true and last_draw_only = false: y_rep with one row per
     /// stored draw d, y_rep[d, i] ~ N(μ_{z_d[i]}, σ²) with z_d the labels of
     /// draw d (row d of get_history()$z). Otherwise one row, drawn from the
-    /// current labels. Every value is drawn with predict_rng_.
+    /// current labels. Every value is drawn with predict_rng_. The model
+    /// declares no data input: every key of new_data is ignored with one
+    /// warning.
     AI4BayesCode::history_map predict_at(
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
-        if (!new_data.empty()) {
-            ai4b::stop("IsingHiddenPotts::predict_at: the model has no covariate "
-                       "inputs; pass an empty map/list (y_rep at the training "
-                       "sites).");
-        }
         const bool use_history = keep_history_ && !last_draw_only;
+        ai4b::warn_ignored_predict_keys("IsingHiddenPotts::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            const block_context result =
-                impl_->predict_at(block_context{}, predict_rng_);
+            // The current labels, the key the history loop installs per draw.
+            block_context replaced;
+            replaced["z"] = impl_->data().get("z");
+            const block_context result = impl_->predict_at(replaced, predict_rng_);
             for (const auto& kv : result)
                 out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
@@ -377,19 +399,26 @@ RCPP_MODULE(IsingHiddenPotts_module) {
             "Hidden-Potts image segmentation, keeping the draw history "
             "(pass keep_history = TRUE for any multi-draw diagnostic).")
         .constructor<int, double, double, double, double, double, int, int, int>(
-            "Hidden-Potts image segmentation. Args: L (lattice side, N=L*L), "
-            "beta (spatial interaction, >= 0), delta (partial decoupling in "
-            "[0,1]), mu0, mu1 (class means), sigma (emission sd, > 0), "
-            "data_seed (synthetic-truth/noise seed), rng_seed, init_label "
-            "(initial label, 0 or 1). Samples latent labels z via a "
-            "Swendsen-Wang cluster sweep (ising_cluster_block) with a "
-            "precomputed Gaussian emission field + partial decoupling.")
+            "Hidden-Potts image segmentation. Args: L (lattice side, N=L*L; "
+            "STRUCTURE, required), beta = 0.7 (spatial interaction, >= 0), "
+            "delta = 0.6 (partial decoupling in [0,1]), mu0 = 0, mu1 = 2 "
+            "(class means), sigma = 1 (emission sd, > 0), data_seed = 2024 "
+            "(synthetic-truth/noise seed), rng_seed = 1, init_label = 0 "
+            "(initial label, 0 or 1), keep_history = FALSE. Samples latent "
+            "labels z via a Swendsen-Wang cluster sweep "
+            "(ising_cluster_block) with a precomputed Gaussian emission "
+            "field + partial decoupling.")
         .method("step", (void (IsingHiddenPotts::*)())    &IsingHiddenPotts::step, "Run one sweep.")
         .method("step", (void (IsingHiddenPotts::*)(int)) &IsingHiddenPotts::step, "Run n sweeps.")
-        .method("get_current", &IsingHiddenPotts::get_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(IsingHiddenPotts)
         .method("set_current", &IsingHiddenPotts::set_current,
-                "Overwrite z (length L*L, entries in {0,1}) from a named list. "
-                "Unknown keys are silently ignored.")
+                "set_current(list(z = ...)): z (length L*L, labels in {0,1}; "
+                "each entry is rounded to the nearest label) is the only "
+                "accepted key. No DATA key (the observations are simulated "
+                "from data_seed in the constructor) and no read-only key. L "
+                "is STRUCTURE, fixed at construction: it is ignored with one "
+                "warning, like any other key. z is checked before it is "
+                "written; no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (IsingHiddenPotts::*)(const AI4BayesCode::state_map&) const)
                     &IsingHiddenPotts::predict_at,
@@ -401,7 +430,8 @@ RCPP_MODULE(IsingHiddenPotts_module) {
                 "get_history()$z); one row, from the current labels, before "
                 "the first sweep or right after clear_history(). "
                 "keep_history = FALSE: one row, from the current labels. No "
-                "covariate inputs: the list must be empty.")
+                "data input is declared: every key of the list is ignored "
+                "with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (IsingHiddenPotts::*)(const AI4BayesCode::state_map&, bool) const)
                     &IsingHiddenPotts::predict_at,
@@ -422,18 +452,18 @@ PYBIND11_MODULE(IsingHiddenPotts, m) {
         .def(pybind11::init<int, double, double, double, double, double,
                             int, int, int, bool>(),
              pybind11::arg("L"),
-             pybind11::arg("beta"),
-             pybind11::arg("delta"),
-             pybind11::arg("mu0"),
-             pybind11::arg("mu1"),
-             pybind11::arg("sigma"),
-             pybind11::arg("data_seed"),
+             pybind11::arg("beta") = 0.7,
+             pybind11::arg("delta") = 0.6,
+             pybind11::arg("mu0") = 0.0,
+             pybind11::arg("mu1") = 2.0,
+             pybind11::arg("sigma") = 1.0,
+             pybind11::arg("data_seed") = 2024,
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("init_label") = 0,
              pybind11::arg("keep_history") = false)
         .def("step", (void (IsingHiddenPotts::*)())    &IsingHiddenPotts::step, "Run one sweep.")
         .def("step", (void (IsingHiddenPotts::*)(int)) &IsingHiddenPotts::step, pybind11::arg("n_steps"))
-        .def("get_current", &IsingHiddenPotts::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(IsingHiddenPotts)
         .def("set_current", &IsingHiddenPotts::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (IsingHiddenPotts::*)(const AI4BayesCode::state_map&, bool) const)
@@ -447,7 +477,8 @@ PYBIND11_MODULE(IsingHiddenPotts, m) {
              "drawn from the labels z of that draw (the same row of "
              "get_history()['z']). keep_history=False, or "
              "last_draw_only=True: one row, from the current labels. No "
-             "covariate inputs: new_data must be empty.")
+             "data input is declared: every key of new_data is ignored "
+             "with one warning.")
         .def("get_dag",     &IsingHiddenPotts::get_dag)
         .def("get_history", &IsingHiddenPotts::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(IsingHiddenPotts);

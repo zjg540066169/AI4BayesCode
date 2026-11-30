@@ -6,15 +6,17 @@
 //  examples/CategoricalIsingChainVI.cpp: the VI log-density holds beta and
 //  h from construction, and get_current() reports the shared "beta" and
 //  "h". set_current must not report a beta or h that the optimisation does
-//  not use.
-//    C1  set_current with another beta throws and leaves the shared beta
-//        and phi unchanged;
-//    C2  set_current with another h throws and leaves the shared h
+//  not use: beta and h are read-only keys (accepted, no effect).
+//    C1  set_current with another beta does not throw and leaves the shared
+//        beta and phi unchanged;
+//    C2  set_current with another h does not throw and leaves the shared h
 //        unchanged;
-//    C3  set_current with a valid phi and another h throws and leaves phi
+//    C3  set_current with a valid phi and an invalid z throws and leaves phi
 //        unchanged;
 //    C4  set_current(get_current()) is accepted and leaves phi, beta and h
-//        unchanged.
+//        unchanged;
+//    E1  on a new model elbo is finite and equals the ELBO the block
+//        reports after the first step (both are the ELBO of the initial q).
 //
 //  predict_at. B: keep_history, nb + nk sweeps; A: the same model with
 //  clear_history() after nb sweeps; C: keep_history off, nb + nk sweeps.
@@ -23,9 +25,10 @@
 //    P2  a second call and predict_at({}, false) return the same matrix;
 //    P3  A.predict_at({}) has 0 rows (n columns) right after clear_history();
 //        after nk more sweeps it equals the last nk rows of B's;
-//    P4  predict_at({n_draws}) on the history path throws;
+//    P4  predict_at({n_draws}) on the history path ignores n_draws (with a
+//        warning) and returns the stored q-draws;
 //    P5  B.predict_at(nd, true) equals C.predict_at(nd) bit for bit
-//        (n_draws = 7, then the default 100 rows): the single-draw path is
+//        (n_draws = 7, then the default 1 row): the single-draw path is
 //        the keep_history-off path, and the history-path calls before it
 //        did not advance predict_rng_;
 //    P6  get_history() and get_current() of B are unchanged by the calls.
@@ -102,24 +105,24 @@ int main() {
     const auto c1 = m.get_current();
     std::printf("C1 set_current(beta = 1.6): threw = %d, reported beta = %.2f\n",
                 t1 ? 1 : 0, c1.at("beta")[0]);
-    check(t1 && same_bits(c0.at("beta"), c1.at("beta")) && same_bits(c0.at("phi"), c1.at("phi")),
-          "C1 another beta is rejected and the reported beta is the one in use");
+    check(!t1 && same_bits(c0.at("beta"), c1.at("beta")) && same_bits(c0.at("phi"), c1.at("phi")),
+          "C1 another beta changes nothing and the reported beta is the one in use");
 
     // C2
     AI4BayesCode::state_map s2;
     s2["h"] = arma::vec(n, arma::fill::value(-1.0));
     const bool t2 = throws(m, s2);
-    check(t2 && same_bits(c0.at("h"), m.get_current().at("h")),
-          "C2 another h is rejected and the reported h is the one in use");
+    check(!t2 && same_bits(c0.at("h"), m.get_current().at("h")),
+          "C2 another h changes nothing and the reported h is the one in use");
 
     // C3
     arma::vec phi_new(n * K, arma::fill::value(1.0 / K));
     AI4BayesCode::state_map s3;
     s3["phi"] = phi_new;
-    s3["h"]   = arma::vec(n, arma::fill::value(-1.0));
+    s3["z"]   = arma::vec(n, arma::fill::value(static_cast<double>(K)));   // out of 0..K-1
     const bool t3 = throws(m, s3);
     check(t3 && same_bits(c0.at("phi"), m.get_current().at("phi")),
-          "C3 a set_current that fails on h leaves phi unchanged");
+          "C3 a set_current that fails on z leaves phi unchanged");
 
     // C4
     const bool t4 = throws(m, m.get_current());
@@ -127,6 +130,17 @@ int main() {
     check(!t4 && same_bits(c0.at("phi"), c4.at("phi")) && same_bits(c0.at("beta"), c4.at("beta")) &&
           same_bits(c0.at("h"), c4.at("h")),
           "C4 set_current(get_current()) is accepted and changes nothing");
+
+    // E1
+    {
+        CategoricalIsingChainVI e(n, K, 0.8, h, true, 20260621, false);
+        const double elbo0 = e.get_current().at("elbo")[0];
+        e.step(1);
+        const double elbo1 = e.get_current().at("elbo")[0];
+        std::printf("E1 elbo on a new model %.12f, after the first step %.12f\n", elbo0, elbo1);
+        check(std::isfinite(elbo0) && std::abs(elbo0 - elbo1) <= 1e-10 * (1.0 + std::abs(elbo1)),
+              "E1 elbo on a new model is the ELBO of the initial q");
+    }
 
     // ---- predict_at --------------------------------------------------------
     const int nb = 40, nk = 30;
@@ -173,8 +187,10 @@ int main() {
     AI4BayesCode::state_map nd7;
     nd7["n_draws"] = arma::vec{7.0};
     bool t_p4 = false;
-    try { B.predict_at(nd7); } catch (const std::exception&) { t_p4 = true; }
-    check(t_p4, "P4 n_draws on the history path throws");
+    arma::mat z_p4;
+    try { z_p4 = B.predict_at(nd7).at("z_samples"); } catch (const std::exception&) { t_p4 = true; }
+    check(!t_p4 && same_bits(z_p4, zB),
+          "P4 n_draws on the history path is ignored: the stored q-draws");
 
     // P5
     CategoricalIsingChainVI C(n, K, 0.8, h, true, 20260621, false);
@@ -182,13 +198,13 @@ int main() {
     try {
         const arma::mat zB7 = B.predict_at(nd7, true).at("z_samples");
         const arma::mat zC7 = C.predict_at(nd7).at("z_samples");
-        const arma::mat zB100 = B.predict_at(AI4BayesCode::state_map{}, true).at("z_samples");
-        const arma::mat zC100 = C.predict_at(AI4BayesCode::state_map{}).at("z_samples");
+        const arma::mat zB1 = B.predict_at(AI4BayesCode::state_map{}, true).at("z_samples");
+        const arma::mat zC1 = C.predict_at(AI4BayesCode::state_map{}).at("z_samples");
         std::printf("P5 last_draw_only: %llux%llu and %llux%llu\n",
                     (unsigned long long)zB7.n_rows, (unsigned long long)zB7.n_cols,
-                    (unsigned long long)zB100.n_rows, (unsigned long long)zB100.n_cols);
-        check(zB7.n_rows == 7 && zB100.n_rows == 100 && same_bits(zB7, zC7) &&
-              same_bits(zB100, zC100),
+                    (unsigned long long)zB1.n_rows, (unsigned long long)zB1.n_cols);
+        check(zB7.n_rows == 7 && zB1.n_rows == 1 && same_bits(zB7, zC7) &&
+              same_bits(zB1, zC1),
               "P5 last_draw_only = true gives the keep_history-off q-samples");
     } catch (const std::exception& e) {
         check(false, std::string("P5 last_draw_only = true threw: ") + e.what());

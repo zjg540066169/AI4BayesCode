@@ -60,16 +60,30 @@ impl_->add_child(std::make_unique<AI4BayesCode::stick_label_swap_block>(std::mov
   `stick_breaking_block` and a `categorical_gibbs_block` whose oracle does
   not use its own labels draw from conditionals that do not involve their
   previous value and need no such entry.
+- Freeze: the block rewrites z, the atom keys, `pi` and `stick_V` also
+  while the block that owns one of them is frozen, so the frozen value
+  changes in `step()` (a validator.md #26 (c) FAIL). The shipped wrappers
+  therefore freeze this block (when it is not frozen already), with zero
+  accepted moves, for each `step(n)` call made while `z`, the atom block
+  (whole or one sub-key) or `pi` is frozen, and unfreeze it after the
+  call. Before those sweeps they load the shared values into the held
+  blocks with `set_current`, since `categorical_gibbs_block`, the atom
+  block (`normal_gamma_cluster_gibbs_block`, or `cluster_atom_block`,
+  which copies the atom keys from the context only on sweeps where it is
+  not frozen) and `stick_breaking_block` keep internal copies, and a held
+  block holds and records its internal copy, not the shared value.
 - Declare `invalidates("label_swap", {"cluster_counts"})` so the counts
   refresher reruns after a relabelling.
 - Its position in the sweep does not affect correctness; appending it as
   the last child keeps the indices of the existing children.
 - `current()` and its history are the accepted counts of the two moves per
   step, one row per step, so the history stays aligned with the other
-  blocks. History key: the block name.
+  blocks. History key: the block name, an `UNGATED_KEYS` entry of the R2
+  gate.
 - Per-slot summaries are no longer stable under this block: summarise
   `mu`, `pi`, `stick_V` and the other atom keys with label-invariant
-  statistics (`rhat_summary(..., order_components = TRUE)`), and match
+  statistics (`rhat_summary(..., order_components = TRUE)`; the R2 gate
+  lists these keys in `EXCHANGEABLE_KEYS`), and match
   components to targets within each draw, never by averaging a slot over
   the chain.
 

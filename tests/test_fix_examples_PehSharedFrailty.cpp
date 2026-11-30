@@ -16,21 +16,31 @@
 //        with a non-positive entry;
 //    C4  set_current(get_current()) leaves lambda, w and expanded_w
 //        unchanged;
-//    C5  predict_at({t: query times, g}) returns S with one row per stored
-//        draw (keep_history = true); row d equals exp(-w_d[g] H_0(t;
-//        lambda_d)) for lambda_d and w_d of stored draw d (relative
-//        tolerance 1e-14); predict_at(new_data, true), and a keep_history =
-//        false model, return one row (1 x n_q) from the current draw;
-//        predict_at({}) returns no keys;
-//    C6  g that is not an integer in [0, G) (negative, G, 1.5, NaN, two
-//        values, no value) throws an error naming g and G, on both paths,
-//        with and without t (g = -1 and g = G); g = 0 and g = G - 1 are
-//        accepted; a valid g without t returns S at the training times t
-//        (t is a data input of the predict DAG, t -> S);
+//    C5  predict_at({t: query times, z: one 0-based group per query time})
+//        returns S with one row per stored draw (keep_history = true); entry
+//        (d, i) equals exp(-w_d[z_i] H_0(t_i; lambda_d)) for lambda_d and w_d
+//        of stored draw d (relative tolerance 1e-14); predict_at(new_data,
+//        true), and a keep_history = false model, return one row (1 x n_q)
+//        from the current draw; predict_at({}) returns S at the training t
+//        and z (t and z are the data inputs of the predict DAG, t, z -> S);
+//    C6  a z entry that is not an integer in [0, G) (negative, G, 1.5, NaN)
+//        throws an error naming z and G, on both paths, with and without t;
+//        a z of another length than t (two values, no value) throws an error
+//        naming both lengths; z = 0 and z = G - 1 are accepted; a valid z
+//        without t (length N) returns S at the training times t; t without z
+//        raises (z is withheld, so S is not computed); a key g (the group key
+//        of earlier versions) is ignored;
 //    C7  clear_history() with S as a per-draw buffer
 //        (clear_history_contract.hpp): after k1 sweeps, clear_history() and
 //        k2 sweeps, S has k2 rows and equals the last k2 rows of a run
-//        without the call.
+//        without the call;
+//    C8  the DATA keys t, delta and z (dynamic N led by t): z written alone
+//        sets expanded_w = w[z] of the new z, and z survives step(); t
+//        written alone with a new N clears the history and step() raises
+//        until delta and z are written with that N; the values then survive
+//        step(); a z entry G, a t above edges[K], a delta not in {0, 1} and a
+//        z of another length raise and change nothing; G and edges
+//        (STRUCTURE) are ignored and change nothing.
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -89,8 +99,8 @@ bool same_mat(const arma::mat& a, const arma::mat& b) {
            std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
 }
 
-// S(t_q | g) = exp(-w[g] H_0(t_q)) for each row of lambda_rows and w_rows.
-arma::mat S_ref(const arma::mat& lambda_rows, const arma::mat& w_rows, std::size_t g,
+// S(t_i | z_i) = exp(-w[z_i] H_0(t_i)) for each row of lambda_rows and w_rows.
+arma::mat S_ref(const arma::mat& lambda_rows, const arma::mat& w_rows, const arma::vec& zq,
                 const arma::vec& tq, const arma::vec& edges) {
     arma::mat S(lambda_rows.n_rows, tq.n_elem);
     for (std::size_t d = 0; d < lambda_rows.n_rows; ++d)
@@ -100,7 +110,7 @@ arma::mat S_ref(const arma::mat& lambda_rows, const arma::mat& w_rows, std::size
                 const double dur = std::min(tq[i], edges[k + 1]) - edges[k];
                 if (dur > 0.0) H += lambda_rows(d, k) * dur;
             }
-            S(d, i) = std::exp(-w_rows(d, g) * H);
+            S(d, i) = std::exp(-w_rows(d, static_cast<std::size_t>(zq[i])) * H);
         }
     return S;
 }
@@ -209,10 +219,9 @@ int main() {
           "C4 set_current(get_current()) changes nothing");
 
     // C5
-    const std::size_t g = 3;
     AI4BayesCode::state_map nd;
     nd["t"] = arma::vec{0.5, 1.0, 2.0, 4.5, 7.0, 31.0};
-    nd["g"] = arma::vec{static_cast<double>(g)};
+    nd["z"] = arma::vec{3.0, 3.0, 0.0, 4.0, 1.0, 3.0};
     PehSharedFrailty h5(t, delta, z, static_cast<int>(G), edges, 2.0, 0.01, 0.01, 11, true);
     h5.step(20);
     {
@@ -222,84 +231,183 @@ int main() {
         const bool shape_ok = p.size() == 1 && p.count("S") && p.at("S").n_rows == 20 &&
                               p.at("S").n_cols == 6;
         const double e = shape_ok
-            ? max_rel(p.at("S"), S_ref(hist.at("lambda"), hist.at("w"), g, nd.at("t"), edges))
+            ? max_rel(p.at("S"), S_ref(hist.at("lambda"), hist.at("w"), nd.at("z"), nd.at("t"), edges))
             : INFINITY;
-        std::printf("C5 history mode: S %llux%llu, max rel error vs exp(-w_d[g] H_0(t; lambda_d)) = %.3g\n",
+        std::printf("C5 history mode: S %llux%llu, max rel error vs exp(-w_d[z] H_0(t; lambda_d)) = %.3g\n",
                     static_cast<unsigned long long>(shape_ok ? p.at("S").n_rows : 0),
                     static_cast<unsigned long long>(shape_ok ? p.at("S").n_cols : 0), e);
-        check(shape_ok && e <= 1e-14, "C5 one row per stored draw, row d from lambda_d and w_d[g]");
+        check(shape_ok && e <= 1e-14, "C5 one row per stored draw, row d from lambda_d and w_d[z]");
         check(p_last.count("S") && same_mat(p_last.at("S"), arma::mat(p.at("S").row(19))),
               "C5 last_draw_only = true: one row = the last row of the history-mode output");
-        check(h5.predict_at(AI4BayesCode::state_map{}).empty(), "C5 predict_at({}) returns no keys");
+        const auto p_tr = h5.predict_at(AI4BayesCode::state_map{});
+        check(p_tr.size() == 1 && p_tr.count("S") && p_tr.at("S").n_rows == 20 &&
+              p_tr.at("S").n_cols == t.n_elem &&
+              max_rel(p_tr.at("S"), S_ref(hist.at("lambda"), hist.at("w"), z, t, edges)) <= 1e-14,
+              "C5 predict_at({}) returns S at the training t and z");
         const auto p0 = m.predict_at(nd);   // keep_history = false
         const arma::mat lam_cur = m.get_current().at("lambda").t();
         const arma::mat w_cur = m.get_current().at("w").t();
         check(p0.count("S") && p0.at("S").n_rows == 1 &&
-              max_rel(p0.at("S"), S_ref(lam_cur, w_cur, g, nd.at("t"), edges)) <= 1e-14,
+              max_rel(p0.at("S"), S_ref(lam_cur, w_cur, nd.at("z"), nd.at("t"), edges)) <= 1e-14,
               "C5 keep_history = false: S is 1 x n_q from the current lambda and w");
     }
 
     // C6
     {
+        const std::string G_txt = "G = " + std::to_string(G);
+        // A z entry that is not an integer in [0, G), z of the length of t.
         bool all_named = true;
-        for (const arma::vec& gv : {arma::vec{-1.0}, arma::vec{static_cast<double>(G)},
-                                    arma::vec{1.5}, arma::vec{NAN}, arma::vec{0.0, 1.0},
-                                    arma::vec()}) {
+        for (const double bad_val : {-1.0, static_cast<double>(G), 1.5, static_cast<double>(NAN)}) {
             AI4BayesCode::state_map bad = nd;
-            bad["g"] = gv;
+            arma::vec zb = nd.at("z");
+            zb[2] = bad_val;
+            bad["z"] = zb;
             for (bool last : {false, true}) {
                 const std::string e = predict_error(h5, bad, last);
-                const bool named = e.find("g") != std::string::npos &&
-                                   e.find("G = " + std::to_string(G)) != std::string::npos;
-                if (!named) std::printf("  g of length %llu (last_draw_only = %d): '%s'\n",
-                                        static_cast<unsigned long long>(gv.n_elem),
-                                        last ? 1 : 0, e.c_str());
+                const bool named = e.find("z") != std::string::npos &&
+                                   e.find(G_txt) != std::string::npos;
+                if (!named) std::printf("  z entry %g (last_draw_only = %d): '%s'\n",
+                                        bad_val, last ? 1 : 0, e.c_str());
                 all_named = all_named && named;
             }
         }
+        // z of another length than t: two values, no value.
+        bool len_named = true;
+        for (const arma::vec& zv : {arma::vec{0.0, 1.0}, arma::vec()}) {
+            AI4BayesCode::state_map bad = nd;
+            bad["z"] = zv;
+            for (bool last : {false, true}) {
+                const std::string e = predict_error(h5, bad, last);
+                const bool named = e.find("z has length") != std::string::npos &&
+                                   e.find("t has length") != std::string::npos;
+                if (!named) std::printf("  z of length %llu (last_draw_only = %d): '%s'\n",
+                                        static_cast<unsigned long long>(zv.n_elem),
+                                        last ? 1 : 0, e.c_str());
+                len_named = len_named && named;
+            }
+        }
         AI4BayesCode::state_map ok0 = nd, ok1 = nd, neg = nd;
-        ok0["g"] = arma::vec{0.0};
-        ok1["g"] = arma::vec{static_cast<double>(G - 1)};
-        neg["g"] = arma::vec{-1.0};
-        std::printf("C6 g = -1: '%s'\n", predict_error(h5, neg, false).c_str());
-        check(all_named, "C6 g outside the integers 0..G-1 throws an error naming g and G");
+        ok0["z"] = arma::vec(nd.at("t").n_elem, arma::fill::zeros);
+        ok1["z"] = arma::vec(nd.at("t").n_elem, arma::fill::value(static_cast<double>(G - 1)));
+        arma::vec z_neg = nd.at("z");
+        z_neg[0] = -1.0;
+        neg["z"] = z_neg;
+        std::printf("C6 z[0] = -1: '%s'\n", predict_error(h5, neg, false).c_str());
+        check(all_named, "C6 a z entry outside the integers 0..G-1 throws an error naming z and G");
+        check(len_named, "C6 a z of another length than t throws an error naming both lengths");
         check(predict_error(h5, ok0, false).empty() && predict_error(h5, ok1, true).empty(),
-              "C6 g = 0 and g = G - 1 are accepted");
+              "C6 z = 0 and z = G - 1 are accepted");
 
-        // Without t: an invalid g throws the same error, a valid g returns
-        // no keys.
+        // Without t, z gives new groups to the training times (length N): an
+        // invalid entry throws the same error, a valid z returns S at the
+        // training times.
         bool no_t_named = true;
         for (double gv : {-1.0, static_cast<double>(G)}) {
             AI4BayesCode::state_map bad_no_t;
-            bad_no_t["g"] = arma::vec{gv};
+            arma::vec zb = z;
+            zb[0] = gv;
+            bad_no_t["z"] = zb;
             for (bool last : {false, true}) {
                 const std::string e = predict_error(h5, bad_no_t, last);
-                const bool named = e.find("g") != std::string::npos &&
-                                   e.find("G = " + std::to_string(G)) != std::string::npos;
-                if (!named) std::printf("  g = %g without t (last_draw_only = %d): '%s'\n",
+                const bool named = e.find("z") != std::string::npos &&
+                                   e.find(G_txt) != std::string::npos;
+                if (!named) std::printf("  z entry %g without t (last_draw_only = %d): '%s'\n",
                                         gv, last ? 1 : 0, e.c_str());
                 no_t_named = no_t_named && named;
             }
         }
         AI4BayesCode::state_map ok_no_t;
-        ok_no_t["g"] = arma::vec{0.0};
-        check(no_t_named, "C6 without t, g = -1 and g = G throw an error naming g and G");
+        ok_no_t["z"] = arma::vec(n, arma::fill::zeros);
+        check(no_t_named, "C6 without t, a z entry -1 or G throws an error naming z and G");
         const auto hist6 = h5.get_history();
         const auto p_no_t = h5.predict_at(ok_no_t);
         const auto p_no_t_last = h5.predict_at(ok_no_t, true);
         const bool no_t_ok =
             predict_error(h5, ok_no_t, false).empty() &&
             p_no_t.size() == 1 && p_no_t.count("S") && p_no_t.at("S").n_cols == t.n_elem &&
-            max_rel(p_no_t.at("S"), S_ref(hist6.at("lambda"), hist6.at("w"), 0, t, edges)) <= 1e-14 &&
+            max_rel(p_no_t.at("S"), S_ref(hist6.at("lambda"), hist6.at("w"), ok_no_t.at("z"),
+                                          t, edges)) <= 1e-14 &&
             p_no_t_last.size() == 1 && p_no_t_last.count("S") &&
             same_mat(p_no_t_last.at("S"), arma::mat(p_no_t.at("S").row(p_no_t.at("S").n_rows - 1)));
-        check(no_t_ok, "C6 without t, a valid g returns S at the training times");
+        check(no_t_ok, "C6 without t, a valid z returns S at the training times");
+
+        // t without z: z is withheld, so S is not computed, and the call
+        // raises naming z; a key g (the group key of earlier versions) is
+        // ignored.
+        AI4BayesCode::state_map t_only;
+        t_only["t"] = nd.at("t");
+        bool t_only_raises = true;
+        for (bool last : {false, true})
+            t_only_raises = t_only_raises &&
+                            predict_error(h5, t_only, last).find("without z") != std::string::npos;
+        check(t_only_raises, "C6 t without z raises an error naming the withheld z");
+        AI4BayesCode::state_map with_g = nd;
+        with_g["g"] = arma::vec{0.0};
+        const auto pg = h5.predict_at(with_g, true), pn = h5.predict_at(nd, true);
+        check(pg.size() == 1 && pg.count("S") && pn.count("S") && same_mat(pg.at("S"), pn.at("S")),
+              "C6 a key g is ignored (the result equals the call without it)");
     }
 
     // C7
     clear_history_check::run("C7 clear_history() and predict_at",
                              [&] { return contract_model(t, delta, z, static_cast<int>(G),
                                                          edges, nd); }, 40, 30);
+
+    // C8
+    {
+        PehSharedFrailty m8(t, delta, z, static_cast<int>(G), edges, 2.0, 0.01, 0.01, 21, true);
+        m8.step(5);
+        // z alone, same N: expanded_w = w[z] of the new z; z survives step().
+        arma::vec z2(n);
+        for (std::size_t i = 0; i < n; ++i) z2[i] = z[(i + 1) % n];
+        AI4BayesCode::state_map sz;
+        sz["z"] = z2;
+        m8.set_current(sz);
+        const bool exp_ok = same_bits(m8.get_current().at("expanded_w"),
+                                      expand(m8.get_current().at("w"), z2));
+        m8.step(2);
+        const bool z_kept = same_bits(m8.get_current(true).at("z"), z2) &&
+                            same_bits(m8.get_current().at("expanded_w"),
+                                      expand(m8.get_current().at("w"), z2));
+        check(exp_ok && z_kept, "C8 z alone: expanded_w = w[z] of the new z, and z survives step()");
+        // Dynamic N led by t.
+        const std::size_t n2 = 120;
+        const arma::vec t2 = t.head(n2) * 1.01, d2 = 1.0 - delta.head(n2), z3 = z.head(n2);
+        AI4BayesCode::state_map st;
+        st["t"] = t2;
+        m8.set_current(st);
+        const bool cleared = m8.get_history().at("w").n_rows == 1;
+        bool raised = false;
+        try { m8.step(1); } catch (const std::exception&) { raised = true; }
+        AI4BayesCode::state_map sdz;
+        sdz["delta"] = d2;
+        sdz["z"] = z3;
+        m8.set_current(sdz);
+        m8.step(3);
+        const auto g8 = m8.get_current(true);
+        check(cleared && raised && same_bits(g8.at("t"), t2) && same_bits(g8.at("delta"), d2) &&
+              same_bits(g8.at("z"), z3) && same_bits(g8.at("expanded_w"), expand(g8.at("w"), z3)) &&
+              m8.get_history().at("w").n_rows == 3 && m8.get_history().at("lambda").n_rows == 3,
+              "C8 t alone with a new N clears the history, step() raises until delta and z "
+              "have that N, and the values survive step()");
+        AI4BayesCode::state_map bad_z, bad_t, bad_d, bad_n, ign;
+        arma::vec zG = z3;
+        zG[0] = static_cast<double>(G);
+        bad_z["z"] = zG;
+        bad_t["t"] = arma::vec(n2, arma::fill::value(31.0));
+        bad_d["delta"] = arma::vec(n2, arma::fill::value(0.5));
+        bad_n["z"] = arma::vec(n2 + 1, arma::fill::zeros);
+        ign["G"] = arma::vec{3.0};
+        ign["edges"] = 2.0 * edges;
+        const auto b8 = m8.get_current(true);
+        const bool r_z = throws(m8, bad_z), r_t = throws(m8, bad_t), r_d = throws(m8, bad_d),
+                   r_n = throws(m8, bad_n), r_ign = throws(m8, ign);
+        const auto a8 = m8.get_current(true);
+        bool same8 = a8.size() == b8.size();
+        for (const auto& kv : b8) same8 = same8 && a8.count(kv.first) && same_bits(kv.second, a8.at(kv.first));
+        check(r_z && r_t && r_d && r_n && !r_ign && same8,
+              "C8 invalid z / t / delta raise and change nothing; G and edges are ignored");
+    }
 
     const int n_fail = g_fail + clear_history_check::failures();
     std::printf("%s (%d failure%s)\n", n_fail ? "FAILED" : "ALL PASSED", n_fail,

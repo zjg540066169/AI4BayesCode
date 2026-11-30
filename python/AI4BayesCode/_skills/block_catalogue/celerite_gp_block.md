@@ -6,8 +6,9 @@ semi-separable algorithm of Foreman-Mackey et al. 2017. Wraps
 core at `AI4BayesCode/celerite/`.
 
 Kernel class: sums of real-exponential + quasi-periodic terms
-(SHO-style). NOT a general multi-dim GP; for that use
-`elliptical_slice_sampling_block` + libgp_kernels.
+(SHO-style). NOT a general multi-dim GP; for that use the marginal
+(Gaussian) or whitened single-`joint_nuts_block` (non-Gaussian)
+architecture, codegen_priors.md Sec.2b item 7.
 
 **Reference example**: `examples/GPTimeSeries.cpp` (slice-sampling, single
 real-exponential / OU / Matern 1/2 kernel, with

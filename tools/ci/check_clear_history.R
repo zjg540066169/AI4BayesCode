@@ -41,22 +41,11 @@ opt <- local({
 # predict_at keys that differ from the declared data inputs or from the
 # constructor argument names. Each entry maps the constructor arguments
 # (v(name) returns the value passed for that C++ parameter) to new data.
-NEWDATA <- list(
-    # Declared inputs y0 = (S0, I0, R0) and t_obs.
-    ODE_SIR = function(v) list(y0 = c(v("S0"), v("I0"), v("R0")), t_obs = v("t_obs")),
-    # predict_at takes a 0-based g_idx; the constructor takes g_idx_1based.
-    HierarchicalLM_joint = function(v) list(X = v("X"), g_idx = v("g_idx_1based") - 1),
-    HierarchicalLM_MultivariateRE = function(v) list(X = v("X"), group_idx = v("group")),
-    # No declared data inputs; predict_at evaluates S(t) at query times t
-    # (and frailty group g, 0-based).
-    PehSurvival = function(v) list(t = v("t")),
-    PehSharedFrailty = function(v) list(t = v("t"), g = 0)
-)
+# Empty: every shipped example declares its data inputs under the
+# constructor argument names.
+NEWDATA <- list()
 # Examples whose (c) is skipped although data inputs are declared.
-NEWDATA_SKIP <- c(
-    HSGPRegression = paste("data input 'phi' is the basis matrix the constructor",
-                           "computes from x; no constructor argument holds it")
-)
+NEWDATA_SKIP <- character(0)
 
 # ---- helpers ---------------------------------------------------------------
 

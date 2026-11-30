@@ -20,4 +20,4 @@ cfg.params_fn = [](const block_context& ctx) -> beta_dist_params {
 ```
 
 **Do NOT use** when the conditional is not exactly Beta. Fall back to
-`nuts_block` + `constraints::interval::wrap(0, 1)`.
+`nuts_block` + `constraints::interval::wrap` with lo = 0, up = 1.

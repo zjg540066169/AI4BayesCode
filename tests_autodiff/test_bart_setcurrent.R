@@ -95,18 +95,18 @@ cat(sprintf("  sigma unchanged: %.6f == %.6f\n", sigma_a, sigma_b))
 cat("  [PASS] untouched keys preserved across set_current\n")
 
 # ============================================================================
-# Test 4: rejects f_bart
+# Test 4: f_bart is read-only
 # ============================================================================
 cat("\n[T4] BartNoise: f_bart is inert on input, and get_current round-trips\n")
 # f_bart is a read-only OUTPUT (the forest fit). BartNoise ignores it on input
 # rather than erroring, precisely so that set_current(get_current()) round-trips
 # -- get_current() returns f_bart, so rejecting it would break the round-trip
-# the example guarantees (BartNoise.cpp:553, 565-567). Ignoring must be inert,
+# the example guarantees (BartNoise.cpp, set_current). Ignoring must be inert,
 # not merely quiet, so that is what is asserted here.
 #
-# LdaCollapsedGibbs takes the other side: it REJECTS theta/phi with a message
-# pointing at z, and its round-trip only ever replays z. Both are deliberate;
-# they are not the same contract.
+# LdaCollapsedGibbs likewise accepts theta/phi as read-only keys that change
+# nothing, so set_current(get_current()) writes z alone. Both implement one
+# contract (stateful_interface.md Sec.4.3).
 m4 <- new(BartNoise, X, y_raw, 50L, 2.0, 2.0, 0.95, 3.0, 100L, FALSE, FALSE,
          104L, FALSE, TRUE)
 m4$step(30L)
@@ -237,7 +237,7 @@ cat("  [PASS] set_current(X, y) atomic update works\n")
 cat("\n[T8] GBartPoisson: r is inert on input; use set_tree() to restore\n")
 # r is the forest's log-rate output. GBartPoisson ignores it on input rather
 # than erroring, so that set_current(get_current()) round-trips
-# (GBartPoisson.cpp:297-306, and the same wording in the .method doc string).
+# (GBartPoisson.cpp, set_current, and the same wording in the .method doc string).
 # The forest is restored through get_tree()/set_tree(), not through r.
 m8 <- new(GBartPoisson, X_l, as.numeric(y_l), 50L, 108L, FALSE, TRUE)
 m8$step(30L)

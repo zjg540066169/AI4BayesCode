@@ -107,14 +107,14 @@
 //   X_test <- matrix(runif(5, -3, 3), ncol = 1)  # 5 held-out rows
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(GPClassification, X, y, seed, TRUE),
+//       function(seed) new(GPClassification, X = X, y = y, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(GPClassification, X, y, 7L, TRUE)   # X(Nx1), y(0/1), seed=7L, keep_history=TRUE
+//   m <- new(GPClassification, X = X, y = y, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())           # amplitude / lengthscale / z / f
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -129,14 +129,14 @@
 //   Mod = AI4BayesCode.example("GPClassification")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GPClassification(X, y, seed, True),
+//       lambda seed: Mod.GPClassification(X=X, y=y, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GPClassification(X, y, 7, True)        # X(Nx1), y(0/1), seed=7, keep_history=True
+//   m = Mod.GPClassification(X=X, y=y, rng_seed=7, keep_history=True)
 //   m.step(2500); print(m.get_current())          # dict: amplitude, lengthscale, z, f
 // @example:end
 
@@ -218,6 +218,41 @@ double median_pairwise_distance(const arma::mat& X) {
     const std::size_t m = dists.size() / 2;
     return (dists.size() % 2 == 1) ? dists[m]
                                    : 0.5 * (dists[m - 1] + dists[m]);
+}
+
+// n for a key holding an n x n matrix flattened column-major.
+std::size_t side_of(const arma::vec& flat, const char* key) {
+    const std::size_t n = static_cast<std::size_t>(
+        std::llround(std::sqrt(static_cast<double>(flat.n_elem))));
+    if (n * n != flat.n_elem)
+        ai4b::stop("GPClassification: '%s' has %d entries, not the square of "
+                   "an integer", key, static_cast<int>(flat.n_elem));
+    return n;
+}
+
+// Pairwise squared distances ||x_i - x_j||^2 of the rows of the N x p design
+// X_flat (flattened column-major), as an N x N matrix flattened column-major.
+arma::vec sq_dist_flat(const arma::vec& X_flat, std::size_t p) {
+    const std::size_t N = X_flat.n_elem / p;
+    const arma::mat X = arma::reshape(X_flat, N, p);
+    arma::mat R2(N, N, arma::fill::zeros);
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = i + 1; j < N; ++j) {
+            const double d2 = arma::accu(arma::square(X.row(i) - X.row(j)));
+            R2(i, j) = d2;
+            R2(j, i) = d2;
+        }
+    return arma::vectorise(R2);
+}
+
+// The rows of the N x p design X_flat (flattened column-major) as
+// Eigen::VectorXd, the input type of the libgp kernel.
+std::vector<Eigen::VectorXd> rows_of(const arma::vec& X_flat, std::size_t p) {
+    const std::size_t N = X_flat.n_elem / p;
+    std::vector<Eigen::VectorXd> rows(N, Eigen::VectorXd(p));
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < p; ++j) rows[i][j] = X_flat[i + j * N];
+    return rows;
 }
 
 // ----------------------------------------------------------------------------
@@ -377,28 +412,15 @@ public:
         for (std::size_t i = 0; i < N; ++i)
             for (std::size_t j = 0; j < p; ++j)
                 X_arma_(i, j) = X(i, j);
-        X_rows_.reserve(N);
-        for (std::size_t i = 0; i < N; ++i) {
-            Eigen::VectorXd row(p);
-            for (std::size_t j = 0; j < p; ++j) row[j] = X(i, j);
-            X_rows_.push_back(row);
-        }
-        impl_->data().set("X", arma::vectorise(X_arma_));
+        const arma::vec x_flat = arma::vectorise(X_arma_);
+        X_rows_ = rows_of(x_flat, p);
+        impl_->data().set("X", x_flat);
 
-        // Pairwise squared distances, built once. The joint log-density
-        // rebuilds K from these at every proposed (amplitude, lengthscale),
-        // so this O(N^2 p) loop must not sit inside a NUTS trajectory.
-        {
-            arma::mat R2(N, N, arma::fill::zeros);
-            for (std::size_t i = 0; i < N; ++i)
-                for (std::size_t j = i + 1; j < N; ++j) {
-                    const double d2 = arma::accu(
-                        arma::square(X_arma_.row(i) - X_arma_.row(j)));
-                    R2(i, j) = d2;
-                    R2(j, i) = d2;
-                }
-            impl_->data().set("X_sqdist", arma::vectorise(R2));
-        }
+        // Pairwise squared distances, built once per design (here and in
+        // set_current). The joint log-density rebuilds K from these at every
+        // proposed (amplitude, lengthscale), so this O(N^2 p) loop must not
+        // sit inside a NUTS trajectory.
+        impl_->data().set("X_sqdist", sq_dist_flat(x_flat, p));
 
         // Prior hyperparameters:
         //   amplitude: half-Normal(0, 1)   -- weakly-informative default
@@ -429,7 +451,7 @@ public:
                 rng_seed == 0 ? std::random_device{}()
                               : static_cast<std::uint64_t>(rng_seed)
                                 ^ 0x94D049BB133111EBULL);
-            std::normal_distribution<double> z_nd(0.0, 1.0);
+            std::normal_distribution<double> z_nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
             for (std::size_t i = 0; i < N; ++i) z_init[i] = z_nd(init_rng);
         }
         impl_->data().set("z", z_init);
@@ -457,32 +479,33 @@ public:
         // invalidation under the block name covers the whole chain.
         impl_->data().declare_invalidates("amp_ell_joint",
             {"K_matrix", "L_chol", "f"});
+        // set_current recomputes the three from the loaded values (also
+        // while amp_ell_joint is frozen).
+        impl_->data().declare_refreshed_after_set_current(
+            {"K_matrix", "L_chol", "f"});
 
         // ---- K_matrix refresher (libgp CovSEiso) ------------------------
+        // The rows come from the shared X on every call, so a design that
+        // set_current writes is the one the kernel is evaluated on.
         const libgp::CovSEiso* cf_ptr = cf_.get();
-        // The refresher holds its own copy of the rows: it moves with the
-        // composite when the wrapper is moved, while the address of X_rows_
-        // changes.
-        const auto X_rows_ptr =
-            std::make_shared<const std::vector<Eigen::VectorXd>>(X_rows_);
         impl_->data().register_refresher("K_matrix",
-            [cf_ptr, X_rows_ptr, N](
+            [cf_ptr, p](
                 const AI4BayesCode::shared_data_t& d) -> arma::vec {
                 const double amp = d.get("amplitude")[0];
                 const double ell = d.get("lengthscale")[0];
+                const std::vector<Eigen::VectorXd> rows = rows_of(d.get("X"), p);
+                const std::size_t N_cur = rows.size();
                 Eigen::VectorXd hyper(2);
                 hyper[0] = std::log(std::max(ell, 1e-10));
                 hyper[1] = std::log(std::max(amp, 1e-10));
                 auto* cf_mut = const_cast<libgp::CovSEiso*>(cf_ptr);
                 cf_mut->set_loghyper(hyper);
 
-                arma::mat K(N, N);
-                for (std::size_t i = 0; i < N; ++i) {
-                    K(i, i) = cf_mut->get((*X_rows_ptr)[i],
-                                           (*X_rows_ptr)[i]);
-                    for (std::size_t j = i + 1; j < N; ++j) {
-                        double k = cf_mut->get((*X_rows_ptr)[i],
-                                                (*X_rows_ptr)[j]);
+                arma::mat K(N_cur, N_cur);
+                for (std::size_t i = 0; i < N_cur; ++i) {
+                    K(i, i) = cf_mut->get(rows[i], rows[i]);
+                    for (std::size_t j = i + 1; j < N_cur; ++j) {
+                        double k = cf_mut->get(rows[i], rows[j]);
                         K(i, j) = k;
                         K(j, i) = k;
                     }
@@ -495,9 +518,10 @@ public:
         //      log-density above, so the f published here is bit-comparable
         //      with the f the sampler actually scored.
         impl_->data().register_refresher("L_chol",
-            [N](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
                 const arma::vec& K_flat = d.get("K_matrix");
                 const double amp = d.get("amplitude")[0];
+                const std::size_t N = side_of(K_flat, "K_matrix");
                 arma::mat K(const_cast<double*>(K_flat.memptr()), N, N,
                              /*copy_aux_mem=*/false, /*strict=*/true);
                 arma::mat M = K;
@@ -516,12 +540,14 @@ public:
 
         // ---- f refresher: the whitened latent, f = L z ------------------
         impl_->data().register_refresher("f",
-            [N](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
                 const arma::vec& L_flat = d.get("L_chol");
                 const arma::vec& z_vec  = d.get("z");
+                const std::size_t N = z_vec.n_elem;
                 if (L_flat.n_elem != N * N)
                     ai4b::stop("GPClassification: L_chol must have N * N "
-                               "entries");
+                               "entries, N = %d (the length of z)",
+                               static_cast<int>(N));
                 arma::mat L(const_cast<double*>(L_flat.memptr()), N, N,
                              /*copy_aux_mem=*/false, /*strict=*/true);
                 return L * z_vec;
@@ -530,12 +556,14 @@ public:
         impl_->data().refresh_all();
 
         // ---- Predict DAG (for predict_at) ------------------------------
-        // The nodes predict_at returns, computed by it directly from each
-        // draw's amplitude, lengthscale and latent f at the training X:
-        // f_mean and f_sd, the mean and sd of the latent at the new (or the
-        // training) X given f; f_star, one joint draw of it (mean f_mean,
-        // marginal sds f_sd); prob = sigmoid(f_star); y_rep ~ Bernoulli(prob).
-        // At the training X, f_mean = f_star = f and f_sd = 0.
+        // The nodes predict_at returns. f_mean and f_sd, the mean and sd of
+        // the latent at the new (or the training) X given f, and f_star, one
+        // joint draw of it (mean f_mean, marginal sds f_sd), are kernel
+        // nodes: predict_at computes them per row from the row's amplitude,
+        // lengthscale and latent f at the training X, and installs them in
+        // the predict context. At the training X, f_mean = f_star = f and
+        // f_sd = 0. prob = sigmoid(f_star) and y_rep ~ Bernoulli(prob) come
+        // from the two refreshers below.
         impl_->data().declare_data_input("X");
         for (const char* parent : {"X", "amplitude", "lengthscale"})
             impl_->data().declare_predict_edges(parent, {"f_mean", "f_sd"});
@@ -544,6 +572,26 @@ public:
         impl_->data().declare_predict_edges("f_sd",   {"f_star"});
         impl_->data().declare_predict_edges("f_star", {"prob"});
         impl_->data().declare_predict_edges("prob",   {"y_rep"});
+        for (const char* key : {"f_mean", "f_sd", "f_star", "prob", "y_rep"})
+            impl_->data().set(key, arma::vec(N, arma::fill::zeros));
+        impl_->data().register_refresher("prob",
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                const arma::vec& f_star = d.get("f_star");
+                arma::vec prob(f_star.n_elem);
+                for (std::size_t i = 0; i < f_star.n_elem; ++i)
+                    prob[i] = stable_sigmoid(f_star[i]);
+                return prob;
+            });
+        // y_rep_i = 1(u_i < prob_i), u_i ~ U(0, 1): a Bernoulli(prob_i) draw.
+        impl_->data().register_stochastic_refresher("y_rep",
+            [](const AI4BayesCode::shared_data_t& d, std::mt19937_64& rng) {
+                const arma::vec& prob = d.get("prob");
+                std::uniform_real_distribution<double> ud(0.0, 1.0);  // U(0, 1); E[X] = 0.5
+                arma::vec y_rep(prob.n_elem);
+                for (std::size_t i = 0; i < prob.n_elem; ++i)
+                    y_rep[i] = (ud(rng) < prob[i]) ? 1.0 : 0.0;
+                return y_rep;
+            });
 
         // ---- Generative-DAG context (VIZ-ONLY; predict_at BFS never
         //      reads context_edges_): the priors, and the training-input
@@ -606,8 +654,8 @@ public:
         // joint_nuts_block; read directly from data(). Each output is an
         // arma::vec; the frontend converts state_map -> R list / Python dict.
         // z is the sampled latent; f = L z is derived but is the interpretable
-        // one, so both are reported. set_current rejects being given both at
-        // once, and round-tripping set_current(get_current()) restores the
+        // one, so both are reported. set_current takes z and treats f as
+        // read-only, so round-tripping set_current(get_current()) restores the
         // chain exactly from z (f is recomputed from it).
         AI4BayesCode::state_map out;
         out["amplitude"]   = impl_->data().get("amplitude");         // length 1
@@ -617,82 +665,109 @@ public:
         return out;
     }
 
+    // include_data = true adds the DATA keys X (N x p, flattened
+    // column-major) and y (length N, 0/1), as set_current takes them.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["X"] = impl_->data().get("X");
+            out["y"] = impl_->data().get("y");
+        }
+        return out;
+    }
+
+    // set_current: parameters amplitude, lengthscale (length 1 each, finite
+    // and positive) and the whitened latent z (length N, finite); the
+    // read-only key f (f = L z is recomputed from z, amplitude, lengthscale
+    // and X; to set the latent, pass z = L^-1 f); the DATA X (N x p,
+    // flattened column-major) and y (length N, 0/1). N is fixed: z, a slot
+    // of the joint block, has N entries. The prior scale ell_prior_scale
+    // (median pairwise distance of X) keeps its construction value. Any
+    // other key is ignored with one warning.
     void set_current(const AI4BayesCode::state_map& params) {
-        // For the joint block: read its current concatenated vector, overwrite
-        // the relevant slice(s), set_current, mirror to data(). Each value in
-        // params is an arma::vec (frontend already converted list/dict).
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("GPClassification::set_current", params,
+            {"amplitude", "lengthscale", "z",   // parameters
+             "f",                               // read-only: f = L z
+             "X", "y"});                        // DATA, constructor names
+        const auto end  = params.end();
+        const auto it_z = params.find("z"), it_X = params.find("X"),
+                   it_y = params.find("y");
+
+        // 2. Validate every key; nothing is written before this block ends.
+        //    The joint block takes its current concatenated vector with the
+        //    supplied slices overwritten.
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
         arma::vec cat_new = jblk.current();   // [amplitude, lengthscale, z(N)]
         bool touched = false;
-
-        auto assign_pos = [&](const char* key, std::size_t idx) {
-            auto it = params.find(key);
-            if (it == params.end()) return;
-            if (it->second.n_elem < 1)
-                ai4b::stop("GPClassification::set_current: %s must have "
-                           "length 1", key);
+        const char* const pos_keys[2] = {"amplitude", "lengthscale"};
+        for (std::size_t k = 0; k < 2; ++k) {
+            const auto it = params.find(pos_keys[k]);
+            if (it == end) continue;
+            if (it->second.n_elem != 1)
+                ai4b::stop("GPClassification::set_current: %s has length %d, "
+                           "expected 1", pos_keys[k],
+                           static_cast<int>(it->second.n_elem));
             const double v = it->second[0];
             if (!(v > 0.0) || !std::isfinite(v))
-                ai4b::stop("GPClassification::set_current: %s must be finite "
-                           "and positive", key);
-            cat_new[idx] = v;
+                ai4b::stop("GPClassification::set_current: %s is %g, expected "
+                           "a finite positive value", pos_keys[k], v);
+            cat_new[k] = v;
             touched = true;
-        };
-        assign_pos("amplitude",   0);
-        assign_pos("lengthscale", 1);
-
-        auto it_z = params.find("z");
-        if (it_z != params.end()) {
+        }
+        if (it_z != end) {
             if (static_cast<std::size_t>(it_z->second.n_elem) != N_)
-                ai4b::stop("GPClassification::set_current: z length mismatch");
+                ai4b::stop("GPClassification::set_current: z has length %d, "
+                           "expected N = %d", static_cast<int>(it_z->second.n_elem),
+                           static_cast<int>(N_));
+            if (!it_z->second.is_finite())
+                ai4b::stop("GPClassification::set_current: z has a non-finite "
+                           "entry");
             cat_new.subvec(2, 2 + N_ - 1) = it_z->second;
             touched = true;
         }
-
-        // f is derived from the sampled z through f = L z, so setting f means
-        // solving z = L^-1 f, at the (amplitude, lengthscale) supplied in the
-        // SAME call -- which is why L is rebuilt here from cat_new rather than
-        // read from the not-yet-refreshed L_chol.
-        auto it_f = params.find("f");
-        if (it_f != params.end()) {
-            const arma::vec& f_new = it_f->second;
-            if (static_cast<std::size_t>(f_new.n_elem) != N_)
-                ai4b::stop("GPClassification::set_current: f length mismatch");
-            const arma::mat L = cholesky_at_(cat_new[0], cat_new[1]);
-            if (it_z != params.end()) {
-                // Both supplied -- the round-trip case, since get_current()
-                // reports z AND f. z is the sampled state and wins; f is
-                // checked for consistency rather than silently dropped.
-                const arma::vec f_from_z =
-                    arma::trimatl(L) * arma::vec(cat_new.subvec(2, 2 + N_ - 1));
-                const double tol = 1e-6 * std::max(1.0, arma::norm(f_from_z, "inf"));
-                if (arma::norm(f_from_z - f_new, "inf") > tol)
-                    ai4b::stop("GPClassification::set_current: f and z disagree "
-                               "(f must equal L z); pass one or the other");
-            } else {
-                cat_new.subvec(2, 2 + N_ - 1) =
-                    arma::solve(arma::trimatl(L), f_new);
-                touched = true;
-            }
+        if (it_X != end) {
+            if (static_cast<std::size_t>(it_X->second.n_elem) != N_ * p_)
+                ai4b::stop("GPClassification::set_current: X has %d elements, "
+                           "expected N x p = %d x %d. This model fixes N = %d "
+                           "at construction because the whitened latent z, a "
+                           "slot of the joint block, has N entries; p is fixed "
+                           "as well. To change N or p, construct a new model.",
+                           static_cast<int>(it_X->second.n_elem),
+                           static_cast<int>(N_), static_cast<int>(p_),
+                           static_cast<int>(N_));
+            if (!it_X->second.is_finite())
+                ai4b::stop("GPClassification::set_current: X has a non-finite "
+                           "entry");
         }
-
-        for (const auto& kv : params) {
-            if (kv.first != "amplitude" && kv.first != "lengthscale" &&
-                kv.first != "z" && kv.first != "f") {
-                ai4b::stop("GPClassification::set_current: unknown key '%s'",
-                           kv.first.c_str());
-            }
+        if (it_y != end) {
+            if (static_cast<std::size_t>(it_y->second.n_elem) != N_)
+                ai4b::stop("GPClassification::set_current: y has length %d, "
+                           "expected N = %d. This model fixes N at "
+                           "construction because the whitened latent z has N "
+                           "entries; to change N, construct a new model.",
+                           static_cast<int>(it_y->second.n_elem),
+                           static_cast<int>(N_));
+            for (const double yi : it_y->second)
+                if (yi != 0.0 && yi != 1.0)
+                    ai4b::stop("GPClassification::set_current: y must contain "
+                               "only 0/1 values, got %g", yi);
         }
-
+        // K_matrix, L_chol and f at the loaded values, computed on a copy of
+        // the shared data before anything is written, so a call for which
+        // the Cholesky factorisation fails leaves the model unchanged.
+        const bool refresh = touched || it_X != end;
+        AI4BayesCode::shared_data_t trial = impl_->data();
         if (touched) {
-            // K_matrix, L_chol and f at the loaded values, computed on a copy
-            // of the shared data before anything is written, so a call for
-            // which the Cholesky factorisation fails leaves the model
-            // unchanged.
-            AI4BayesCode::shared_data_t trial = impl_->data();
             trial.set("amplitude",   arma::vec{cat_new[0]});
             trial.set("lengthscale", arma::vec{cat_new[1]});
             trial.set("z", arma::vec(cat_new.subvec(2, 2 + N_ - 1)));
+        }
+        if (it_X != end) {
+            trial.set("X", it_X->second);
+            trial.set("X_sqdist", sq_dist_flat(it_X->second, p_));
+        }
+        if (refresh) {
             try {
                 trial.refresh_derived_for("amp_ell_joint");
             } catch (const std::exception& e) {
@@ -700,20 +775,35 @@ public:
                            "and f at the loaded values could not be computed "
                            "(%s)", e.what());
             }
+        }
+
+        // 3. Write every copy step() and predict_at use.
+        if (touched) {
             jblk.set_current(cat_new);
-            impl_->data().set("amplitude",   arma::vec{cat_new[0]});
-            impl_->data().set("lengthscale", arma::vec{cat_new[1]});
-            impl_->data().set("z", arma::vec(cat_new.subvec(2, 2 + N_ - 1)));
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : jblk.current_named_outputs()) impl_->data().set(kv.first, kv.second);
+        }
+        if (it_X != end) {
+            impl_->data().set("X", it_X->second);
+            impl_->data().set("X_sqdist", trial.get("X_sqdist"));
+            X_arma_ = arma::reshape(it_X->second, N_, p_);
+            X_rows_ = rows_of(it_X->second, p_);
+        }
+        if (it_y != end) impl_->data().set("y", it_y->second);
+        if (refresh)
             for (const char* key : {"K_matrix", "L_chol", "f"})
                 impl_->data().set(key, trial.get(key));
-        }
     }
 
-    // predict_at: state_map{"X" = X_new} -> posterior p(f_star | X_new),
-    // samples f_star, returns f_mean, f_sd, f_star, prob_star =
-    // sigmoid(f_star) and y_rep ~ Bernoulli(prob_star). Empty map ->
-    // posterior predictive at training X from the draw's f (f_mean = f_star
-    // = f, f_sd = 0).
+    // predict_at: state_map{"X" = X_new} -> posterior p(f_star | X_new) of
+    // each row, samples f_star, returns f_mean, f_sd, f_star, prob =
+    // sigmoid(f_star) and y_rep ~ Bernoulli(prob). Empty map -> posterior
+    // predictive at training X from the row's f (f_mean = f_star = f,
+    // f_sd = 0). f_mean, f_sd and f_star are kernel nodes computed here per
+    // row; they are installed in the predict context with X and the row's
+    // amplitude, lengthscale and f, and composite_block::predict_at computes
+    // prob and draws y_rep from them.
     //
     // Backend-neutral I/O (frontend converts state_map <-> R list / Python
     // dict and history_map <-> R list-of-matrices / Python dict-of-arrays):
@@ -721,7 +811,8 @@ public:
     //              major (so element (i,j) is at index i + j*N_new), matching
     //              how X is stored in data() (arma::vectorise of the N x p
     //              design). R/Python callers pass as.vector(X_new) / X_new
-    //              flattened column-major.
+    //              flattened column-major. Any other key is ignored with one
+    //              warning.
     //   * OUTPUT : every key is an arma::mat. keep_history = FALSE returns
     //              1-row matrices (single predict at the current draw);
     //              keep_history = TRUE returns n_draws-row matrices (posterior
@@ -740,269 +831,76 @@ public:
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input is ignored, with one
+        // warning that names it and the declared data inputs.
+        ai4b::warn_ignored_predict_keys("GPClassification::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        // ---- Parse optional X (vectorised N_new*p, column-major) ----------
-        bool has_X = false;
-        arma::vec x_flat;
-        std::size_t N_new = 0;
-        for (const auto& kv : new_data) {
-            if (kv.first != "X")
-                ai4b::stop("GPClassification::predict_at: unknown key '%s'",
-                           kv.first.c_str());
+        // ---- The data input X: the supplied value, else the training X ----
+        const auto it_X = new_data.find("X");
+        const bool has_X = it_X != new_data.end();
+        const arma::vec x_flat = has_X ? it_X->second : impl_->data().get("X");
+        if (x_flat.n_elem == 0 || x_flat.n_elem % p_ != 0)
+            ai4b::stop("GPClassification::predict_at: X has %d elements, not a "
+                       "positive multiple of p = %d (X is N_new x p, "
+                       "flattened column-major)",
+                       static_cast<int>(x_flat.n_elem), static_cast<int>(p_));
+        // x_flat is column-major N_new x p: X_new(i,j) = x_flat[i + j*N_new].
+        const std::vector<Eigen::VectorXd> X_new_rows =
+            has_X ? rows_of(x_flat, p_) : std::vector<Eigen::VectorXd>();
+
+        // ---- amplitude, lengthscale and the latent f of each row: the
+        //      stored draws (history path; this->get_history() adds the
+        //      derived f_d = L(amplitude_d, lengthscale_d) z_d) or the
+        //      current state (single-draw path) ---------------------------
+        arma::mat amp_m, ell_m, f_m;
+        if (use_history) {
+            const AI4BayesCode::history_map hist = get_history();
+            amp_m = hist.at("amplitude");
+            ell_m = hist.at("lengthscale");
+            f_m   = hist.at("f");                    // n_draws x N
+        } else {
+            amp_m = arma::mat(1, 1, arma::fill::value(impl_->data().get("amplitude")[0]));
+            ell_m = arma::mat(1, 1, arma::fill::value(impl_->data().get("lengthscale")[0]));
+            f_m   = arma::mat(impl_->data().get("f").t());   // 1 x N
         }
-        auto it_X = new_data.find("X");
-        if (it_X != new_data.end()) {
-            x_flat = it_X->second;
-            if (p_ == 0 || x_flat.n_elem % p_ != 0)
-                ai4b::stop("GPClassification::predict_at: X must be vectorised "
-                           "N_new*p (column-major)");
-            N_new = x_flat.n_elem / p_;
-            has_X = true;
-        }
+        const std::size_t n_rows = amp_m.n_rows;
 
         AI4BayesCode::history_map out;
-
-        if (!has_X) {
-            if (use_history) {
-                // History mode at training X: per-draw Bernoulli y_rep from
-                // sigmoid(f_d). amplitude and lengthscale are sub-outputs of
-                // the joint block (keyed by sub-param name in get_history()),
-                // so access via hist.at("amplitude") / hist.at("lengthscale").
-                // f is keyed by block name "f" (ESS block).
-                // this->get_history(), not impl_->get_history(): f is derived
-                // (f = L z) and is added by the wrapper, not by any child block.
-                AI4BayesCode::history_map hist = get_history();
-                const arma::mat& f_hist = hist.at("f");  // n_draws x N
-                const std::size_t n_draws = f_hist.n_rows;
-                const std::size_t N_local = f_hist.n_cols;
-                arma::mat f_mean_mat(n_draws, N_local);
-                arma::mat prob_mat(n_draws, N_local);
-                arma::mat yrep_mat(n_draws, N_local);
-                std::uniform_real_distribution<double> ud(0.0, 1.0);
-                for (std::size_t d = 0; d < n_draws; ++d) {
-                    for (std::size_t i = 0; i < N_local; ++i) {
-                        const double fi = f_hist(d, i);
-                        const double pi = stable_sigmoid(fi);
-                        f_mean_mat(d, i) = fi;
-                        prob_mat(d, i)   = pi;
-                        yrep_mat(d, i)   = (ud(predict_rng_) < pi) ? 1.0 : 0.0;
-                    }
-                }
-                // At the training X the latent of draw d is f_d itself:
+        std::normal_distribution<double> nd(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
+        arma::vec f_mean, f_sd, f_star;
+        for (std::size_t d = 0; d < n_rows; ++d) {
+            const arma::vec f_d = f_m.row(d).t();
+            if (!has_X) {
+                // At the training X the latent of row d is f_d itself:
                 // f_star = f_mean = f_d and f_sd = 0.
-                out.emplace("f_sd",   arma::mat(n_draws, N_local, arma::fill::zeros));
-                out.emplace("f_star", f_mean_mat);
-                out.emplace("f_mean", std::move(f_mean_mat));
-                out.emplace("prob",   std::move(prob_mat));
-                out.emplace("y_rep",  std::move(yrep_mat));
-                return out;
+                f_mean = f_d;
+                f_star = f_d;
+                f_sd   = arma::vec(f_d.n_elem, arma::fill::zeros);
+            } else {
+                latent_at_(amp_m(d, 0), ell_m(d, 0), f_d, X_new_rows,
+                           /*current_L=*/!use_history, nd, f_mean, f_sd, f_star);
             }
-            const arma::vec& f = impl_->data().get("f");
-            std::uniform_real_distribution<double> ud(0.0, 1.0);
-            arma::mat f_mean_mat(1, f.n_elem);
-            arma::mat prob_mat(1, f.n_elem);
-            arma::mat yrep_mat(1, f.n_elem);
-            for (std::size_t i = 0; i < f.n_elem; ++i) {
-                const double pi = stable_sigmoid(f[i]);
-                f_mean_mat(0, i) = f[i];
-                prob_mat(0, i)   = pi;
-                yrep_mat(0, i)   = (ud(predict_rng_) < pi) ? 1.0 : 0.0;
-            }
-            out.emplace("f_sd",   arma::mat(1, f.n_elem, arma::fill::zeros));
-            out.emplace("f_star", f_mean_mat);
-            out.emplace("f_mean", std::move(f_mean_mat));
-            out.emplace("prob",   std::move(prob_mat));
-            out.emplace("y_rep",  std::move(yrep_mat));
-            return out;
-        }
-
-        // ---- Reconstruct per-row Eigen vectors from vectorised X ----------
-        // x_flat is column-major N_new x p: X_new(i,j) = x_flat[i + j*N_new].
-        std::vector<Eigen::VectorXd> X_new_rows(N_new);
-        for (std::size_t i = 0; i < N_new; ++i) {
-            Eigen::VectorXd row(p_);
-            for (std::size_t j = 0; j < p_; ++j)
-                row[j] = x_flat[i + j * N_new];
-            X_new_rows[i] = row;
-        }
-
-        if (use_history) {
-            // new-X + history: per-draw GP classification at X_new using
-            // (amp_d, ell_d, f_d) from history. amplitude and lengthscale are
-            // sub-outputs of the joint block, keyed by sub-param name.
-            AI4BayesCode::history_map hist = get_history();   // adds derived f
-            const arma::mat& amp_hist = hist.at("amplitude");
-            const arma::mat& ell_hist = hist.at("lengthscale");
-            const arma::mat& f_hist   = hist.at("f");
-            const std::size_t n_draws = amp_hist.n_rows;
-            auto* cf_mut = const_cast<libgp::CovSEiso*>(cf_.get());
-
-            arma::mat f_mean_mat(n_draws, N_new);
-            arma::mat f_sd_mat  (n_draws, N_new);
-            arma::mat f_star_mat(n_draws, N_new);
-            arma::mat prob_mat  (n_draws, N_new);
-            arma::mat yrep_mat  (n_draws, N_new);
-            std::normal_distribution<double> nd(0.0, 1.0);
-            std::uniform_real_distribution<double> ud(0.0, 1.0);
-
-            for (std::size_t d = 0; d < n_draws; ++d) {
-                const double amp_d = amp_hist(d, 0);
-                const double ell_d = ell_hist(d, 0);
-                Eigen::VectorXd hyper(2);
-                hyper[0] = std::log(std::max(ell_d, 1e-10));
-                hyper[1] = std::log(std::max(amp_d, 1e-10));
-                cf_mut->set_loghyper(hyper);
-
-                arma::mat K_train_d(N_, N_);
-                for (std::size_t i = 0; i < N_; ++i) {
-                    for (std::size_t j = i; j < N_; ++j) {
-                        double k = cf_mut->get(X_rows_[i], X_rows_[j]);
-                        K_train_d(i, j) = k;
-                        K_train_d(j, i) = k;
-                    }
-                }
-                // Same MULTIPLICATIVE jitter as the log-density, so the
-                // K this conditions on is the one f was drawn under.
-                K_train_d.diag() += amp_d * amp_d * GP_REL_JITTER;
-                arma::mat L_d;
-                arma::chol(L_d, K_train_d, "lower");
-
-                arma::mat K_star_X(N_new, N_);
-                arma::mat K_star_star(N_new, N_new);
-                for (std::size_t i = 0; i < N_new; ++i) {
-                    for (std::size_t j = 0; j < N_; ++j)
-                        K_star_X(i, j) = cf_mut->get(X_new_rows[i], X_rows_[j]);
-                    K_star_star(i, i) = cf_mut->get(X_new_rows[i], X_new_rows[i]);
-                    for (std::size_t j = i + 1; j < N_new; ++j) {
-                        double k = cf_mut->get(X_new_rows[i], X_new_rows[j]);
-                        K_star_star(i, j) = k;
-                        K_star_star(j, i) = k;
-                    }
-                }
-
-                arma::vec f_d = f_hist.row(d).t();
-                arma::vec alpha = arma::solve(arma::trimatu(L_d.t()),
-                                    arma::solve(arma::trimatl(L_d), f_d));
-                arma::vec mu_star = K_star_X * alpha;
-                arma::mat V = arma::solve(arma::trimatl(L_d), K_star_X.t());
-                arma::mat Sigma_star = K_star_star - V.t() * V;
-                for (std::size_t i = 0; i < N_new; ++i)
-                    f_sd_mat(d, i) = std::sqrt(std::max(Sigma_star(i, i), 0.0));
-                Sigma_star.diag() += 1e-8;
-
-                arma::mat L_star;
-                arma::vec f_star(N_new);
-                if (arma::chol(L_star, Sigma_star, "lower")) {
-                    arma::vec z(N_new);
-                    for (std::size_t i = 0; i < N_new; ++i) z[i] = nd(predict_rng_);
-                    f_star = mu_star + L_star * z;
-                } else {
-                    for (std::size_t i = 0; i < N_new; ++i) {
-                        const double sd = std::sqrt(std::max(Sigma_star(i, i), 0.0));
-                        f_star[i] = mu_star[i] + sd * nd(predict_rng_);
-                    }
-                }
-                for (std::size_t i = 0; i < N_new; ++i) {
-                    f_mean_mat(d, i) = mu_star[i];
-                    f_star_mat(d, i) = f_star[i];
-                    const double p_di = stable_sigmoid(f_star[i]);
-                    prob_mat(d, i) = p_di;
-                    yrep_mat(d, i) = (ud(predict_rng_) < p_di) ? 1.0 : 0.0;
-                }
-            }
-            out.emplace("f_mean", std::move(f_mean_mat));
-            out.emplace("f_sd",   std::move(f_sd_mat));
-            out.emplace("f_star", std::move(f_star_mat));
-            out.emplace("prob",   std::move(prob_mat));
-            out.emplace("y_rep",  std::move(yrep_mat));
-            return out;
-        }
-
-        // ---- new-X + stateful (current draw) ------------------------------
-        const arma::vec& f_cur  = impl_->data().get("f");
-        const arma::vec& L_flat = impl_->data().get("L_chol");
-        arma::mat L(const_cast<double*>(L_flat.memptr()), N_, N_,
-                     /*copy_aux_mem=*/false, /*strict=*/true);
-
-        // Configure libgp cf with current hyperparams
-        const double amp = impl_->data().get("amplitude")[0];
-        const double ell = impl_->data().get("lengthscale")[0];
-        Eigen::VectorXd hyper(2);
-        hyper[0] = std::log(std::max(ell, 1e-10));
-        hyper[1] = std::log(std::max(amp, 1e-10));
-        auto* cf_mut = const_cast<libgp::CovSEiso*>(cf_.get());
-        cf_mut->set_loghyper(hyper);
-
-        // Build K_star_X (N_new x N_) and K_star_star
-        arma::mat K_star_X(N_new, N_);
-        arma::mat K_star_star(N_new, N_new);
-        for (std::size_t i = 0; i < N_new; ++i) {
-            for (std::size_t j = 0; j < N_; ++j) {
-                K_star_X(i, j) = cf_mut->get(X_new_rows[i], X_rows_[j]);
-            }
-            K_star_star(i, i) = cf_mut->get(X_new_rows[i], X_new_rows[i]);
-            for (std::size_t j = i + 1; j < N_new; ++j) {
-                double k = cf_mut->get(X_new_rows[i], X_new_rows[j]);
-                K_star_star(i, j) = k;
-                K_star_star(j, i) = k;
+            block_context replaced;
+            replaced["X"]           = x_flat;
+            replaced["amplitude"]   = arma::vec{amp_m(d, 0)};
+            replaced["lengthscale"] = arma::vec{ell_m(d, 0)};
+            replaced["f"]           = f_d;
+            replaced["f_mean"]      = f_mean;
+            replaced["f_sd"]        = f_sd;
+            replaced["f_star"]      = f_star;
+            block_context row = impl_->predict_at(replaced, predict_rng_);   // prob, y_rep
+            // impl_->predict_at returns no key of `replaced`.
+            row["f_mean"] = f_mean;
+            row["f_sd"]   = f_sd;
+            row["f_star"] = f_star;
+            for (const auto& kv : row) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_rows, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-
-        // mu_star = K_star_X @ (L L^T)^{-1} @ f_cur
-        arma::vec alpha = arma::solve(arma::trimatu(L.t()),
-                            arma::solve(arma::trimatl(L), f_cur));
-        arma::vec mu_star = K_star_X * alpha;
-
-        // Sigma_star = K_star_star - K_star_X @ (L L^T)^{-1} @ K_star_X^T
-        arma::mat V = arma::solve(arma::trimatl(L), K_star_X.t());
-        arma::mat Sigma_star = K_star_star - V.t() * V;
-
-        arma::vec f_star_sd(N_new);
-        for (std::size_t i = 0; i < N_new; ++i)
-            f_star_sd[i] = std::sqrt(std::max(Sigma_star(i, i), 0.0));
-
-        // Sample f_star ~ N(mu_star, Sigma_star) via Cholesky with jitter.
-        arma::mat Sigma_star_reg = Sigma_star;
-        Sigma_star_reg.diag() += 1e-8;
-        arma::mat L_star;
-        bool chol_ok = arma::chol(L_star, Sigma_star_reg, "lower");
-        arma::vec f_star(N_new);
-        std::normal_distribution<double> nd(0.0, 1.0);
-        if (chol_ok) {
-            arma::vec z(N_new);
-            for (std::size_t i = 0; i < N_new; ++i) z[i] = nd(predict_rng_);
-            f_star = mu_star + L_star * z;
-        } else {
-            for (std::size_t i = 0; i < N_new; ++i)
-                f_star[i] = mu_star[i] + f_star_sd[i] * nd(predict_rng_);
-        }
-
-        // prob_star = sigmoid(f_star); y_rep ~ Bern(prob_star)
-        std::uniform_real_distribution<double> ud(0.0, 1.0);
-        arma::vec prob_star(N_new), y_rep(N_new);
-        for (std::size_t i = 0; i < N_new; ++i) {
-            prob_star[i] = stable_sigmoid(f_star[i]);
-            y_rep[i]     = (ud(predict_rng_) < prob_star[i]) ? 1.0 : 0.0;
-        }
-
-        // Pack each output as a 1-row matrix (single predict at current draw).
-        arma::mat f_mean_mat (1, N_new);
-        arma::mat f_sd_mat   (1, N_new);
-        arma::mat f_star_mat (1, N_new);
-        arma::mat prob_mat   (1, N_new);
-        arma::mat yrep_mat   (1, N_new);
-        for (std::size_t i = 0; i < N_new; ++i) {
-            f_mean_mat (0, i) = mu_star[i];
-            f_sd_mat   (0, i) = f_star_sd[i];
-            f_star_mat (0, i) = f_star[i];
-            prob_mat   (0, i) = prob_star[i];
-            yrep_mat   (0, i) = y_rep[i];
-        }
-        out.emplace("f_mean", std::move(f_mean_mat));
-        out.emplace("f_sd",   std::move(f_sd_mat));
-        out.emplace("f_star", std::move(f_star_mat));
-        out.emplace("prob",   std::move(prob_mat));
-        out.emplace("y_rep",  std::move(yrep_mat));
         return out;
     }
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -1096,6 +994,79 @@ private:
         return amp * L_R;
     }
 
+    /// The latent at the rows X_new of a new design given the latent f at the
+    /// training X, for (amp, ell): mean mu = K_*X K^-1 f, marginal sds
+    /// f_sd = sqrt(diag(S)) and one joint draw f_star from N(mu, S + 1e-8 I),
+    /// S = K_** - K_*X K^-1 K_X* (marginal draws when S + 1e-8 I has no
+    /// Cholesky factor), with N_new standard normals nd(predict_rng_).
+    /// K = libgp K(X, X) + amp^2 GP_REL_JITTER I, the covariance f was drawn
+    /// under; its Cholesky factor is the shared L_chol when current_L
+    /// (amp, ell are the current values), else it is factorised here.
+    void latent_at_(double amp, double ell, const arma::vec& f,
+                    const std::vector<Eigen::VectorXd>& X_new_rows,
+                    bool current_L, std::normal_distribution<double>& nd,
+                    arma::vec& mu, arma::vec& f_sd, arma::vec& f_star) const {
+        const std::size_t N_new = X_new_rows.size();
+        auto* cf_mut = const_cast<libgp::CovSEiso*>(cf_.get());
+        Eigen::VectorXd hyper(2);
+        hyper[0] = std::log(std::max(ell, 1e-10));
+        hyper[1] = std::log(std::max(amp, 1e-10));
+        cf_mut->set_loghyper(hyper);
+
+        arma::mat L;
+        if (current_L) {
+            L = arma::reshape(impl_->data().get("L_chol"), N_, N_);
+        } else {
+            arma::mat K_train(N_, N_);
+            for (std::size_t i = 0; i < N_; ++i) {
+                for (std::size_t j = i; j < N_; ++j) {
+                    const double k = cf_mut->get(X_rows_[i], X_rows_[j]);
+                    K_train(i, j) = k;
+                    K_train(j, i) = k;
+                }
+            }
+            // Same MULTIPLICATIVE jitter as the log-density, so the K this
+            // conditions on is the one f was drawn under.
+            K_train.diag() += amp * amp * GP_REL_JITTER;
+            arma::chol(L, K_train, "lower");
+        }
+
+        arma::mat K_star_X(N_new, N_);
+        arma::mat K_star_star(N_new, N_new);
+        for (std::size_t i = 0; i < N_new; ++i) {
+            for (std::size_t j = 0; j < N_; ++j)
+                K_star_X(i, j) = cf_mut->get(X_new_rows[i], X_rows_[j]);
+            K_star_star(i, i) = cf_mut->get(X_new_rows[i], X_new_rows[i]);
+            for (std::size_t j = i + 1; j < N_new; ++j) {
+                const double k = cf_mut->get(X_new_rows[i], X_new_rows[j]);
+                K_star_star(i, j) = k;
+                K_star_star(j, i) = k;
+            }
+        }
+
+        // mu = K_star_X (L L')^-1 f;  S = K_star_star - K_star_X (L L')^-1 K_star_X'
+        const arma::vec alpha = arma::solve(arma::trimatu(L.t()),
+                                  arma::solve(arma::trimatl(L), f));
+        mu = K_star_X * alpha;
+        const arma::mat V = arma::solve(arma::trimatl(L), K_star_X.t());
+        arma::mat Sigma_star = K_star_star - V.t() * V;
+        f_sd.set_size(N_new);
+        for (std::size_t i = 0; i < N_new; ++i)
+            f_sd[i] = std::sqrt(std::max(Sigma_star(i, i), 0.0));
+
+        Sigma_star.diag() += 1e-8;
+        arma::mat L_star;
+        f_star.set_size(N_new);
+        if (arma::chol(L_star, Sigma_star, "lower")) {
+            arma::vec z(N_new);
+            for (std::size_t i = 0; i < N_new; ++i) z[i] = nd(predict_rng_);
+            f_star = mu + L_star * z;
+        } else {
+            for (std::size_t i = 0; i < N_new; ++i)
+                f_star[i] = mu[i] + f_sd[i] * nd(predict_rng_);
+        }
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_;
@@ -1121,12 +1092,27 @@ RCPP_MODULE(GPClassification_module) {
             "Inputs: X (N x p), y in {0,1} length N, rng_seed, keep_history.")
         .method("step", (void (GPClassification::*)())    &GPClassification::step, "Run one sweep.")
         .method("step", (void (GPClassification::*)(int)) &GPClassification::step, "Run n sweeps.")
-        .method("get_current",  &GPClassification::get_current)
-        .method("set_current",  &GPClassification::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(GPClassification)
+        .method("set_current",  &GPClassification::set_current,
+                "set_current(params): any subset of these keys, in any order. "
+                "Parameters: amplitude, lengthscale (length 1 each, finite and "
+                "positive) and the whitened latent z (length N, finite). "
+                "Read-only: f, accepted and ignored (f = L z is recomputed "
+                "from z, amplitude, lengthscale and X; to set the latent, pass "
+                "z = L^-1 f). DATA: X, the N x p design (an R matrix, or "
+                "flattened column-major), and y, the 0/1 response (length N). "
+                "N is fixed at construction (z has N entries): a length other "
+                "than N raises; construct a new model to change N or p. The "
+                "prior scale ell_prior_scale keeps its construction value. No "
+                "STRUCTURE arguments. Any other key is ignored with one "
+                "warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GPClassification::*)(Rcpp::List) const)
                     &GPClassification::predict_at_r,
-                "Predict at new_data. Unchanged.")
+                "predict_at(new_data): new_data = list(X = <N_new x p>), or "
+                "list() for the training X; any other key is ignored with one "
+                "warning. Returns f_mean, f_sd, f_star, prob and y_rep; one row "
+                "per stored draw with keep_history = TRUE, one row otherwise.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GPClassification::*)(Rcpp::List, bool) const)
                     &GPClassification::predict_at_r,
@@ -1151,7 +1137,7 @@ PYBIND11_MODULE(GPClassification, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (GPClassification::*)())    &GPClassification::step, "Run one sweep.")
         .def("step", (void (GPClassification::*)(int)) &GPClassification::step,  pybind11::arg("n_steps"))
-        .def("get_current",  &GPClassification::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GPClassification)
         .def("set_current",  &GPClassification::set_current, pybind11::arg("params"))
         .def("predict_at",
              &GPClassification::predict_at_py,
@@ -1159,10 +1145,7 @@ PYBIND11_MODULE(GPClassification, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",      &GPClassification::get_dag)
         .def("get_history",  &GPClassification::get_history)
-        .def("readapt_NUTS", (void (GPClassification::*)(int, bool, int, double)) &GPClassification::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(GPClassification)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GPClassification);
 }
 #endif
@@ -1203,8 +1186,9 @@ PYBIND11_MODULE(GPClassification, m) {
 //  up reports a posterior SD of ZERO and would otherwise sail through a
 //  "posterior is tighter than the prior" test. The lower edge rejects that.
 //
-//  State is read via the FULL contract get_current() (keys: f, amplitude,
-//  lengthscale), matching the dual-module get_current() implementation.
+//  The demo takes the state from get_current() (keys amplitude,
+//  lengthscale, z, f; it uses f, amplitude and lengthscale), matching the
+//  dual-module get_current() implementation.
 //==============================================================================
 #if !defined(AI4BAYESCODE_RCPP_MODULE) && !defined(AI4BAYESCODE_PYBIND_MODULE)
 #include <cstdio>
@@ -1212,8 +1196,8 @@ int main() {
     const std::size_t N = 120;
 
     std::mt19937_64 sim_rng(20260621ULL);
-    std::uniform_real_distribution<double> xdist(-3.0, 3.0);
-    std::uniform_real_distribution<double> udist(0.0, 1.0);
+    std::uniform_real_distribution<double> xdist(-3.0, 3.0);  // U(-3, 3); E[X] = 0
+    std::uniform_real_distribution<double> udist(0.0, 1.0);   // U(0, 1); E[X] = 0.5
 
     // Stable sigmoid for the simulation side.
     auto sig = [](double z) {

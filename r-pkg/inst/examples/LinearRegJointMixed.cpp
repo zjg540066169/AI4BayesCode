@@ -33,39 +33,39 @@
 //   set.seed(2026)
 //   N <- 300L; p <- 3L                                  # N >> p: well-identified
 //   alpha <- 1.5; beta <- c(2.0, -1.0, 0.5); sigma <- 0.8
-//   X <- matrix(rnorm(N * p), N, p)                     # iid N(0,1) design
-//   y <- as.numeric(alpha + X %*% beta + rnorm(N, 0, sigma))
-//   X_test <- matrix(rnorm(5 * p), 5, p)  # 5 held-out rows
+//   X <- matrix(rnorm(N * p), N, p)                     # iid N(mean 0, SD 1) design; E = 0
+//   y <- as.numeric(alpha + X %*% beta + rnorm(N, 0, sigma))   # noise N(mean 0, SD sigma); E[y] = alpha + X beta
+//   X_test <- matrix(rnorm(5 * p), 5, p)  # 5 held-out rows, iid N(mean 0, SD 1); E = 0
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(LinearRegJointMixed, y, X, seed, TRUE),
+//       function(seed) new(LinearRegJointMixed, y, X, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, list(X = X_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                               # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(LinearRegJointMixed, y, X, 7L, TRUE)       # ctor: y, X, seed, keep_history
+//   m <- new(LinearRegJointMixed, y, X, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())                 # -> alpha, beta(p), sigma
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   rng = np.random.default_rng(2026)
 //   N, p = 300, 3                                       # N >> p: well-identified
 //   alpha, beta, sigma = 1.5, np.array([2.0, -1.0, 0.5]), 0.8
-//   X = rng.standard_normal((N, p))                     # iid N(0,1) design
-//   y = alpha + X @ beta + rng.standard_normal(N) * sigma
-//   X_test = rng.standard_normal((5, p))  # 5 held-out rows
+//   X = rng.standard_normal((N, p))                     # iid N(mean 0, SD 1) design; E = 0
+//   y = alpha + X @ beta + rng.standard_normal(N) * sigma   # noise N(mean 0, SD sigma); E[y] = alpha + X beta
+//   X_test = rng.standard_normal((5, p))  # 5 held-out rows, iid N(mean 0, SD 1); E = 0
 //   Mod = AI4BayesCode.example("LinearRegJointMixed")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.LinearRegJointMixed(y, X, seed, True),
+//       lambda seed: Mod.LinearRegJointMixed(y, X, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, {"X": X_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.LinearRegJointMixed(y, X, 7, True)          # ctor: y, X, seed, keep_history
+//   m = Mod.LinearRegJointMixed(y, X, rng_seed=7, keep_history=True)
 //   m.step(2500); print(m.get_current())
 // @example:end
 
@@ -132,8 +132,9 @@ double joint_log_density(const arma::vec& cat_nat,
     const std::size_t N = static_cast<std::size_t>(y.n_elem);
     const std::size_t p = static_cast<std::size_t>(ctx.at("p")[0]);
 
-    if (cat_nat.n_elem != 1 + p + 1) {
-        return -std::numeric_limits<double>::infinity();
+    if (cat_nat.n_elem != 1 + p + 1) {   // dimension assert (validator #11.6)
+        ai4b::stop("LinearRegJointMixed joint log-density: theta_cat has length %d, "
+                   "expected 1 + p + 1 = %d", (int)cat_nat.n_elem, (int)(1 + p + 1));
     }
     const double alpha = cat_nat[0];
     auto beta          = cat_nat.subvec(1, 1 + p - 1);
@@ -229,7 +230,9 @@ public:
     {
         const std::size_t N = y.n_elem;
         const std::size_t p = X.n_cols;
-        if (X.n_rows != N) throw std::runtime_error("X rows must equal length(y)");
+        if (X.n_rows != N)
+            ai4b::stop("LinearRegJointMixed: X has %d rows and y has length %d; "
+                       "they must be equal", (int)X.n_rows, (int)N);
 
         impl_->data().set("y", y);
         impl_->data().set("X", arma::vectorise(X));
@@ -270,6 +273,8 @@ public:
                 return mu;
             });
         impl_->data().declare_invalidates("abs_joint", {"mu"});
+        // set_current recomputes mu after every write of alpha, beta or X.
+        impl_->data().declare_refreshed_after_set_current({"mu"});
 
         // Predict DAG (full generative chain):
         //   X,alpha,beta -> mu ;  mu,sigma -> y_rep
@@ -285,7 +290,7 @@ public:
                std::mt19937_64& rng) {
                 const arma::vec& mu        = d.get("mu");
                 const double     sigma_cur = d.get("sigma")[0];
-                std::normal_distribution<double> norm(0.0, 1.0);
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(mu.n_elem);
                 for (std::size_t i = 0; i < mu.n_elem; ++i)
                     y_rep[i] = mu[i] + sigma_cur * norm(rng);
@@ -328,6 +333,7 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
+        check_same_N_("LinearRegJointMixed::step");   // before any sweep
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -339,69 +345,72 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA keys under their constructor names,
+    /// in set_current's encoding: y (length N) and X (N x p, flattened
+    /// column-major).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["y"] = impl_->data().get("y");
+            out["X"] = impl_->data().get("X");
+        }
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
-        auto& joint_blk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("LinearRegJointMixed::set_current", params,
+            {"alpha", "beta", "sigma",   // parameters
+             "y", "X"});                 // DATA, constructor names
+        const auto end  = params.end();
+        const auto it_a = params.find("alpha"), it_b = params.find("beta"),
+                   it_s = params.find("sigma"), it_X = params.find("X"),
+                   it_y = params.find("y");
 
-        auto it_a = params.find("alpha");
-        auto it_b = params.find("beta");
-        auto it_s = params.find("sigma");
-        auto it_X = params.find("X");
-        auto it_y = params.find("y");
-
-        // X and y are checked before anything is written, so a call that
-        // throws leaves the state unchanged.
+        // 2. Validate every key; nothing is written before this block ends,
+        //    so a call that raises leaves the state unchanged.
         std::size_t N_new = N_;
-        if (it_X != params.end()) {
-            const arma::vec& X_new = it_X->second;
-            if (X_new.n_elem == 0 || X_new.n_elem % p_ != 0)
-                throw std::runtime_error("set_current: X length " +
-                    std::to_string(X_new.n_elem) +
-                    " is not a positive multiple of p = " +
-                    std::to_string(p_));
-            N_new = X_new.n_elem / p_;
-            if (it_y != params.end() && it_y->second.n_elem != N_new)
-                throw std::runtime_error("set_current: X implies N=" +
-                    std::to_string(N_new) + " but y has length " +
-                    std::to_string(it_y->second.n_elem));
+        if (it_X != end) {
+            if (it_X->second.n_elem == 0 || it_X->second.n_elem % p_ != 0)
+                ai4b::stop("LinearRegJointMixed::set_current: X has %d elements, not a "
+                           "positive multiple of p = %d; construct a new model to change p",
+                           (int)it_X->second.n_elem, (int)p_);
+            N_new = it_X->second.n_elem / p_;
         }
-        if (it_y != params.end() && it_y->second.n_elem != N_new)
-            throw std::runtime_error("set_current: y length " +
-                std::to_string(it_y->second.n_elem) +
-                " != current N = " + std::to_string(N_new));
+        if (it_y != end && it_y->second.n_elem != N_new)
+            ai4b::stop("LinearRegJointMixed::set_current: y has length %d, expected "
+                       "N = %d, the row count of %s", (int)it_y->second.n_elem,
+                       (int)N_new, it_X != end ? "the X of this call" : "the current X");
+        if (it_a != end && it_a->second.n_elem != 1)
+            ai4b::stop("LinearRegJointMixed::set_current: alpha has length %d, expected 1",
+                       (int)it_a->second.n_elem);
+        if (it_b != end && it_b->second.n_elem != p_)
+            ai4b::stop("LinearRegJointMixed::set_current: beta has length %d, expected p = %d",
+                       (int)it_b->second.n_elem, (int)p_);
+        if (it_s != end && it_s->second.n_elem != 1)
+            ai4b::stop("LinearRegJointMixed::set_current: sigma has length %d, expected 1",
+                       (int)it_s->second.n_elem);
+        if (it_s != end && !(it_s->second[0] > 0.0))
+            ai4b::stop("LinearRegJointMixed::set_current: sigma must be strictly "
+                       "positive; received %g", it_s->second[0]);
 
-        if (it_a != params.end() || it_b != params.end() || it_s != params.end()) {
-            arma::vec alpha_cur = impl_->data().get("alpha");
-            arma::vec beta_cur  = impl_->data().get("beta");
-            arma::vec sigma_cur = impl_->data().get("sigma");
-            if (it_a != params.end()) {
-                if (it_a->second.n_elem < 1)
-                    throw std::runtime_error("set_current: alpha must have length 1");
-                alpha_cur[0] = it_a->second[0];
-            }
-            if (it_b != params.end()) {
-                const arma::vec& beta_new = it_b->second;
-                if (beta_new.n_elem != p_)
-                    throw std::runtime_error("set_current: beta length must equal p");
-                beta_cur = beta_new;
-            }
-            if (it_s != params.end()) {
-                if (it_s->second.n_elem < 1)
-                    throw std::runtime_error("set_current: sigma must have length 1");
-                const double sg = it_s->second[0];
-                if (!(sg > 0.0)) throw std::runtime_error("sigma must be > 0");
-                sigma_cur[0] = sg;
-            }
+        // 3. Write every copy step() uses: the joint block (concatenated
+        //    natural-scale vector, the offset map of joint_log_density) and
+        //    the shared keys.
+        if (it_a != end || it_b != end || it_s != end) {
             arma::vec cat(1 + p_ + 1);
-            cat[0] = alpha_cur[0];
-            for (std::size_t k = 0; k < p_; ++k) cat[1 + k] = beta_cur[k];
-            cat[1 + p_] = sigma_cur[0];
-            joint_blk.set_current(cat);
-            impl_->data().set("alpha", alpha_cur);
-            impl_->data().set("beta",  beta_cur);
-            impl_->data().set("sigma", sigma_cur);
+            cat[0]            = (it_a != end ? it_a->second : impl_->data().get("alpha"))[0];
+            cat.subvec(1, p_) = (it_b != end ? it_b->second : impl_->data().get("beta"));
+            cat[1 + p_]       = (it_s != end ? it_s->second : impl_->data().get("sigma"))[0];
+            auto& jb = dynamic_cast<joint_nuts_block&>(impl_->child(0));
+            jb.set_current(cat);
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : jb.current_named_outputs()) impl_->data().set(kv.first, kv.second);
         }
-        // Dynamic-N canonical pattern (codegen_cpp.md Sec.7a).
-        if (it_X != params.end()) {
+        // Dynamic N (codegen_cpp.md Sec.7a): X may be written alone with a new
+        // N, and y afterwards with that N; step() raises while they differ.
+        if (it_X != end) {
             impl_->data().set("X", it_X->second);
             if (N_new != N_) {
                 impl_->data().set("y_rep",
@@ -412,14 +421,14 @@ public:
                 // calls impl_->clear_history() and then clear_extra_history_().
                 if (keep_history_)
                     clear_history();
+                N_ = N_new;
             }
-            N_ = N_new;
         }
-        if (it_y != params.end()) {
-            impl_->data().set("y", it_y->second);
-        }
-        // "mu" = alpha + X beta of the loaded state (predict_at({}) uses it).
-        if (it_a != params.end() || it_b != params.end() || it_X != params.end())
+        if (it_y != end) impl_->data().set("y", it_y->second);
+
+        // 4. "mu" = alpha + X beta of the loaded state (declared refreshed
+        //    after set_current; predict_at({}) uses it).
+        if (it_a != end || it_b != end || it_X != end)
             impl_->data().refresh_derived_for("abs_joint");
     }
 
@@ -438,70 +447,50 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-        // A key that is not a declared data input is ignored, with a warning
-        // that names it and the declared data inputs (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("LinearRegJointMixed::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs());
+        // A key that is not a declared data input (X) is ignored, with one
+        // warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("LinearRegJointMixed::predict_at", new_data, inputs);
 
-        // Parse optional X input once.
-        bool has_X = false;
-        arma::vec x_flat;
-        auto it_X = new_data.find("X");
-        if (it_X != new_data.end()) {
-            x_flat = it_X->second;
-            if (x_flat.n_elem % p_ != 0)
-                throw std::runtime_error(
-                    "predict_at: X must be vectorised N_test*p (column-major)");
-            has_X = true;
-        }
+        // Data inputs: the supplied value, else the training value. X is
+        // installed also when not supplied, so the predict DAG recomputes
+        // mu = alpha + X beta and returns it with y_rep.
+        block_context data_in;
+        data_in["X"] = impl_->data().get("X");
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        if (data_in["X"].n_elem == 0 || data_in["X"].n_elem % p_ != 0)
+            ai4b::stop("LinearRegJointMixed::predict_at: X has %d elements, not a positive "
+                       "multiple of p = %d (X is N_new x p, flattened column-major)",
+                       (int)data_in["X"].n_elem, (int)p_);
 
         AI4BayesCode::history_map out;
-
-        if (!use_history) {
-            // X is installed also when not supplied (the training X), so the
-            // predict DAG recomputes mu = alpha + X beta and returns it with
-            // y_rep.
-            block_context replaced;
-            replaced["X"] = has_X ? x_flat : impl_->data().get("X");
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+        if (!use_history) {                            // one row, current state
+            block_context replaced = data_in;
+            for (const char* k : {"alpha", "beta", "sigma"})   // the keys of the history loop
+                replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
         // History mode: alpha / beta / sigma are sub-outputs of the
-        // "abs_joint" joint_nuts_block -- NOT block names. Use
-        // manual-compute pattern (cf. SpikeSlabRJMCMC.cpp).
-        AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& alpha_hist = hist.at("alpha");  // n_draws x 1
-        const arma::mat& beta_hist  = hist.at("beta");   // n_draws x p
-        const arma::mat& sigma_hist = hist.at("sigma");  // n_draws x 1
-        const std::size_t n_draws   = alpha_hist.n_rows;
-
-        const arma::vec& X_use = has_X ? x_flat : impl_->data().get("X");
-        const std::size_t N_pred = X_use.n_elem / p_;
-
-        // mu = alpha + X beta (a node of the predict DAG) and y_rep, row d
-        // from draw d.
-        arma::mat mu_mat(n_draws, N_pred), yrep_mat(n_draws, N_pred);
-        std::normal_distribution<double> norm01(0.0, 1.0);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double alpha_d = alpha_hist(d, 0);
-            const double sigma_d = sigma_hist(d, 0);
-            for (std::size_t i = 0; i < N_pred; ++i) {
-                double xb = 0.0;
-                for (std::size_t j = 0; j < p_; ++j)
-                    xb += X_use[i + j * N_pred] * beta_hist(d, j);
-                mu_mat(d, i)   = alpha_d + xb;
-                yrep_mat(d, i) = alpha_d + xb + sigma_d * norm01(predict_rng_);
+        // "abs_joint" joint_nuts_block and sources of the predict DAG; draw d
+        // is installed in `replaced`, and impl_->predict_at computes row d of
+        // mu and y_rep.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::uword n_draws = hist.at("sigma").n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {    // one row per retained draw
+            block_context replaced = data_in;
+            for (const char* k : {"alpha", "beta", "sigma"})   // every sampled key a refresher uses
+                replaced[k] = hist.at(k).row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-        out.emplace("mu",    std::move(mu_mat));
-        out.emplace("y_rep", std::move(yrep_mat));
         return out;
     }
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -540,6 +529,9 @@ public:
         if (n < 0) {
             ai4b::stop("readapt_NUTS: n must be non-negative");
         }
+        // The re-adaptation evaluates joint_log_density, which indexes X
+        // with the length of y: the same check as step().
+        check_same_N_("LinearRegJointMixed::readapt_NUTS");
         impl_->readapt_NUTS(static_cast<std::size_t>(n), reset, readapt_rng_,
                                 max_tree_depth < 0 ? std::size_t(0) : static_cast<std::size_t>(max_tree_depth),
                                 target_accept);
@@ -552,6 +544,17 @@ public:
     }
 
 private:
+    // X written alone with a new N leaves y at the old length until y is
+    // written with that N; joint_log_density indexes X with the length of y,
+    // so the two lengths must agree.
+    void check_same_N_(const char* where) const {
+        const std::size_t N_X = impl_->data().get("X").n_elem / p_;
+        const std::size_t N_y = impl_->data().get("y").n_elem;
+        if (N_X != N_y)
+            ai4b::stop("%s: X has %d rows and y has length %d; write the other key "
+                       "with the same N first", where, (int)N_X, (int)N_y);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_;
@@ -568,22 +571,35 @@ RCPP_MODULE(LinearRegJointMixed_module) {
             "Legacy constructor; keep_history defaults to FALSE.")
         .constructor<arma::vec, arma::mat, int, bool>(
             "Unified-class migration of LinearRegJointMixed. "
-            "Construct with y, X, seed, keep_history.")
+            "Construct with y, X, rng_seed, keep_history.")
         .method("step", (void (LinearRegJointMixed::*)())    &LinearRegJointMixed::step, "Run one sweep.")
         .method("step", (void (LinearRegJointMixed::*)(int)) &LinearRegJointMixed::step, "Run n sweeps.")
-        .method("get_current",  &LinearRegJointMixed::get_current)
-        .method("set_current",  &LinearRegJointMixed::set_current)
-        .method("get_history",  &LinearRegJointMixed::get_history)
+        AI4BAYESCODE_BIND_GET_CURRENT(LinearRegJointMixed)
+        .method("set_current",  &LinearRegJointMixed::set_current,
+                "set_current(params): any subset, in any order, of the parameter "
+                "keys alpha (length 1), beta (length p) and sigma (length 1, > 0), "
+                "and the DATA keys y (length N) and X (N x p, flattened "
+                "column-major). Dynamic N led by X: X may be written alone with a "
+                "new N (y_rep is resized and, with keep_history, the history is "
+                "cleared), then y with that N; step() and readapt_NUTS raise while "
+                "their N differ; p is fixed. No read-only keys and no STRUCTURE "
+                "arguments. Any other key is ignored with one warning; a call that "
+                "raises changes nothing.")
         .method("predict_at",
                 (AI4BayesCode::history_map (LinearRegJointMixed::*)(Rcpp::List) const)
                     &LinearRegJointMixed::predict_at_r,
-                "Predict at new_data. Unchanged.")
+                "predict_at(list(X = X_new)), X_new N_new x p (an R matrix "
+                "or flattened column-major): mu and y_rep, one row per stored "
+                "draw (keep_history = TRUE) or one row from the current draw; "
+                "list() uses the training X. A key other than X is ignored "
+                "with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (LinearRegJointMixed::*)(Rcpp::List, bool) const)
                     &LinearRegJointMixed::predict_at_r,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
                 "single-draw path without discarding the history.")
         .method("get_dag",      &LinearRegJointMixed::get_dag)
+        .method("get_history",  &LinearRegJointMixed::get_history)
         AI4BAYESCODE_BIND_READAPT_NUTS(LinearRegJointMixed)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(LinearRegJointMixed);
 }
@@ -603,18 +619,24 @@ PYBIND11_MODULE(LinearRegJointMixed, m) {
              "Migration of LinearRegJointMixed off the legacy mixed shim.")
         .def("step", (void (LinearRegJointMixed::*)())    &LinearRegJointMixed::step, "Run one sweep.")
         .def("step", (void (LinearRegJointMixed::*)(int)) &LinearRegJointMixed::step, pybind11::arg("n_steps"))
-        .def("get_current", &LinearRegJointMixed::get_current)
-        .def("set_current", &LinearRegJointMixed::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(LinearRegJointMixed)
+        .def("set_current", &LinearRegJointMixed::set_current, pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter "
+             "keys alpha (length 1), beta (length p) and sigma (length 1, > 0), "
+             "and the DATA keys y (length N) and X (N x p, flattened "
+             "column-major). Dynamic N led by X: X may be written alone with a "
+             "new N (y_rep is resized and, with keep_history, the history is "
+             "cleared), then y with that N; step() and readapt_NUTS raise while "
+             "their N differ; p is fixed. No read-only keys and no STRUCTURE "
+             "arguments. Any other key is ignored with one warning; a call that "
+             "raises changes nothing.")
         .def("predict_at",
              &LinearRegJointMixed::predict_at_py,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",     &LinearRegJointMixed::get_dag)
         .def("get_history", &LinearRegJointMixed::get_history)
-        .def("readapt_NUTS", (void (LinearRegJointMixed::*)(int, bool, int, double)) &LinearRegJointMixed::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(LinearRegJointMixed)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(LinearRegJointMixed);
 }
 #endif
@@ -638,8 +660,8 @@ int main() {
 
     // ---- Simulate data from the known truth ---------------------------------
     std::mt19937_64 sim_rng(123);
-    std::normal_distribution<double> xgen(0.0, 1.0);
-    std::normal_distribution<double> egen(0.0, sigma_true);
+    std::normal_distribution<double> xgen(0.0, 1.0);         // N(mean 0, SD 1), SD not variance; E[X] = 0
+    std::normal_distribution<double> egen(0.0, sigma_true);  // N(mean 0, SD sigma_true), SD not variance; E[X] = 0
 
     arma::mat X(N, p);
     for (std::size_t i = 0; i < N; ++i)

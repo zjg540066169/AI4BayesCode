@@ -32,33 +32,34 @@
 //   library(AI4BayesCode)
 //   ai4bayescode_example("GaussianLocationScale")
 //   set.seed(42); N <- 200
-//   y <- rnorm(N, mean = 3, sd = 2)                # DGP: true mu=3, sigma=2
+//   y <- rnorm(N, mean = 3, sd = 2)                # DGP: N(mean mu = 3, SD sigma = 2); E[y] = 3
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(GaussianLocationScale, y, seed, TRUE),
+//       function(seed) new(GaussianLocationScale, y, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(GaussianLocationScale, y, 7L, TRUE)   # (y, rng_seed, keep_history)
+//   m <- new(GaussianLocationScale, y, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())             # mu_hat ~ 3, sigma_hat ~ 2
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   rng = np.random.default_rng(42); N = 200
-//   y = rng.normal(3.0, 2.0, N)                    # DGP: true mu=3, sigma=2
+//   y = rng.normal(3.0, 2.0, N)                    # DGP: N(mean mu = 3, SD sigma = 2); E[y] = 3
 //   Mod = AI4BayesCode.example("GaussianLocationScale")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.GaussianLocationScale(y, seed, True),
+//       lambda seed: Mod.GaussianLocationScale(y, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.GaussianLocationScale(y, 7, True); m.step(2500); print(m.get_current())
+//   m = Mod.GaussianLocationScale(y, rng_seed=7, keep_history=True)
+//   m.step(2500); print(m.get_current())
 // @example:end
 // ============================================================================
 
@@ -122,6 +123,9 @@ namespace {
 double location_scale_joint_log_density(const arma::vec& theta_cat,
                                         const block_context& ctx,
                                         arma::vec* grad_nat) {
+    if (theta_cat.n_elem != 2)   // dimension assert (validator #11.6)
+        ai4b::stop("GaussianLocationScale joint log-density: theta_cat has length %d, "
+                   "expected 2 (mu, sigma)", (int)theta_cat.n_elem);
     const double mu    = theta_cat[0];
     const double sigma = theta_cat[1];
     const arma::vec& y = ctx.at("y");
@@ -174,6 +178,8 @@ public:
           impl_(std::make_unique<composite_block>("GaussianLocationScale")),
           keep_history_(keep_history)
     {
+        if (y.n_elem == 0)
+            ai4b::stop("GaussianLocationScale: y has length 0; expected at least 1 observation");
         const double mu_init    = arma::mean(y);
         const double sigma_init = std::max(arma::stddev(y), 1e-3);
 
@@ -192,14 +198,14 @@ public:
         impl_->data().declare_predict_edges("sigma", {"y_rep"});
         impl_->data().set("y_rep", arma::vec(y.n_elem, arma::fill::zeros));
 
-        const std::size_t N_obs = y.n_elem;
         impl_->data().register_stochastic_refresher(
             "y_rep",
-            [N_obs](const AI4BayesCode::shared_data_t& d,
-                    std::mt19937_64& rng) {
+            [](const AI4BayesCode::shared_data_t& d,
+               std::mt19937_64& rng) {
+                const std::size_t N_obs = d.get("y").n_elem;  // per call, never captured
                 const double mu = d.get("mu")[0];
                 const double s  = d.get("sigma")[0];
-                std::normal_distribution<double> norm(0.0, 1.0);
+                std::normal_distribution<double> norm(0.0, 1.0);  // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec y_rep(N_obs);
                 for (std::size_t i = 0; i < N_obs; ++i)
                     y_rep[i] = mu + s * norm(rng);
@@ -235,27 +241,60 @@ public:
         return out;
     }
 
-    void set_current(const AI4BayesCode::state_map& params) {
-        auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
-        arma::vec cat_new = jblk.current();    // [mu, sigma]
-        bool touched = false;
+    /// include_data = true adds the DATA key y (length N) under its
+    /// constructor name.
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) out["y"] = impl_->data().get("y");
+        return out;
+    }
 
-        auto it_mu = params.find("mu");
-        if (it_mu != params.end() && it_mu->second.n_elem < 1)
-            throw std::runtime_error("mu must have length 1");
-        if (it_mu != params.end()) { cat_new[0] = it_mu->second[0]; touched = true; }
-        auto it_sg = params.find("sigma");
-        if (it_sg != params.end()) {
-            if (it_sg->second.n_elem < 1)
-                throw std::runtime_error("sigma must have length 1");
-            const double sg = it_sg->second[0];
-            if (sg <= 0.0) throw std::runtime_error("sigma must be strictly positive");
-            cat_new[1] = sg; touched = true;
+    void set_current(const AI4BayesCode::state_map& params) {
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("GaussianLocationScale::set_current", params,
+            {"mu", "sigma",              // parameters
+             "y"});                      // DATA, constructor name
+        const auto end   = params.end();
+        const auto it_mu = params.find("mu"), it_sg = params.find("sigma"),
+                   it_y  = params.find("y");
+
+        // 2. Validate every key; nothing is written before this block ends,
+        //    so a call that raises leaves the state unchanged.
+        if (it_mu != end && it_mu->second.n_elem != 1)
+            ai4b::stop("GaussianLocationScale::set_current: mu has length %d, expected 1",
+                       (int)it_mu->second.n_elem);
+        if (it_sg != end && it_sg->second.n_elem != 1)
+            ai4b::stop("GaussianLocationScale::set_current: sigma has length %d, expected 1",
+                       (int)it_sg->second.n_elem);
+        if (it_sg != end && !(it_sg->second[0] > 0.0))
+            ai4b::stop("GaussianLocationScale::set_current: sigma must be strictly "
+                       "positive; received %g", it_sg->second[0]);
+        if (it_y != end && it_y->second.n_elem == 0)
+            ai4b::stop("GaussianLocationScale::set_current: y has length 0; expected at "
+                       "least 1 observation");
+
+        // 3. Write every copy step() uses: the joint block (natural-scale
+        //    [mu, sigma]) and the shared keys.
+        if (it_mu != end || it_sg != end) {
+            arma::vec cat_new(2);                  // [mu, sigma]
+            cat_new[0] = (it_mu != end ? it_mu->second : impl_->data().get("mu"))[0];
+            cat_new[1] = (it_sg != end ? it_sg->second : impl_->data().get("sigma"))[0];
+            auto& jb = dynamic_cast<joint_nuts_block&>(impl_->child(0));
+            jb.set_current(cat_new);
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : jb.current_named_outputs()) impl_->data().set(kv.first, kv.second);
         }
-        if (touched) {
-            jblk.set_current(cat_new);
-            impl_->data().set("mu",    arma::vec{cat_new[0]});
-            impl_->data().set("sigma", arma::vec{cat_new[1]});
+        // Dynamic N: y is the only per-observation DATA key, and
+        // location_scale_joint_log_density and the y_rep refresher compute N
+        // as its length. A new N resizes y_rep and discards the stored draws.
+        if (it_y != end) {
+            const bool new_N = it_y->second.n_elem != impl_->data().get("y").n_elem;
+            impl_->data().set("y", it_y->second);
+            if (new_N) {
+                impl_->data().set("y_rep", arma::vec(it_y->second.n_elem, arma::fill::zeros));
+                if (keep_history_) clear_history();    // the mixin's
+            }
         }
     }
 
@@ -272,43 +311,37 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        if (!new_data.empty()) {
-            throw std::runtime_error(
-                "GaussianLocationScale has no covariate inputs. "
-                "predict_at() takes an empty map/list.");
-        }
+        // The model declares no data input (no covariates): every key of
+        // new_data is ignored, with one warning that names it.
+        ai4b::warn_ignored_predict_keys("GaussianLocationScale::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
         AI4BayesCode::history_map out;
 
-        if (!use_history) {
+        if (!use_history) {                            // one row, current state
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            for (const char* k : {"mu", "sigma"})      // the keys of the history loop
+                replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: mu, sigma are sub-outputs of the joint block (not block
-        // names), so compute y_rep manually per draw (cf. IRT1PL_joint).
-        AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& mu_hist    = hist.at("mu");      // n_draws x 1
-        const arma::mat& sigma_hist = hist.at("sigma");   // n_draws x 1
-        const std::size_t n_draws = mu_hist.n_rows;
-        const std::size_t N = impl_->data().get("y").n_elem;
-
-        arma::mat yrep(n_draws, N);
-        std::normal_distribution<double> norm(0.0, 1.0);
-        for (std::size_t d = 0; d < n_draws; ++d) {
-            const double mu = mu_hist(d, 0);
-            const double s  = sigma_hist(d, 0);
-            for (std::size_t i = 0; i < N; ++i)
-                yrep(d, i) = mu + s * norm(predict_rng_);
+        // History mode: mu and sigma are sub-outputs of the joint block and
+        // sources of the predict DAG; draw d is installed in `replaced`, and
+        // the y_rep refresher draws row d.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::uword n_draws = hist.at("sigma").n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {    // one row per retained draw
+            block_context replaced;
+            for (const char* k : {"mu", "sigma"})      // every sampled key a refresher uses
+                replaced[k] = hist.at(k).row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
+            }
         }
-        out.emplace("y_rep", std::move(yrep));
         return out;
     }
 
@@ -351,12 +384,20 @@ RCPP_MODULE(GaussianLocationScale_module) {
             "keep_history (record every draw; default FALSE).")
         .method("step", (void (GaussianLocationScale::*)())    &GaussianLocationScale::step, "Run one sweep.")
         .method("step", (void (GaussianLocationScale::*)(int)) &GaussianLocationScale::step, "Run n sweeps.")
-        .method("get_current",  &GaussianLocationScale::get_current)
-        .method("set_current",  &GaussianLocationScale::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(GaussianLocationScale)
+        .method("set_current",  &GaussianLocationScale::set_current,
+                "set_current(params): any subset, in any order, of the parameter "
+                "keys mu (length 1) and sigma (length 1, > 0), and the DATA key y "
+                "(length N >= 1). Dynamic N: y may be written with a new length "
+                "(y_rep is resized and, with keep_history, the history is "
+                "cleared). No read-only keys and no STRUCTURE arguments. Any other "
+                "key is ignored with one warning; a call that raises changes "
+                "nothing.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GaussianLocationScale::*)(const AI4BayesCode::state_map&) const)
                     &GaussianLocationScale::predict_at,
-                "Predict at new_data. Unchanged.")
+                "Predict at new_data. The model has no data input: pass list(); "
+                "any key is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (GaussianLocationScale::*)(const AI4BayesCode::state_map&, bool) const)
                     &GaussianLocationScale::predict_at,
@@ -380,8 +421,15 @@ PYBIND11_MODULE(GaussianLocationScale, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (GaussianLocationScale::*)())    &GaussianLocationScale::step, "Run one sweep.")
         .def("step", (void (GaussianLocationScale::*)(int)) &GaussianLocationScale::step,  pybind11::arg("n_steps"))
-        .def("get_current",  &GaussianLocationScale::get_current)
-        .def("set_current",  &GaussianLocationScale::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(GaussianLocationScale)
+        .def("set_current",  &GaussianLocationScale::set_current, pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter "
+             "keys mu (length 1) and sigma (length 1, > 0), and the DATA key y "
+             "(length N >= 1). Dynamic N: y may be written with a new length "
+             "(y_rep is resized and, with keep_history, the history is "
+             "cleared). No read-only keys and no STRUCTURE arguments. Any other "
+             "key is ignored with one warning; a call that raises changes "
+             "nothing.")
         .def("predict_at",
              (AI4BayesCode::history_map (GaussianLocationScale::*)(const AI4BayesCode::state_map&, bool) const)
                  &GaussianLocationScale::predict_at,
@@ -389,10 +437,7 @@ PYBIND11_MODULE(GaussianLocationScale, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",      &GaussianLocationScale::get_dag)
         .def("get_history",  &GaussianLocationScale::get_history)
-        .def("readapt_NUTS", (void (GaussianLocationScale::*)(int, bool, int, double)) &GaussianLocationScale::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(GaussianLocationScale)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(GaussianLocationScale);
 }
 #endif
@@ -412,7 +457,7 @@ int main() {
     const double      sigma_true = 2.0;
 
     std::mt19937_64 sim_rng(42);
-    std::normal_distribution<double> gen(mu_true, sigma_true);
+    std::normal_distribution<double> gen(mu_true, sigma_true);  // N(mean mu_true, SD sigma_true), SD not variance; E[X] = mu_true
     arma::vec y(N);
     for (std::size_t i = 0; i < N; ++i) y[i] = gen(sim_rng);
 

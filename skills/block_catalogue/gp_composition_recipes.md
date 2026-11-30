@@ -48,15 +48,15 @@ independent GP priors: `f_mu ~ GP(0, K_mu)`, `f_sigma ~ GP(0, K_sigma)`.
 
 **Composition** (in `composite_block` `add_child` order):
 
-1. `joint_nuts_block({log_amp_mu [real], log_ell_mu [real],
+1. `joint_nuts_block({amp_mu [POSITIVE], ell_mu [POSITIVE],
    z_mu [N, real]})` -- the `K_mu` hyperparameters AND the whitened
    `f_mu` latent, together. Its density is
    `sum_i dnorm(y_i, f_mu_i, exp(f_sigma_i), log = TRUE)
    - 0.5 z_mu'z_mu + log p(amp_mu) + log p(ell_mu)`, with
    `f_mu = L_mu(amp_mu, ell_mu) z_mu` rebuilt INSIDE the density at the
-   proposed hyperparameters, and `f_sigma` read from context. Add the
-   `+ log_amp_mu + log_ell_mu` Jacobian for the REAL log-scale slices.
-2. `joint_nuts_block({log_amp_sigma, log_ell_sigma, z_sigma [N, real]})`
+   proposed hyperparameters, and `f_sigma` read from context. The block
+   adds the Jacobians of the POSITIVE slices.
+2. `joint_nuts_block({amp_sigma [POSITIVE], ell_sigma [POSITIVE], z_sigma [N, real]})`
    -- same structure for `K_sigma`; the same likelihood expression, now
    with `f_mu` read from context and `f_sigma = L_sigma z_sigma`
    proposed.
@@ -92,10 +92,9 @@ group-level hyperparameters share a hyperprior
 
 **Composition:**
 
-1. `joint_nuts_block({mu_h [real vector], Sigma_h_chol [real lower-triangular]})`
-   -- hyperprior parameters. Use a positive constraint on the
-   diagonal of `Sigma_h_chol` (REAL on log-scale, then back-
-   transform; or the POSITIVE slice of `joint_nuts_block`).
+1. `joint_nuts_block({mu_h [real vector], Sigma_h_chol [CHOLESKY_FACTOR_COV]})`
+   -- hyperprior parameters. The `CHOLESKY_FACTOR_COV` slice has an
+   exp-transformed (positive) diagonal; the block adds its log|J|.
 2. **Per group g**:
    `joint_nuts_block({log_amp_g [real], log_ell_g [real],
    z_g [N_g, real]})` reading `mu_h, Sigma_h_chol` from context --
@@ -107,7 +106,8 @@ group-level hyperparameters share a hyperprior
 3. **Per group g**: shared_data refresher publishing
    `f_g = L_g z_g` (and an `L_g` refresher feeding it) so downstream
    blocks and `y_rep` see the current latent.
-4. `nuts_block(log_sigma_obs)` (REAL) -- observation noise. Its
+4. `univariate_slice_sampling_block(sigma_obs)` with
+   `constraints::positive::wrap` -- observation noise. Its
    density DOES read `y` and the current `f_g`, so it is the one
    hyperparameter here that is written correctly by default.
 5. y_rep stochastic refresher.
@@ -132,12 +132,11 @@ sample -- `vec(F)` is integrated out and the model IS its own marginal.
 Follow `GPRegression.cpp`, not the whitened route.
 
 1. ONE `joint_nuts_block` over
-   `{log_amp [real], log_ell [real], log_sigma [real],
+   `{amp [POSITIVE], ell [POSITIVE], sigma [POSITIVE],
    Lambda_chol [CHOLESKY_CORR]}` -- the input-kernel hyperparameters,
    the noise scale, and the LKJ-style output correlation, all together.
-   Add the `+ log_amp + log_ell + log_sigma` Jacobians for the REAL
-   log-scale slices; `joint_nuts_block` supplies the `CHOLESKY_CORR`
-   slice's Jacobian itself.
+   `joint_nuts_block` supplies the Jacobians of the POSITIVE and
+   `CHOLESKY_CORR` slices itself.
 2. Its density is the marginal likelihood
    `log N(vec(Y); 0, K_input (x) K_output + sigma^2 I)`, with the
    Rasmussen & Williams Sec.5.5 Eq. (5.9) gradient

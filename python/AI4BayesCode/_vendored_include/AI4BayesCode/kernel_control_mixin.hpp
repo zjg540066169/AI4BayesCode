@@ -569,7 +569,8 @@ private:
 // ----------------------------------------------------------------------------
 //  AI4BAYESCODE_BIND_READAPT_NUTS(CLASSNAME) -- bind readapt_NUTS, both arities
 //
-//  EVERY model with a nuts_block or joint_nuts_block child exposes
+//  EVERY model with a NUTS-family child (supports_readapt() true: nuts_block,
+//  joint_nuts_block, or a block that owns a NUTS kernel) exposes
 //  readapt_NUTS. No exception: a NUTS chain that cannot be re-adapted cannot be
 //  used online or sequentially, and the caller has no way to discover that
 //  except by the method being absent.
@@ -619,6 +620,40 @@ private:
          pybind11::arg("target_accept") = -1.0,                            \
          "Re-tune NUTS dual-averaging. pybind11 honours the defaults, so "  \
          "readapt_NUTS(n) works here even though R requires all three.")
+#endif // AI4BAYESCODE_PYBIND_MODULE
+
+// ---- get_current binding macros ------------------------------------------
+//
+//  get_current() returns the current value of each parameter. The overload
+//  get_current(include_data), with include_data = true, also returns every
+//  data key under its constructor name, in the encoding set_current takes.
+//  Rcpp dispatches a module method on arity alone and ignores C++ default
+//  arguments, so the R macro binds both arities; static_cast selects each
+//  overload. Usage, inside RCPP_MODULE / the pybind11::class_ chain, on a
+//  class defining get_current() const and get_current(bool) const:
+//
+//      AI4BAYESCODE_BIND_GET_CURRENT(MyModel)
+//      AI4BAYESCODE_PYBIND_GET_CURRENT(MyModel)
+// ----------------------------------------------------------------------------
+#ifdef AI4BAYESCODE_RCPP_MODULE
+#define AI4BAYESCODE_BIND_GET_CURRENT(CLASSNAME)                           \
+    .method("get_current",                                                 \
+            static_cast<AI4BayesCode::state_map (CLASSNAME::*)() const>(   \
+                &CLASSNAME::get_current),                                  \
+            "get_current(): current value of each parameter")              \
+    .method("get_current",                                                 \
+            static_cast<AI4BayesCode::state_map (CLASSNAME::*)(bool) const>( \
+                &CLASSNAME::get_current),                                  \
+            "get_current(include_data): TRUE also returns the data keys")
+#endif // AI4BAYESCODE_RCPP_MODULE
+
+#ifdef AI4BAYESCODE_PYBIND_MODULE
+#define AI4BAYESCODE_PYBIND_GET_CURRENT(CLASSNAME)                         \
+    .def("get_current",                                                    \
+         static_cast<AI4BayesCode::state_map (CLASSNAME::*)(bool) const>(  \
+             &CLASSNAME::get_current),                                     \
+         pybind11::arg("include_data") = false,                            \
+         "get_current(include_data=False): True also returns the data keys")
 #endif // AI4BAYESCODE_PYBIND_MODULE
 
 

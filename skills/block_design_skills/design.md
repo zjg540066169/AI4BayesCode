@@ -19,6 +19,8 @@ DESIGN TIME. That is the whole reason this phase reads the system_design modules
 **Discipline (every stage).** Each numbered decision is a structured labeled-option prompt (in
 Claude Code: AskUserQuestion; elsewhere: the markdown labeled-option fallback from `start.md` Sec.0).
 Standing choice labeled **"(default)"**, never "(Recommended)". Always an **"Other"** escape.
+At each SIGN-OFF below, the items it lists are reply text above its confirm question (`start.md`
+Sec.0 "Shown = reply text").
 Decision-relevant numerical thresholds are **ELICITED** ("(default)"); mechanical test-numerics use recorded, overridable defaults (`validate.md` Sec.5). NOTHING is written
 to disk until the Stage-1-3 methodology is signed off (SECOND RULE). Then the
 `<Block>.hpp` is STAGED to a staging dir; compile, the library test, and the bundle MOVE to
@@ -68,8 +70,9 @@ shipped remedy as the leading option BEFORE letting the user author a bespoke bl
 
 A genuinely-new block here must legitimately be a STRUCTURED algorithm that exploits the
 dependence/dimension structure (forward-backward, cluster move, RJ proposal), not per-site Gibbs
-or marginalized NUTS. The variance/scale-prior discipline (Sec.11.6) -- Jeffreys default with k=0
-half-Normal(0,1) fallback; IG(epsilon,epsilon) PROHIBITED as a "noninformative" default -- is in force the
+or marginalized NUTS. The variance/scale-prior discipline (Sec.11.6) -- Jeffreys default on an observation-noise scale
+with k=0 half-Normal(0,1) fallback, half-Normal(0, A) on a group-level scale (`codegen_priors.md`
+Sec.2a); IG(epsilon,epsilon) PROHIBITED as a "noninformative" default -- is in force the
 moment your block introduces a scale parameter.
 
 > **SIGN-OFF 1 (geometry).** Lock: the stated target, its Sec.11.1/Sec.11.2 class, and (if a STOP
@@ -89,10 +92,10 @@ class). Each family has its own setter naming and Tier-B contract (Sec.13):
 
 | Branch | When | Tier-B contract highlights (Sec.13) |
 |---|---|---|
-| **NUTS-gradient** (default for MULTI-dim / coupled fixed-dim continuous) | smooth log-density; hand-written natural-scale logp + grad | `set_current(const arma::vec&)` unconstrained; gradient Check #12 (semantic AD-verify via a throwaway compile at generation, see `jacobian.md` Sec.10.1) |
+| **NUTS-gradient** (default for MULTI-dim / coupled fixed-dim continuous) | smooth log-density; hand-written natural-scale logp + grad | `set_current(const arma::vec&)` natural scale (unconstrained internally); gradient Check #12 (semantic AD-verify via a throwaway compile at generation, see `jacobian.md` Sec.10.1) |
 | **Gibbs** (closed-form conjugate / discrete / **Gaussian-conditional**) | Exception 1/3 applies (`codegen_priors Sec.2b`); discrete, NUTS-wasteful textbook conjugate, OR a Gaussian / GMRF field where each site has an exact 1-D Gaussian full conditional read off the precision row (m_i, v_i closed-form) | `params_fn`/`log_odds_fn`/`alpha_post_fn`; Check #15 parity + Check #16/#17 (highest silent-bug risk) |
 | **Slice / ESS** | any SCALAR sampled in its own block -- the default there (`univariate_slice_sampling_block`, `codegen_priors Sec.2b.1`); also 1-D non-diff/black-box, or a GMRF **prior** under a **NON-Gaussian** likelihood (Murray 2010 ESS). NOTE: if the likelihood is Gaussian-conjugate the site conditionals ARE closed-form -> use the **Gibbs** row above, not ESS | metric-free; no dense-metric machinery |
-| **VI** | OPT-IN (`vi.md` Sec.18) -- high-dim with symmetry, or a fast factorized-q summary suffices | derives `vi_block`; `engine_kind ==VI`; writes q-SAMPLE not q-mean to shared_data (Sec.18.4); optimizer = RAABBVI (stochastic ADVI, Sec.18.7) **OR closed-form CAVI** when the mean-field updates are analytic (conjugate-exponential / Gaussian MRF -- mu_i, s_i^2 in closed form, deterministic, no reparam-gradient); PSIS-k-hat not R-hat (Sec.18.8) |
+| **VI** | OPT-IN (`vi.md` Sec.18) -- high-dim with symmetry, or a fast factorized-q summary suffices | derives `vi_block`; `engine_kind ==VI`; writes q-SAMPLE not q-mean to shared_data (Sec.18.4); optimizer = RAABBVI (stochastic ADVI, Sec.18.7) **OR closed-form CAVI** (state in the block header why RAABBVI is not used -- Check #22 exception) when the mean-field updates are analytic (conjugate-exponential / Gaussian MRF -- mu_i, s_i^2 in closed form, deterministic, no reparam-gradient); PSIS-k-hat not R-hat (Sec.18.8) |
 
 **Building a NUTS-gradient block -- compose a child `nuts_block`, do NOT hand-roll NUTS.** The
 clean Tier-B pattern for the NUTS-gradient row is to internally OWN a child `nuts_block` (or
@@ -100,16 +103,16 @@ clean Tier-B pattern for the NUTS-gradient row is to internally OWN a child `nut
 re-implement the sampler. Read `include/AI4BayesCode/nuts_block.hpp` for the config
 contract; the load-bearing pieces:
 - the oracle `log_density_grad(const arma::vec& theta, const block_context& ctx, arma::vec* grad)`
-  returns `logp` and writes the **natural-scale** gradient into `*grad` (Check #5: NO hand
-  Jacobian -- any constrained slice uses `constraints::<kind>::wrap` from `constraints.md`);
+  returns `logp` and writes the gradient w.r.t. the UNCONSTRAINED `theta` into `*grad` (Check #5:
+  NO hand Jacobian -- any constrained slice uses `constraints::<kind>::wrap` from `constraints.md`);
 - `initial_step_size`, `initial_unc` (the unconstrained init);
 - **`n_warmup_per_step` MUST stay 0** (Check #20 -- any nonzero re-enables the 2026-04-12
   chain-corruption mechanism).
 Your block's `step()` delegates to the child's `step()`; `current()` returns its draw. A block
-that internally owns a NUTS kernel **IS NUTS-family** -- it returns `supports_readapt() == true`,
-so the Tier-A wrapper must expose the **kernel-control method `readapt_NUTS(n, reset=false,
-max_tree_depth=-1)`** (forwarding to the child), even though the new block itself is not literally
-a `nuts_block` composite child. The Tier-A wrapper ALSO exposes `freeze / unfreeze / get_frozen /
+that internally owns a NUTS kernel returns `supports_readapt() == true` and forwards `readapt()`
+to that kernel, so it is a NUTS-family child (`skills/stateful_interface.md` Sec.0) and the
+Tier-A wrapper binds the **kernel-control method `readapt_NUTS(n, reset,
+max_tree_depth[, target_accept])`** at both arities (Sec.10, validator #23 (0)). The Tier-A wrapper ALSO exposes `freeze / unfreeze / get_frozen /
 clear_history` unconditionally (kernel-control category, interface.md Sec.1); those bind via the
 `AI4BAYESCODE_BIND_KERNEL_CONTROL(ClassName)` macro from
 `include/AI4BayesCode/kernel_control_mixin.hpp`.
@@ -128,7 +131,9 @@ decision" -- the **ESCALATION-DRIVEN-BY-DIAGNOSTICS** ladder, NOT a dimension th
  no metric helps; the fix is REPARAMETERIZATION.
 
 > **The centered hard FAIL (do not design around it).** A CENTERED scale-governed effect (the
-> funnel) is a hard **Check #24(a) FAIL**. Non-centered reparameterization (NCR) is MANDATORY;
+> funnel) is a hard **Check #24(a) FAIL** unless the 20 lines above the code that declares that
+> level contain a `// Sampling note: <reason>` line stating the data property (e.g. many
+> observations per group). Non-centered reparameterization (NCR) is the DEFAULT;
 > dense metric is NOT an accepted substitute (the funnel freezes under any static metric -- see
 > `validator.md Sec.24` / `joint_nuts_failure.md` and `families.md`). There is NO centered+dense escape hatch. If
 > your block parameterizes a hierarchical scale x effect, design it non-centered from the start.
@@ -146,8 +151,8 @@ mean-field fixed point is analytic -- no reparam-gradient). Precedent: the local
 `gmrf_meanfield_cavi_block` (Gaussian) and `ising_meanfield_vi_block` (Bernoulli). `vi.md`
 Sec.18.10 defers a first-class non-Gaussian VI contract to a future version; until then this
 slot-mapping is the **documented** path -- state it explicitly in the header, it is not a hack
-to hide. (PSIS-k-hat can be ill-defined / NaN at a near-point-mass q -- report that transparently,
-do not gate on it; it is a PSIS limitation, not a block bug.)
+to hide. (validator.md R2-VI FAILs a non-finite `final_khat` or k-hat >= 0.7, so the block
+computes a finite `final_khat` at its termination step.)
 
 > **SIGN-OFF 2 (algorithm).** Lock: engine kind / family; the sampling step's math; metric +
 > warmup choice with its diagnostic/Check-#18 justification (or "N/A -- not NUTS"); for VI, the
@@ -158,8 +163,8 @@ target is invariant under permuting K exchangeable components (finite mixture, H
 topics, DP/BNP clusters -- see `label_switching.md` Sec.1), the block MUST sample that
 (non-identified, multimodal) target AS-IS. Do **NOT** "fix labels" inside the block:
 
-- no in-sweep relabeling / reordering of the state -- it is not a valid MCMC move and corrupts
-  the chain;
+- no deterministic in-sweep relabeling / reordering of the state -- it is not a valid MCMC move
+  and corrupts the chain (an MH relabel move such as `stick_label_swap_block` is valid);
 - do not silently auto-impose an ordering constraint (`mu_1 < mu_2 < ...`) to force
   identification. Ordering IS available as a **user-declared modelling choice** -- an `ORDERED`
   constraint slice in Stage 3, the convention `label_switching.md Sec.2` documents -- but the USER
@@ -208,8 +213,10 @@ rediscover them by a constructor throw):**
 user-supplied log-density lambda writes ONLY the natural-scale `log p` + natural-scale gradient.
 NO `+ log(sigma)`, NO `* sigma`, NO hand-rolled log-det. `constraints::<kind>::wrap` adds
 `log|J|` AND chain-rules the gradient. This is **Check #5** -- and for a block with a hand-written
-gradient pair, the **Check #12** semantic AD-verify via a throwaway compile at generation (`jacobian.md` Sec.10.1: paste functions, add
-`autodiff::var` twins, compare 5-20 random-theta points < 1e-8, delete on PASS) is mandatory.
+gradient pair, the **Check #12** semantic AD-verify via a throwaway compile at generation (`jacobian.md` Sec.10.1: paste the natural-scale functions, add
+an `autodiff::var` log-density written from the confirmed model, compare gradients and log-density
+differences at 5-20 random theta < 1e-8, or < 1e-5 by FD for `lgamma` / `digamma`, delete on
+PASS) is mandatory.
 Matrix-valued / dimension-changing joint slices use the library's dual-offset scheme and
 auto-enable the diagonal metric -- that is library machinery, not yours.
 
@@ -218,21 +225,18 @@ conflate them.** "Never hand-write a Jacobian" targets the CONSTRAINT-transform 
 maps a sampled unconstrained coordinate onto a parameter's natural SUPPORT (POSITIVE's `log`,
 SIMPLEX's stick-breaking, ...) -- that one is ALWAYS library-owned (`constraints::<kind>::wrap`).
 It is a DIFFERENT object from a **modelling change-of-variable**: a prior the user CHOSE to write
-on one parameterization while you sample another. Example: `tau ~ HalfNormal(0,1)` but you sample
-`log_tau`, so the model density needs `p(log_tau) = p(tau)*tau` -> a `+ log_tau` term. That CoV is
-part of the MODEL -- it belongs in your natural-scale `log p`, and you DO write it. **The clean
-pattern: declare the sampled coordinate (`log_tau`) as a `REAL` slice** (no constraint wrap, so
-there is no library `log|J|` to double-count) and put the user-chosen prior's CoV term in your
-own log-density. Rule of thumb: a `log|J|` that exists ONLY to honor a parameter's SUPPORT =
-library's job; a CoV that exists because the USER expressed the prior on a different scale =
-model = yours. (Funnel/NCR blocks hit this -- the half-Normal-on-`tau`-but-sample-`log_tau` prior
-is the canonical case.) **Watch the "invisible CoV" trap:** when the user's prior is
-`sigma ~ LogNormal(mu,s)` and you sample `l_sigma = log sigma`, the CoV is ALREADY baked in -- `LogNormal` just
-means `log sigma ~ Normal(mu,s)`, so the transported prior is `N(l_sigma; mu, s^2)` with NO extra `+ log sigma`.
-Adding an explicit `+ log sigma` on top of the Normal-on-log density DOUBLE-COUNTS (the posterior mean
-of `l_sigma` then lands at `mu + s^2` instead of `mu` -- a clean T4 oracle). Write an explicit CoV term
-ONLY when the prior density is given on the natural parameter (HalfNormal / HalfCauchy / Gamma on
-`sigma` itself), NOT when it is already a log-scale (LogNormal) prior.
+on a different scale from the slice's natural parameter. Example: `tau ~ HalfNormal(0,1)`: declare `tau`
+as a `POSITIVE` slice and write the prior on `tau` itself (`-0.5 * tau^2`); the block adds `log|J|`,
+so the log-density has no `+ log(tau)` term (validator #5, #24(b)). Rule of thumb: a `log|J|` that
+exists ONLY to honor a parameter's SUPPORT = library's job; a CoV that exists because the USER
+expressed the prior on a different scale = model = yours. **Watch the "invisible CoV" trap:** when
+the user's prior is `sigma ~ LogNormal(mu,s)` and `sigma` is a `POSITIVE` slice, the prior term is the
+full LogNormal density of `sigma`, `-log sigma - (log sigma - mu)^2 / (2 s^2)`, with no further
+`+ log sigma`, because the block adds `log|J|`. Writing only the Normal-on-log term
+`-(log sigma - mu)^2 / (2 s^2)` DOUBLE-COUNTS the Jacobian (the posterior mean of `log sigma` then
+lands at `mu + s^2` instead of `mu` -- a clean T4 oracle). A prior density given on `sigma` itself
+(HalfNormal / HalfCauchy / Gamma) is written unchanged, with no added term; a log-scale (LogNormal)
+prior is written as the density of `sigma`, with its `-log sigma`.
 
 **Step 3.3 -- Trans-dimensional case** (only if Stage 1 routed you to an RJ-style structured
 block): compose the shipped core **`rjmcmc_block`** (`include/AI4BayesCode/rjmcmc_block.hpp` -- read
@@ -276,9 +280,14 @@ ratio. Sanity-check `birth_logR == -death_logR` on a fixed pair.
 **Pure virtual -- you MUST override all five:** `set_context(const block_context&)`,
 `step(std::mt19937_64&)`, `current()`, `set_current(const arma::vec&)`, `dim()`.
 
-**Defaulted -- override only if the default is wrong:** `name()` (returns the
-config name), `engine_kind()` (default `MCMC`; override to `VI` for a VI block),
-**`record_held_history()`** and **`clear_history()`**.
+**Defaulted -- override only if the default is wrong:** `name()` (the base returns an
+empty string; override it to return `cfg_.name`), `engine_kind()` (default `MCMC`; override to
+`VI` for a VI block), **`record_held_history()`** and **`clear_history()`**, `get_history()` and
+`history_size()` (the base returns one row and 1): append `current()` to `history_buf_` in
+`step()` when `keep_history_` is set; `get_history()` returns
+`AI4BayesCode::detail::make_history_map(cfg_.name, history_buf_, current())` and `history_size()`
+returns `history_buf_.size()` (1 when empty). A joint block also overrides
+`current_named_outputs()` and returns one `get_history()` entry per slice (`intake.md` Step 1b).
 
 **`record_held_history()` is REQUIRED for any block that owns a history buffer
 AND allows freeze.** `composite_block::step()` skips a frozen child's `step()`,
@@ -321,8 +330,9 @@ exposes to R the **core-six state methods**
 **kernel-control category**: `freeze / unfreeze / get_frozen / clear_history` UNCONDITIONALLY (via the
 `AI4BAYESCODE_BIND_KERNEL_CONTROL(ClassName)` macro + `kernel_control_mixin<ClassName>` CRTP
 inheritance), and `readapt_NUTS` ONLY if the composite contains a NUTS-family child
-(interface.md Sec.1). Tier A's `set_current(Rcpp::List)` is a pure DISPATCHER routing keys into
-Tier B's fine-grained C++ setters (interface.md Sec.2; dispatcher contract in `dataflow.md` Sec.7).
+(interface.md Sec.1). Tier A's `set_current(const state_map&)` is a pure DISPATCHER routing keys
+into Tier B's fine-grained C++ setters (interface.md Sec.2; dispatcher contract:
+`skills/stateful_interface.md`).
 **There is NEVER a `$set_X`, `$set_Y`, `$set_sigma`, or any other state-method on the wrapper**
 (interface.md Sec.1; the Sec.17 anti-patterns live in `lifecycle.md`) -- kernel-control methods
 (`freeze / unfreeze / get_frozen / clear_history / readapt_NUTS`) are the only allowed extensions. The C++
@@ -379,16 +389,12 @@ on `-I` and need no per-block declaration.
 
 ---
 
-## EXCEPTION taxonomy -- legitimizing the custom block (Check #17, Exception 4)
+## EXCEPTION taxonomy -- legitimizing the custom block (Check #17)
 
-A custom new block authored by block_design is the **structural-gap LAST resort**, legitimized by
-`codegen_priors Sec.2b` **Exception 4** (AI-authored custom block/sampler) -- NOT the Gibbs
-exceptions (#16 / Exception 1/2/3, which justify a `*_gibbs_block`). Exception 4 applies when,
-judged AT DESIGN TIME from model structure (not from a bad R-hat at runtime), (a) no specialized
-or conjugate-Gibbs block fits AND (b) neither `joint_nuts_block` nor `nuts_block` is structurally
-appropriate. Exhaust the specialized blocks and the joint-NUTS default FIRST; within Exception 4
-still PREFER a NUTS-based custom log-density over hand-written Gibbs (the Check #17 ban on inline
-distribution samplers still holds -- Exception 4 is not a backdoor for it).
+A block_design block is legitimized by the INTAKE Step 4 decision (advisory, never a gate);
+`codegen_priors Sec.2b` Exception 4 governs only custom samplers inside generated code. Still
+PREFER a NUTS-based custom log-density over hand-written Gibbs (the Check #17 ban on inline
+distribution samplers still holds).
 
 The block MUST carry a plain-language note in the delivered file (form
 from `codegen_priors Sec.2b`):
@@ -397,8 +403,7 @@ from `codegen_priors Sec.2b`):
 // Sampling note: <what this sampler does for THIS model, one line>.
 ```
 
-The full Exception-4 justification -- why no library block fits, why NUTS
-is structurally inapplicable, what the custom scheme is, and why it
+The full justification -- what the custom scheme is and why it
 targets the correct posterior -- goes in the L2 verdict table, never in
 the delivered file.
 

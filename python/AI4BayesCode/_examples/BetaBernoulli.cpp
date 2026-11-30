@@ -25,18 +25,18 @@
 //   set.seed(2026)
 //   N <- 500; p_true <- 0.30            # N Bernoulli trials, true success prob
 //   y <- as.numeric(runif(N) < p_true)  # 0/1 data vector
-//   # new(BetaBernoulli, y, a, b, seed, keep_history):
-//   #   y = data, a = 2 / b = 2 Beta prior shapes, seed = 7, keep_history = TRUE
+//   # new(BetaBernoulli, y, a = 2, b = 2, rng_seed = seed, keep_history = TRUE):
+//   #   y = data, a = 2 / b = 2 Beta prior shapes (default a = b = 1)
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(BetaBernoulli, y, 2, 2, seed, TRUE),
+//       function(seed) new(BetaBernoulli, y, a = 2, b = 2, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(BetaBernoulli, y, 2, 2, 7L, TRUE)
+//   m <- new(BetaBernoulli, y, a = 2, b = 2, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())  # posterior mean p ~= (a+sum_y)/(a+b+N)
 // @example:python
 //   import numpy as np, AI4BayesCode
@@ -44,17 +44,17 @@
 //   N, p_true = 500, 0.30
 //   y = (rng.random(N) < p_true).astype(float)        # 0/1 data vector
 //   Mod = AI4BayesCode.example("BetaBernoulli")
-//   # BetaBernoulli(y, a, b, rng_seed, keep_history): a=2/b=2 Beta prior, seed=7
+//   # BetaBernoulli(y, a=2.0, b=2.0, rng_seed=seed, keep_history=True): Beta(2, 2) prior
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.BetaBernoulli(y, 2.0, 2.0, seed, True),
+//       lambda seed: Mod.BetaBernoulli(y, a=2.0, b=2.0, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.BetaBernoulli(y, 2.0, 2.0, 7, True)
+//   m = Mod.BetaBernoulli(y, a=2.0, b=2.0, rng_seed=7, keep_history=True)
 //   m.step(2500); print(m.get_current())
 // @example:end
 
@@ -84,6 +84,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <random>
@@ -165,6 +166,7 @@ public:
         // Clamp away from boundaries
         p_init = std::max(0.01, std::min(0.99, p_init));
 
+        impl_->data().set("y",     y);   // DATA: get_current(TRUE), set_current, y_rep length
         impl_->data().set("sum_y", arma::vec{sum_y});
         impl_->data().set("N",     arma::vec{N});
         impl_->data().set("a",     arma::vec{a});
@@ -185,13 +187,16 @@ public:
 
         impl_->data().set("y_rep", arma::vec(y.n_elem, arma::fill::zeros));
 
-        const std::size_t N_obs = y.n_elem;
+        // N = the length of the current y, computed on every call (never
+        // captured): after set_current writes a y of another length, y_rep has
+        // that length.
         impl_->data().register_stochastic_refresher(
             "y_rep",
-            [N_obs](const AI4BayesCode::shared_data_t& d,
-                    std::mt19937_64& rng) {
+            [](const AI4BayesCode::shared_data_t& d,
+               std::mt19937_64& rng) {
                 const double p = d.get("p")[0];
-                std::bernoulli_distribution bern(p);
+                const std::size_t N_obs = d.get("y").n_elem;
+                std::bernoulli_distribution bern(p);  // Bernoulli(success probability p); E[X] = p
                 arma::vec y_rep(N_obs);
                 for (std::size_t i = 0; i < N_obs; ++i) {
                     y_rep[i] = bern(rng) ? 1.0 : 0.0;
@@ -205,9 +210,11 @@ public:
         // because this is the case the exception is written for -- the gradient
         // is two divisions reusing alpha_post / beta_post already formed for the
         // density, so it is nearly free, and the conditional does not move
-        // between sweeps (no Gibbs siblings; the data are fixed), so the frozen
-        // step size stays valid. It is also the example that checks against the
-        // ANALYTIC Beta posterior, which makes it the right place to keep NUTS.
+        // between sweeps (no Gibbs siblings; the data change only through
+        // set_current, after which a readapt_NUTS call re-tunes the step
+        // size), so the frozen step size stays valid. It is also the example
+        // that checks against the ANALYTIC Beta posterior, which makes it the
+        // right place to keep NUTS.
         nuts_block_config cfg;
         cfg.name = "p";
 
@@ -250,23 +257,72 @@ public:
         return out;
     }
 
+    /// get_current(true): get_current() plus the DATA key y (the 0/1 vector
+    /// last passed to the constructor or to set_current).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) out["y"] = impl_->data().get("y");   // DATA, constructor name
+        return out;
+    }
+
+    /// Keys: p (parameter) and y (DATA). A key outside {p, y} is ignored with
+    /// one warning. Every key is validated before anything is written.
     void set_current(const AI4BayesCode::state_map& params) {
-        auto it = params.find("p");
-        if (it != params.end()) {
-            if (it->second.n_elem < 1)
-                throw std::runtime_error("p must have length 1");
-            const double pv = it->second[0];
-            if (pv <= 0 || pv >= 1)
-                throw std::runtime_error("p must be in (0, 1)");
-            dynamic_cast<nuts_block&>(impl_->child(0)).set_current(
-                arma::vec{pv});
-            impl_->data().set("p", arma::vec{pv});
+        ai4b::warn_ignored_set_current_keys("BetaBernoulli::set_current", params,
+                                            {"p",     // parameter
+                                             "y"});   // DATA, constructor name
+        const auto end  = params.end();
+        const auto it_p = params.find("p");
+        const auto it_y = params.find("y");
+
+        // Validate every key; nothing is written before this block ends.
+        if (it_p != end) {
+            if (it_p->second.n_elem != 1)
+                ai4b::stop("BetaBernoulli::set_current: p has length %d, expected 1",
+                           static_cast<int>(it_p->second.n_elem));
+            const double pv = it_p->second[0];
+            if (!(pv > 0.0 && pv < 1.0))
+                ai4b::stop("BetaBernoulli::set_current: p = %g, expected a value in (0, 1)", pv);
+        }
+        if (it_y != end) {
+            const arma::vec& y_new = it_y->second;
+            if (y_new.n_elem == 0)
+                ai4b::stop("BetaBernoulli::set_current: y has length 0, expected at least one 0/1 value");
+            for (arma::uword i = 0; i < y_new.n_elem; ++i)
+                if (!(y_new[i] == 0.0 || y_new[i] == 1.0))
+                    ai4b::stop("BetaBernoulli::set_current: y[%d] = %g, expected 0 or 1",
+                               static_cast<int>(i) + 1, y_new[i]);
+        }
+
+        // Write every copy step() uses.
+        if (it_p != end) {
+            const arma::vec p_new{it_p->second[0]};
+            // An unchanged value is not reloaded, so set_current(get_current())
+            // leaves the block's unconstrained state bit-identical.
+            if (!same_bits_(p_new, impl_->child(0).current()))
+                dynamic_cast<nuts_block&>(impl_->child(0)).set_current(p_new);
+            impl_->data().set("p", p_new);
+        }
+        if (it_y != end) {
+            // Dynamic N: y may be written with any length. sum_y and N (the
+            // context of p) are recomputed from it; y_rep takes the length of
+            // y at predict time. A new N discards the stored draws.
+            const arma::vec& y_new = it_y->second;
+            const bool new_N = y_new.n_elem != impl_->data().get("y").n_elem;
+            impl_->data().set("y",     y_new);
+            impl_->data().set("sum_y", arma::vec{arma::accu(y_new)});
+            impl_->data().set("N",     arma::vec{static_cast<double>(y_new.n_elem)});
+            if (new_N) {
+                impl_->data().set("y_rep", arma::vec(y_new.n_elem, arma::fill::zeros));
+                if (keep_history_) clear_history();   // the mixin's clear_history()
+            }
         }
     }
 
-    // predict_at: posterior predictive y_rep (length N iid Bernoulli(p)).
-    // Empty input map. Non-history mode -> 1xN matrix; history mode ->
-    // n_draws x N matrix.
+    // predict_at: posterior predictive y_rep (length N iid Bernoulli(p), N =
+    // the length of the current y). No data inputs are declared: every key of
+    // new_data is ignored, with one warning. History path -> n_draws x N
+    // matrix; single-draw path -> 1 x N matrix.
     /// Unchanged one-argument form: predict_at(new_data) means exactly what
     /// it always did. The overload below adds the trailing switch.
     AI4BayesCode::history_map predict_at(
@@ -280,46 +336,34 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-
-        if (!new_data.empty())
-            throw std::runtime_error("BetaBernoulli has no covariate inputs.");
+        ai4b::warn_ignored_predict_keys("BetaBernoulli::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
         AI4BayesCode::history_map out;
 
         if (!use_history) {
+            // One row from the current state; p is installed as the history
+            // path installs it per draw.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                arma::mat m(1, kv.second.n_elem);
-                for (std::size_t j = 0; j < kv.second.n_elem; ++j)
-                    m(0, j) = kv.second[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            replaced["p"] = impl_->data().get("p");
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        AI4BayesCode::history_map hist = impl_->get_history();
+        // One row per retained draw: draw d's p in a fresh replaced context.
+        const AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& p_hist = hist.at("p");
-        const std::size_t n_draws = p_hist.n_rows;
-
-        std::unordered_map<std::string, std::vector<arma::vec>> collected;
-        for (std::size_t d = 0; d < n_draws; ++d) {
+        const arma::uword n_draws = p_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
             block_context replaced;
-            replaced["p"] = arma::vec{p_hist(d, 0)};
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                collected[kv.first].push_back(kv.second);
+            replaced["p"] = p_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
-        }
-
-        for (const auto& kv : collected) {
-            if (kv.second.empty()) continue;
-            const std::size_t dim = kv.second[0].n_elem;
-            arma::mat m(n_draws, dim);
-            for (std::size_t i = 0; i < n_draws; ++i)
-                for (std::size_t j = 0; j < dim; ++j)
-                    m(i, j) = kv.second[i][j];
-            out.emplace(kv.first, std::move(m));
         }
         return out;
     }
@@ -331,10 +375,10 @@ public:
     // ---- History access --------------------------------------------------
     AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
 
-    /// 7th R-level method: re-tune NUTS metric (mass matrix + step size +
-    /// dual averaging) without advancing chain state. Available because
+    /// 7th R-level method: re-tune the NUTS step size (dual averaging; the
+    /// mass matrix is kept) without advancing chain state. Available because
     /// the composite contains NUTS-family children. See system_design.md
-    /// Sec.13 NUTS-family + validator.md Sec.24.
+    /// Sec.13 NUTS-family + validator.md Sec.23.
     // FORK MARKER (2026-07-26 restore) [target_accept API expose, default=0.55]
     // 4-arg CORE + 3-arg backward-compat forwarder. Rcpp modules ignore
     // C++ default args so both arities are also exposed as separate
@@ -357,6 +401,13 @@ public:
 
 
 private:
+    // Same length and the same bits in every element.
+    static bool same_bits_(const arma::vec& a, const arma::vec& b) {
+        return a.n_elem == b.n_elem &&
+               (a.n_elem == 0 ||
+                std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     mutable std::mt19937_64          readapt_rng_; // readapt_NUTS() advances it (7th method)
@@ -374,12 +425,13 @@ RCPP_MODULE(BetaBernoulli_module) {
             "keep_history (default FALSE).")
         .method("step", (void (BetaBernoulli::*)())    &BetaBernoulli::step, "Run one sweep.")
         .method("step", (void (BetaBernoulli::*)(int)) &BetaBernoulli::step, "Run n sweeps.")
-        .method("get_current", &BetaBernoulli::get_current)
-        .method("set_current", &BetaBernoulli::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(BetaBernoulli)
+        .method("set_current", &BetaBernoulli::set_current,
+                "set_current(params), params a named list of any subset of: p (parameter; one value in (0, 1)); y (DATA; the 0/1 observations, any length >= 1: dynamic N, y is the only observation-indexed key; sum_y and N are recomputed from it, and a new length discards the stored draws). A key outside {p, y} is ignored with one warning. No read-only keys; no STRUCTURE arguments (a and b are settings fixed at construction). set_current does not re-tune NUTS; call readapt_NUTS(n, FALSE, -1L) after a y write to re-tune the step size for the new data.")
         .method("predict_at",
                 (AI4BayesCode::history_map (BetaBernoulli::*)(const AI4BayesCode::state_map&) const)
                     &BetaBernoulli::predict_at,
-                "Predict at new_data. Unchanged.")
+                "predict_at(new_data): y_rep, N iid Bernoulli(p) draws with N = length(y), one row per stored draw (keep_history = TRUE) or one row from the current p. No data inputs: every key of new_data is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (BetaBernoulli::*)(const AI4BayesCode::state_map&, bool) const)
                     &BetaBernoulli::predict_at,
@@ -403,10 +455,11 @@ PYBIND11_MODULE(BetaBernoulli, m) {
              pybind11::arg("rng_seed") = 1,
              pybind11::arg("keep_history") = false,
              "Bayesian Beta-Bernoulli conjugate. p ~ Beta(a,b); "
-             "y ~ Bernoulli(p). Uses beta_gibbs_block (exact).")
+             "y ~ Bernoulli(p). p is sampled by a nuts_block under "
+             "constraints::interval(0, 1).")
         .def("step", (void (BetaBernoulli::*)())    &BetaBernoulli::step, "Run one sweep.")
         .def("step", (void (BetaBernoulli::*)(int)) &BetaBernoulli::step, pybind11::arg("n_steps"))
-        .def("get_current", &BetaBernoulli::get_current)
+        AI4BAYESCODE_PYBIND_GET_CURRENT(BetaBernoulli)
         .def("set_current", &BetaBernoulli::set_current, pybind11::arg("params"))
         .def("predict_at",
              (AI4BayesCode::history_map (BetaBernoulli::*)(const AI4BayesCode::state_map&, bool) const)
@@ -415,10 +468,7 @@ PYBIND11_MODULE(BetaBernoulli, m) {
              pybind11::arg("last_draw_only") = false)
         .def("get_dag",     &BetaBernoulli::get_dag)
         .def("get_history", &BetaBernoulli::get_history)
-        .def("readapt_NUTS", (void (BetaBernoulli::*)(int, bool, int, double)) &BetaBernoulli::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(BetaBernoulli)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(BetaBernoulli);
 }
 #endif
@@ -443,7 +493,7 @@ int main() {
 
     // ---- Simulate Bernoulli(p_true) data ------------------------------------
     std::mt19937_64 sim_rng(123);
-    std::bernoulli_distribution gen(p_true);
+    std::bernoulli_distribution gen(p_true);  // Bernoulli(success probability p_true); E[X] = p_true
     arma::vec y(N);
     double sum_y = 0.0;
     for (std::size_t i = 0; i < N; ++i) {

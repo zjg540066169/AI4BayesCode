@@ -185,7 +185,7 @@ Each needs a specialized block.
   see `examples/OrderMCMCBN.cpp` and:
   * a Layer-3 audit, 30/30 PASS: plateau, STRICT R-hat < 1.01
     (Vehtari 2021), and the Sec.16 R-level pre-merge checklist
-    (derived-key rejection / predict_at state preservation /
+    (read-only keys inert / predict_at state preservation /
     round-trip identity).
   * `tests/test_order_mcmc_block_diagnostics.cpp` -- **exact
     posterior gold standard**: D1 n = 3 enumerates 25 DAGs and
@@ -274,8 +274,9 @@ plain language, never by citing this file.
 
 ### 11.6 Variance / scale prior discipline (Gelman 2006)
 
-**The default prior on every scale parameter sigma > 0 is the
-scale-invariant Jeffreys prior p(sigma) prop.to 1/sigma,** implemented via
+**The default prior on every observation-noise scale sigma > 0 (a
+group-level scale takes half-Normal(0, A), `codegen_priors.md` Sec.2a)
+is the scale-invariant Jeffreys prior p(sigma) prop.to 1/sigma,** implemented via
 `constraints::positive::wrap` on log(sigma) -- inside the
 `joint_nuts_block` if sigma is sampled with its partners, or a
 `univariate_slice_sampling_block` if sigma gets its own block. On the
@@ -308,8 +309,8 @@ see `tau_natural_log_density` for the pattern. The design keeps
 Jeffreys as the principled default for well-fed posteriors AND
 contains the degenerate k=0 state with minimal intervention.
 
-For genuinely-sparse-info models (group-level variance with few
-groups, k remaining small throughout), drop to Gelman 2006's
+For genuinely-sparse-info models (any group-level scale, or k
+remaining small throughout), drop to Gelman 2006's
 half-Normal(0, A) with A ~= 2.5 x data-scale as a persistent proper
 prior. Do NOT use half-Cauchy -- its polynomial tail is slower for
 NUTS without providing additional robustness in practice.
@@ -322,7 +323,7 @@ the source.
 
 System designers adding new example types: default to Jeffreys on
 sigma with inline k=0 half-Normal(0, 1) fallback pattern; for
-genuinely-sparse-info group-level variances, half-Normal(0, A) with
+group-level scales, half-Normal(0, A) with
 A ~= 2.5 x data-scale. Do NOT reach for IG unless you can justify
 it in writing. See `skills/codegen_priors.md Sec.2a` for the precise recipe.
 
@@ -334,8 +335,7 @@ obligations:
 
 - **Check #15** -- library-level OR per-usage parity test present
   (see `skills/codegen_priors.md` Sec.2c). A library-level test under `tests_autodiff/block_tests/`
-  covers the sampling mechanism for a textbook `params_fn` (six blocks have
-  one today); per-usage
+  covers the sampling mechanism for a textbook `params_fn`; per-usage
   test `tests_autodiff/test_<model>_<...>_gibbs_parity.cpp` covers
   non-textbook `params_fn` (e.g., active-subset indexing) or hand-
   written Gibbs in rjmcmc hooks. Tolerance 5% mean / 10% variance

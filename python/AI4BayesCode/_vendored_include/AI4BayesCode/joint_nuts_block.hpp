@@ -79,6 +79,7 @@
 #include "constraints.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -838,7 +839,24 @@ public:
         // theta_new is NATURAL-scale; validate per-slice support and map to the
         // unconstrained sampler state (identity when all_real_).
         if (!all_real_) validate_support_(theta_new, "set_current");
-        theta_cat_ = nat_to_unc_(theta_new);
+        arma::vec unc_new = nat_to_unc_(theta_new);
+        // A constrained slot does not round-trip exactly through its transform
+        // (exp(log v) can differ from v in the last bit). A slot whose natural
+        // value equals the current one bit for bit keeps its unconstrained
+        // coordinates, so set_current(<current values>) leaves the state and
+        // the published values bit-identical.
+        if (!all_real_ && theta_cat_.n_elem == total_unc_dim_ &&
+            theta_cat_nat_.n_elem == total_dim_) {
+            for (std::size_t s = 0; s < cfg_.sub_params.size(); ++s) {
+                const std::size_t o = offsets_[s], d = cfg_.sub_params[s].dim;
+                if (unc_dims_[s] == 0) continue;
+                if (std::memcmp(theta_new.memptr() + o, theta_cat_nat_.memptr() + o,
+                                d * sizeof(double)) == 0)
+                    unc_new.subvec(unc_offsets_[s], unc_offsets_[s] + unc_dims_[s] - 1) =
+                        theta_cat_.subvec(unc_offsets_[s], unc_offsets_[s] + unc_dims_[s] - 1);
+            }
+        }
+        theta_cat_ = unc_new;
         rebuild_named_outputs_();
     }
 
@@ -1201,7 +1219,7 @@ public:
     /// preserved as-is (mcmclib's nuts does not auto-adapt it; T11's
     /// adapt_dense_metric_ is the separate route for that).
     ///
-    /// See system_design.md §13 NUTS-family + validator.md §24.
+    /// See system_design.md §13 NUTS-family + validator.md §23.
     void readapt(std::size_t n,
                  bool reset,
                  std::mt19937_64& rng,

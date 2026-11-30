@@ -10,10 +10,10 @@
 //        block's labels (all 1);
 //    C2  set_current with a z whose last entry is -0.6 (rounds to -1)
 //        throws and leaves the block's labels and the shared z unchanged;
-//    C3  an entry of -1, which passes the example's own check (z + 0.5
-//        truncated toward zero is 0 or 1), throws std::invalid_argument, the
-//        exception of ising_cluster_block::set_current; an entry of 2 throws
-//        std::runtime_error from the example's own check.
+//    C3  an entry of -1 and an entry of 2 (neither rounds to a label in
+//        {0, 1}) are both raised by ai4b::stop (std::runtime_error under the
+//        standalone backend) with a message naming the entry of z, and
+//        nothing is written;
 //  Posterior predictive y_rep_i ~ N(mu_{z_i}, sigma^2):
 //    C4  keep_history = true: predict_at({}) returns only y_rep, one row per
 //        stored draw; row d equals, bit for bit, mu_{z_d} + sigma * e with z_d
@@ -22,8 +22,9 @@
 //        draws them); with z frozen and loaded all-0, then all-1, the rows of
 //        the held draws are centred on mu0 and mu1 respectively;
 //    C5  last_draw_only = true, and a keep_history = false model, return one
-//        row drawn from the current labels (bit for bit as in C4); a
-//        non-empty new_data throws std::runtime_error;
+//        row drawn from the current labels (bit for bit as in C4); a key of
+//        new_data, which is not a declared data input, is ignored (with one
+//        warning on stderr): no error, and the same y_rep bit for bit;
 //    C6  clear_history() (clear_history_contract.hpp): after k1 sweeps,
 //        clear_history() and k2 sweeps, get_history() equals the last k2
 //        rows of a run without the call and y_rep has k2 rows;
@@ -159,16 +160,17 @@ int main() {
         AI4BayesCode::state_map sm1, s2;
         sm1["z"] = z_m1;
         s2["z"] = z_2;
-        bool invalid_argument = false, runtime_error = false;
-        try { m.set_current(sm1); }
-        catch (const std::invalid_argument&) { invalid_argument = true; }
-        catch (const std::exception&) {}
-        try { m.set_current(s2); }
-        catch (const std::invalid_argument&) {}
-        catch (const std::runtime_error&) { runtime_error = true; }
-        catch (const std::exception&) {}
-        check(invalid_argument && runtime_error,
-              "C3 z = -1 throws std::invalid_argument and z = 2 std::runtime_error");
+        const arma::vec zb3 = c.child(0).current();
+        int n_ok = 0;
+        for (const auto* s : {&sm1, &s2}) {
+            try { m.set_current(*s); }
+            catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("z[1]") != std::string::npos) ++n_ok;
+            }
+            catch (const std::exception&) {}
+        }
+        check(n_ok == 2 && same_bits(zb3, c.child(0).current()),
+              "C3 z = -1 and z = 2 raise ai4b::stop (std::runtime_error) naming z[1]; nothing is written");
     }
 
     // C4
@@ -224,11 +226,13 @@ int main() {
               "C5 keep_history = false: one row, drawn from the current labels");
         AI4BayesCode::state_map nd;
         nd["z"] = arma::vec(N, arma::fill::zeros);
-        bool runtime_error = false;
-        try { (void)m.predict_at(nd); }
-        catch (const std::runtime_error&) { runtime_error = true; }
-        catch (const std::exception&) {}
-        check(runtime_error, "C5 a non-empty new_data throws std::runtime_error");
+        const std::mt19937_64 rng3 = predict_rng(m);
+        bool threw = false;
+        AI4BayesCode::history_map p3;
+        try { p3 = m.predict_at(nd); } catch (const std::exception&) { threw = true; }
+        check(!threw && p3.size() == 1 && p3.count("y_rep") &&
+              same_mat(p3.at("y_rep"), yrep_ref(zm, -1.0, 1.0, 0.8, rng3)),
+              "C5 a new_data key that is not a data input is ignored: y_rep from the current labels");
     }
 
     // C6

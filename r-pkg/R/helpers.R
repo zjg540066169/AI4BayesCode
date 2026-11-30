@@ -485,7 +485,7 @@ ai4bayescode_perf_hint <- function(wall_sec,
 #' Model-independent posterior diagnostics and plot
 #'
 #' @description Computes per-parameter convergence diagnostics (split-R-hat,
-#'   bulk/tail ESS, MCSE, mean/sd/median/90\% CI via the \pkg{posterior} package)
+#'   bulk/tail ESS, mean/sd/median/90\% CI via the \pkg{posterior} package)
 #'   from a named list of posterior draws, and returns a combined
 #'   trace + autocorrelation + density plot (via \pkg{bayesplot}, with a base-R
 #'   fallback when bayesplot is absent). Shipped so generated

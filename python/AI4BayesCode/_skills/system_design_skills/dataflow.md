@@ -121,7 +121,7 @@ ai4bayescode_plot_dag visual check and validator Check #6.
 Topology is **read from the model's own prior code, not invented**:
 if the wrapper sets a slot `a_smooth` and the log-density uses it as
 the IG shape of `sigma_rw2`, the context edge is
-`a_smooth -> log_sigma_rw2`. Examples whose priors are hardcoded
+`a_smooth -> sigma_rw2`. Examples whose priors are hardcoded
 constants with no named slot (e.g. `mu ~ N(0, 100^2)`,
 `sigma ~ Jeffreys`) correctly have NO context edges -- the generative
 DAG then equals the predict DAG.
@@ -152,12 +152,12 @@ Example: `y_rep ~ N(X * beta + alpha, sigma^2)`.
 
 **Invariant -- every wrapper that expects Layer 3 R3 (posterior-
 predictive p-values + LOO) to run MUST register a stochastic
-refresher for `y_rep`.** Documented exceptions:
+refresher for `y_rep`.** Examples:
 - `SpikeSlabSinhBijection` -- a pedagogical TOY (single coefficient;
-  sigma/pi/slab_sd all fixed) demonstrating the sinh RJMCMC
-  bijection. It has NO R binding and NO predict DAG by design;
-  ratified as a documented exception (a 1-coef predictive has no
-  scientific value). Do NOT replicate this in real samplers.
+  sigma is DATA, the known noise SD; slab_sd = 5 and pi_inclusion =
+  0.5 are SETTINGS with defaults) demonstrating the sinh RJMCMC
+  bijection. It has R and Python bindings and the predict DAG
+  `x, beta, sigma -> y_rep` with a stochastic `y_rep` refresher.
 - All shipped `GBart*` wrappers register y_rep refreshers
   appropriate to their observation family.
 
@@ -177,13 +177,15 @@ esp. Sec.1 and the GP / random-effects examples. Operational rules:
 `codegen_r_runner.md` Sec.10 R3 emission.
 
 **History-mode shadow carve-out (Q5 Ruling A, 2026-05-15).**
-`keep_history=TRUE` `predict_at` MAY use a manual per-draw loop ONLY
+The history path of `predict_at` (`keep_history=TRUE`,
+`last_draw_only=false`) MAY use a manual per-draw loop ONLY
 when the per-draw quantities are tree forests (bart/genbart/softbart)
-or `joint_nuts_block` sub-params, which the framework's
-replaced-key validation (data_inputs  U  block names) structurally
-cannot accept. The loop MUST use the SAME generative formula as the
-registered refreshers (verified by an equivalence / R-reference
-gate). The STATEFUL (`keep_history=FALSE`) path MUST still route
+or `joint_nuts_block` sub-params that are not predict-DAG sources,
+which the framework's replaced-key validation (data_inputs  U  block
+names  U  predict-DAG sources) cannot accept. The loop MUST use the
+SAME generative formula as the registered refreshers (verified by an
+equivalence / R-reference gate). The single-draw path (`keep_history=FALSE`, or
+`last_draw_only=true`) MUST still route
 through `impl_->predict_at` -- no shadow there -- and `ai4bayescode_plot_dag` must
 still reflect the fully reconstructed predict DAG.
 `examples/BartNoise.cpp` is conformant under this carve-out. See
@@ -234,36 +236,49 @@ same kernel state.
 
 ## 7. set_current(state_map) -- dispatcher contract
 
+Authoritative key contract: `skills/stateful_interface.md`; the rules
+below state the same contract.
+
 Every user-facing wrapper implements `set_current` as a pure
 dispatcher taking `const AI4BayesCode::state_map&` (name -> arma::vec;
 NEVER `Rcpp::List` -- the class body is compiled by both the Rcpp and
 the pybind11 module blocks). The body is a sequence of
-`auto it = params.find("key"); if (it != params.end())` branches.
+`auto it = params.find("key"); if (it != params.end())` branches,
+preceded by the ignored-key warning of rule 2 as its first statement.
 The contract:
 
 1. **Accept any subset of the supported keys in a single call.**
    `set_current(list(X = X_new, y = r, sigma = s))` runs all three
-   atomically.
+   atomically. The supported keys include every DATA argument of the
+   constructor under its constructor name, and `get_current(TRUE)`
+   returns each of them in `set_current`'s encoding.
 
-2. **Silently ignore unknown keys.** Callers often round-trip
-   `set_current(get_current())`, which carries every tracked scalar
-   / vector. Don't `ai4b::stop` on unknown keys -- that breaks the
-   round-trip.
+2. **Ignore unknown keys with ONE warning.** The first statement is
+   `ai4b::warn_ignored_set_current_keys("<Class>::set_current", params,
+   {<every accepted key>})`: a key outside that list (a typo, a
+   STRUCTURE argument name) changes nothing and produces one warning
+   that names it and lists the accepted keys; the accepted keys of the
+   same call are applied. Never `ai4b::stop` on an unknown key.
 
-3. **Reject ONLY keys that would be semantically impossible to
-   overwrite.** Examples:
+3. **Accept read-only keys with no effect.** A key that
+   `get_current()` returns but that cannot be written is in the
+   accepted list: whatever its value, it changes nothing and produces
+   no warning, so `set_current(get_current())` round-trips. Examples:
    - `f_bart` / `log_f` -- tree forest has no unique inverse from
-     fitted values.
+     fitted values (`set_tree` restores a forest).
    - any output of a deterministic refresher -- caller should
      update the UPSTREAM key instead.
-   Error message must be clear and point at the valid keys.
 
 4. **Validate type and dimension** for every accepted key; emit
    `ai4b::stop("...")` with a precise mismatch message ("row count
    50 does not match current n = 100"). Do NOT let bad input
    propagate into the kernel.
 
-5. **Keep shared_data in sync** after the Tier B call (see Sec.3).
+5. **Keep shared_data in sync** after the Tier B call (see Sec.3),
+   and every other copy that `step()` uses (a wrapper cache such as
+   `N_` or a cached design, a member that a refresher lambda uses), so
+   that `get_current(TRUE)` returns the written value after `step(1)`
+   (validator R1 set_current (3)).
 
 6. **Refresh cached Tier A state** (fit vectors, dimension caches)
    atomically with the Tier B update, so a subsequent
@@ -273,14 +288,14 @@ The contract:
 7. **Never call `step()` from inside `set_current`.** set_current
    is pure rebinding; the outer sampler decides when to advance.
 
-8. **Document supported / rejected / ignored keys** in a leading
+8. **Document accepted / read-only / ignored keys** in a leading
    comment block on the method. The codegen agent reads these
    comments when generating derived wrappers.
 
 9. **Not for kernel-control.** `set_current` is for state injection
    (parameters, data). It is NOT the vehicle for kernel-behavior
-   configuration -- freezing / unfreezing sub-kernels, re-adapting
-   NUTS metric, etc. Those go through the kernel-control methods
+   configuration -- freezing / unfreezing sub-kernels, re-tuning the
+   NUTS step size, etc. Those go through the kernel-control methods
    defined in `interface.md Sec.1` (`freeze` / `unfreeze` /
    `get_frozen` / `readapt_NUTS`), not `set_current`. Rationale:
    `set_current` semantics stay "pure state dispatcher"; kernel
@@ -361,27 +376,29 @@ Every wrapper accepts `keep_history = false` (default) or `true` via
 the constructor. When true:
 - every `step()` call pushes the current state into a per-block
   history buffer,
-- BART-family blocks ALSO serialize the live tree ensemble
-  (`serialize_live_trees()`) so predict_at can replay per-draw
-  predictions;
+- BART-family blocks ALSO store the forest of each sweep only when
+  the wrapper also sets `keep_tree = true` (`set_keep_tree(true)`);
+  predict_at at new X in history mode requires it;
 - memory grows ~linearly with iteration count.
 
-`get_history()` returns an aggregated `history_map` (name -> arma::mat) with one entry
-per block (scalar history -> `NumericVector` of length n_draws,
-vector history -> `NumericMatrix` of (n_draws x dim)).
+`get_history()` returns a `history_map` (name -> arma::mat): every
+entry is a matrix with one row per recorded sweep (a scalar is
+n_draws x 1, a vector n_draws x dim), all with the same row count
+(validator R1). Row shapes of `get_history()` and `predict_at()`:
+`skills/stateful_interface.md` Sec.5, Sec.7.
 
 ### Invariants
 
 - `keep_history` is set ONCE at construction; there is no runtime
   toggle. Adding one would require careful burnin semantics.
-- When `keep_history = true`, `predict_at` on a BART-family wrapper
-  can return EITHER the current-state prediction OR the full
-  (n_draws x n_test) matrix over history -- document which in the
-  wrapper's header. The full matrix at new X is computed from the
+- When `keep_history = true`, `predict_at(new_data)` on a
+  BART-family wrapper returns the full (n_draws x n_test) matrix over
+  history, and `predict_at(new_data, TRUE)` one row from the current
+  draw. The full matrix at new X is computed from the
   forest of each stored draw, which the block stores only with
-  `keep_tree = true`; the shipped BART-family examples (BartNoise,
-  SoftBartNoise, the four GBart* wrappers, VCBart) raise an error at
-  new X without it.
+  `keep_tree = true`; with `keep_tree = false` and more than one
+  stored draw, that call raises `ai4b::stop` saying to construct with
+  `keep_tree = TRUE`.
 - `clear_history()` (interface.md Sec.1) empties the history buffers
   of every block and the wrapper's own per-sweep members
   (`clear_extra_history_()`); the current state, the RNG streams and

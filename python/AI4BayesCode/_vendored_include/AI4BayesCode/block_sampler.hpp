@@ -395,8 +395,9 @@ public:
     }
 
     /**
-     * Re-tune kernel-level adaptation state (mass matrix, step size,
-     * dual-averaging accumulators) WITHOUT advancing chain state.
+     * Re-tune kernel-level adaptation state (step size and
+     * dual-averaging accumulators; the mass matrix is kept) WITHOUT
+     * advancing chain state.
      * Default: no-op (only called when supports_readapt() is true).
      *
      * NUTS-family blocks override to:

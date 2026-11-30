@@ -22,7 +22,12 @@
 //    C6  clear_history() with S as a per-draw buffer
 //        (clear_history_contract.hpp): after k1 sweeps, clear_history() and
 //        k2 sweeps, S has k2 rows and equals the last k2 rows of a run
-//        without the call.
+//        without the call;
+//    C7  the DATA keys t and delta (dynamic N led by t): t written alone with
+//        a new N clears the history and step() raises until delta is written
+//        with that N; both values then survive step(); a t above edges[K], a
+//        delta not in {0, 1} and a delta of another length raise and change
+//        nothing; edges (STRUCTURE) is ignored and changes nothing.
 // ============================================================================
 #include <armadillo>
 #include <cmath>
@@ -206,6 +211,40 @@ int main() {
     // C6
     clear_history_check::run("C6 clear_history() and predict_at",
                              [&] { return contract_model(t, delta, edges, nd); }, 40, 30);
+
+    // C7
+    {
+        PehSurvival m7(t, delta, edges, 0.01, 0.01, 21, true);
+        m7.step(5);
+        const std::size_t n2 = 120;
+        const arma::vec t2 = t.head(n2) * 1.01, d2 = 1.0 - delta.head(n2);
+        AI4BayesCode::state_map st; st["t"] = t2;
+        m7.set_current(st);
+        const bool cleared = m7.get_history().at("lambda").n_rows == 1;
+        bool raised = false;
+        try { m7.step(1); } catch (const std::exception&) { raised = true; }
+        AI4BayesCode::state_map sd; sd["delta"] = d2;
+        m7.set_current(sd);
+        m7.step(3);
+        const auto g7 = m7.get_current(true);
+        check(cleared && raised && same_bits(g7.at("t"), t2) && same_bits(g7.at("delta"), d2) &&
+              m7.get_history().at("lambda").n_rows == 3,
+              "C7 t alone with a new N clears the history, step() raises until delta "
+              "has that N, and both survive step()");
+        AI4BayesCode::state_map bad_t, bad_d, bad_n, ign;
+        bad_t["t"] = arma::vec(n2, arma::fill::value(31.0));
+        bad_d["delta"] = arma::vec(n2, arma::fill::value(0.5));
+        bad_n["delta"] = arma::vec(n2 + 1, arma::fill::ones);
+        ign["edges"] = 2.0 * edges;
+        const auto b7 = m7.get_current(true);
+        const bool r_t = throws(m7, bad_t), r_d = throws(m7, bad_d), r_n = throws(m7, bad_n);
+        const bool r_ign = throws(m7, ign);
+        const auto a7 = m7.get_current(true);
+        bool same7 = a7.size() == b7.size();
+        for (const auto& kv : b7) same7 = same7 && a7.count(kv.first) && same_bits(kv.second, a7.at(kv.first));
+        check(r_t && r_d && r_n && !r_ign && same7,
+              "C7 invalid t / delta raise and change nothing; edges is ignored");
+    }
 
     const int n_fail = g_fail + clear_history_check::failures();
     std::printf("%s (%d failure%s)\n", n_fail ? "FAILED" : "ALL PASSED", n_fail,

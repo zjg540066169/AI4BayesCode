@@ -5,8 +5,8 @@
 # called); a wrapper whose own clear_history takes no argument gets that one;
 # a class derived from a wrapper that declares clear_history() gets that one.
 # The other entries use static_cast, so a wrapper that redeclares a mixin
-# forwarder with another signature does not compile. ARDLasso (no mixin)
-# takes last_draw_only and the no-argument predict_at().
+# forwarder with another signature does not compile. ARDLasso takes
+# last_draw_only and the mixin's no-argument predict_at().
 # These compile C++, so they are skipped on CRAN.
 
 .kc_prelude <- r"---(

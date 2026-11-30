@@ -50,22 +50,23 @@
 //   set.seed(2026)
 //   G <- 10; n_per <- 20; n <- G * n_per; K <- 3
 //   edges <- c(0, 2, 5, 30); lambda_true <- c(0.5, 1.0, 1.5); theta <- 2
-//   w_true <- rgamma(G, theta, theta); z <- rep(0:(G-1), each = n_per)
+//   w_true <- rgamma(G, theta, theta); z <- rep(0:(G-1), each = n_per)   # Gamma(shape theta, RATE theta); E = 1
 //   # Simulate PEH times with per-group frailty; then admin censoring.
 //   T <- numeric(n); cumH <- cumsum(c(0, lambda_true * diff(edges)))
-//   for (i in seq_len(n)) { u <- runif(1); Ht <- -log(1-u); Hb <- Ht / w_true[z[i] + 1]
+//   for (i in seq_len(n)) { u <- runif(1); Ht <- -log(1-u); Hb <- Ht / w_true[z[i] + 1]   # u ~ U(0, 1); E = 0.5
 //     k <- max(which(cumH <= Hb))
 //     T[i] <- if (k > K) edges[K+1] + (Hb - cumH[K+1]) / lambda_true[K]
 //             else       edges[k]   + (Hb - cumH[k])   / lambda_true[k] }
 //   censor <- 20; delta <- as.integer(T <= censor); t_obs <- pmin(T, censor)
-//   t_test <- c(1, 5, 10); g_test <- 0  # query times of S(t | g), group g = 0 (0-based)
+//   t_test <- c(1, 5, 10); z_test <- c(0, 0, 0)  # query times of S(t | z), group z = 0 (0-based) for each
 //   run <- ai4bayescode_run_chains(
-//       model_ctor = function(seed) new(PehSharedFrailty, t_obs, delta, as.numeric(z), G,
-//                                       edges, theta, 0.01, 0.01, seed, TRUE),
+//       model_ctor = function(seed) new(PehSharedFrailty, t_obs, delta, as.numeric(z), G = G,
+//                                       edges = edges, theta = theta, a0 = 0.01, b0 = 0.01,
+//                                       rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 3000, n_keep = 5000)
 //   print(ai4bayescode_rhat_summary(run))                     # CROSS-chain R-hat / ESS
 //   print(ai4bayescode_diagnose(run$histories[[1]])$summary)  # chain 1 summary
-//   pred <- predict(run, list(t = t_test, g = g_test), pool = FALSE)   # predict for all chains
+//   pred <- predict(run, list(t = t_test, z = z_test), pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]                                           # prediction in the first chain
 
 // @example:python
@@ -74,24 +75,25 @@
 //   G, n_per, K = 10, 20, 3; edges = np.array([0., 2., 5., 30.])
 //   lam_true = np.array([0.5, 1.0, 1.5]); theta = 2.0
 //   rng = np.random.default_rng(2026)
-//   w_true = rng.gamma(theta, 1/theta, size=G)
+//   w_true = rng.gamma(theta, 1/theta, size=G)   # Gamma(shape theta, SCALE 1/theta); E = 1
 //   z = np.repeat(np.arange(G), n_per)
 //   n = G * n_per; cumH = np.concatenate([[0.], np.cumsum(lam_true * np.diff(edges))])
 //   T = np.empty(n)
 //   for i in range(n):
-//       u = rng.uniform(); Ht = -np.log1p(-u); Hb = Ht / w_true[z[i]]
+//       u = rng.uniform(); Ht = -np.log1p(-u); Hb = Ht / w_true[z[i]]   # u ~ U(0, 1); E = 0.5
 //       k = int(np.searchsorted(cumH, Hb, side='right') - 1)
 //       if k >= K: T[i] = edges[K] + (Hb - cumH[K]) / lam_true[K-1]
 //       else:      T[i] = edges[k] + (Hb - cumH[k]) / lam_true[k]
 //   censor = 20.; delta = (T <= censor).astype(float); t_obs = np.minimum(T, censor)
-//   t_test = np.array([1.0, 5.0, 10.0]); g_test = np.array([0.0])  # query times of S(t | g), group g = 0
+//   t_test = np.array([1.0, 5.0, 10.0]); z_test = np.zeros(3)  # query times of S(t | z), group z = 0 for each
 //   run = ai.run_chains(
-//       factory = lambda seed: Mod.PehSharedFrailty(t_obs, delta, z.astype(float), G, edges,
-//                                                   theta, 0.01, 0.01, seed, True),
+//       factory = lambda seed: Mod.PehSharedFrailty(t_obs, delta, z.astype(float), G=G, edges=edges,
+//                                                   theta=theta, a0=0.01, b0=0.01,
+//                                                   rng_seed=seed, keep_history=True),
 //       seeds = (101, 202, 303, 404), n_burn=3000, n_keep=5000)
 //   print(ai.rhat_summary(run))                    # CROSS-chain R-hat / ESS
 //   summary, plot_fn = ai.diagnose(run[0]["hist"]); print(summary)
-//   pred = ai.predict(run, {"t": t_test, "g": g_test}, pool=False)   # predict for all chains
+//   pred = ai.predict(run, {"t": t_test, "z": z_test}, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                                            # prediction in the first chain
 // @example:end
 
@@ -132,6 +134,35 @@ using AI4BayesCode::piecewise_exponential_gibbs_block_config;
 using AI4BayesCode::frailty_gamma_gibbs_block;
 using AI4BayesCode::frailty_gamma_gibbs_block_config;
 
+namespace {
+
+// S_i = exp(-w[z_i] H_0(t_i)) for each query pair (t_i, z_i), with H_0(t) =
+// sum_k lambda_k max(0, min(t, e_k) - e_{k-1}) over the bins (e_{k-1}, e_k]
+// of `edges`; z holds 0-based group indices.
+inline arma::vec frailty_survival(const arma::vec& t, const arma::vec& z,
+                                  const arma::vec& lambda, const arma::vec& w,
+                                  const arma::vec& edges) {
+    if (z.n_elem != t.n_elem)
+        ai4b::stop("PehSharedFrailty: S is defined for one z per t; z has length %d and t "
+                   "has length %d", (int)z.n_elem, (int)t.n_elem);
+    const std::size_t K = edges.n_elem - 1;
+    arma::vec S(t.n_elem);
+    for (std::size_t i = 0; i < t.n_elem; ++i) {
+        const double w_g = w[static_cast<std::size_t>(z[i])];
+        double H = 0.0;
+        for (std::size_t k = 0; k < K; ++k) {
+            const double lo = edges[k];
+            const double hi = std::min(t[i], edges[k + 1]);
+            const double dur = hi - lo;
+            if (dur > 0.0) H += lambda[k] * dur;
+        }
+        S[i] = std::exp(-w_g * H);
+    }
+    return S;
+}
+
+}  // namespace
+
 class PehSharedFrailty : public AI4BayesCode::kernel_control_mixin<PehSharedFrailty> {
     friend class AI4BayesCode::kernel_control_mixin<PehSharedFrailty>;
 public:
@@ -157,6 +188,9 @@ public:
         const std::size_t n = t.n_elem;
         const std::size_t K = edges.n_elem - 1;
         const std::size_t G_sz = static_cast<std::size_t>(G);
+        check_t_(t, edges[K], "PehSharedFrailty");
+        check_delta_(delta, n, "PehSharedFrailty");
+        check_z_(z, n, G_sz, "PehSharedFrailty");
 
         // ---- shared_data --------------------------------------------------
         impl_->data().set("t",     t);
@@ -171,13 +205,14 @@ public:
         arma::vec expanded_w_init(n, arma::fill::ones);
         impl_->data().set("expanded_w", expanded_w_init);
 
-        // Deterministic refresher: expanded_w[i] = w[z[i]] each sweep.
+        // Deterministic refresher: expanded_w[i] = w[z[i]] each sweep, one
+        // entry per element of the current z.
         impl_->data().register_refresher("expanded_w",
-            [n](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
                 const arma::vec& w = d.get("w");
                 const arma::vec& z_local = d.get("z");
-                arma::vec out(n);
-                for (std::size_t i = 0; i < n; ++i)
+                arma::vec out(z_local.n_elem);
+                for (std::size_t i = 0; i < z_local.n_elem; ++i)
                     out[i] = w[static_cast<std::size_t>(z_local[i])];
                 return out;
             });
@@ -186,19 +221,31 @@ public:
         impl_->data().declare_dependencies("w",      {"t", "delta", "z", "lambda"});
         impl_->data().declare_dependencies("lambda", {"t", "delta", "expanded_w"});
         impl_->data().declare_invalidates("w", {"expanded_w"});
+        // set_current recomputes expanded_w after every write of w or z.
+        impl_->data().declare_refreshed_after_set_current({"expanded_w"});
 
         // ---- Predict DAG ---------------------------------------------------
-        // S(t | g) = exp(-w_g H_0(t)), H_0 from lambda and the interval edges.
-        // Data inputs of predict_at: "t" (the query times, the training times
-        // when not supplied) and "g" (one group index; no training value, so
-        // S is not computed without it).
-        impl_->data().declare_data_input("t");
-        impl_->data().declare_data_input("g");
+        // S(t_i | z_i) = exp(-w_{z_i} H_0(t_i)) at each query pair (t_i, z_i),
+        // H_0 from lambda and the interval edges. Data inputs of predict_at:
+        // t (query times) and z (0-based group of each query time), one
+        // co-indexed group in which z labels the rows; each takes its
+        // training value when not supplied. z alone gives new groups to the
+        // training times; t without z withholds z, and S with it. The
+        // refresher computes S from exactly its five parents. No block invalidates
+        // S (the sweep does not use it); predict_at installs t, z, lambda and
+        // w in every call, so the predict walk recomputes S.
+        impl_->data().declare_data_input_group({"t", "z"});
+        impl_->data().declare_data_input_labels({"z"});
         impl_->data().declare_predict_edges("t",      {"S"});
-        impl_->data().declare_predict_edges("g",      {"S"});
+        impl_->data().declare_predict_edges("z",      {"S"});
         impl_->data().declare_predict_edges("lambda", {"S"});
         impl_->data().declare_predict_edges("w",      {"S"});
         impl_->data().declare_predict_edges("edges",  {"S"});
+        impl_->data().register_refresher("S",
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                return frailty_survival(d.get("t"), d.get("z"), d.get("lambda"),
+                                        d.get("w"), d.get("edges"));
+            });
 
         // ---- Frailty block: samples w[G] each sweep ----------------------
         {
@@ -231,13 +278,16 @@ public:
                 std::make_unique<piecewise_exponential_gibbs_block>(std::move(cfg)));
         }
 
-        impl_->set_keep_history(keep_history_);
+        N_ = n;
+        impl_->data().refresh_key("S");   // S at the training (t, z) and the initial draw
+        if (keep_history_) impl_->set_keep_history(true);
     }
 
     // ---- Six-method R-facing contract -----------------------------------
     void step() { step(1); }
     void step(int n_steps) {
         if (n_steps < 0) ai4b::stop("PehSharedFrailty::step: n_steps must be non-negative");
+        check_same_N_("PehSharedFrailty::step");   // before any sweep
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -249,14 +299,34 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA keys under their constructor names:
+    /// t, delta and z (length N each; z holds the 0-based group labels).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            out["t"]     = impl_->data().get("t");
+            out["delta"] = impl_->data().get("delta");
+            out["z"]     = impl_->data().get("z");
+        }
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
-        // w and lambda are the states of the frailty block (child 0) and the
-        // piecewise-exponential block (child 1). Both are checked (length G
-        // and K, positive and finite) before anything is written; each block
-        // then holds its value, and the shared copies, with expanded_w, are
-        // written from the blocks.
-        auto it1 = params.find("lambda");
-        auto it2 = params.find("w");
+        // 1. Keys outside this list are ignored, with one warning (G and
+        //    edges, the STRUCTURE arguments, among them).
+        ai4b::warn_ignored_set_current_keys("PehSharedFrailty::set_current", params,
+            {"lambda", "w",            // parameters
+             "expanded_w",             // read-only: w[z], recomputed from w and z
+             "t", "delta", "z"});      // DATA, constructor names
+        const auto end  = params.end();
+        const auto it1  = params.find("lambda"), it2 = params.find("w"),
+                   it_t = params.find("t"), it_d = params.find("delta"),
+                   it_z = params.find("z");
+
+        // 2. Validate every key; nothing is written before this block ends,
+        //    so a call that raises changes nothing. w and lambda are the
+        //    states of the frailty block (child 0) and the piecewise-
+        //    exponential block (child 1): length G and K, positive and finite.
         auto check = [](const arma::vec& v, std::size_t len, const char* key) {
             if (v.n_elem != len)
                 ai4b::stop("PehSharedFrailty::set_current: %s must have length %d",
@@ -266,33 +336,66 @@ public:
                     ai4b::stop("PehSharedFrailty::set_current: %s entries must "
                                "be positive and finite", key);
         };
-        if (it1 != params.end()) check(it1->second, impl_->child(1).dim(), "lambda");
-        if (it2 != params.end()) check(it2->second, impl_->child(0).dim(), "w");
-        if (it1 != params.end()) {
+        if (it1 != end) check(it1->second, impl_->child(1).dim(), "lambda");
+        if (it2 != end) check(it2->second, impl_->child(0).dim(), "w");
+        const arma::vec& edges = impl_->data().get("edges");
+        std::size_t N_new = N_;               // the length of t in this call, else the current N
+        if (it_t != end) {
+            check_t_(it_t->second, edges[edges.n_elem - 1], "PehSharedFrailty::set_current");
+            N_new = it_t->second.n_elem;
+        }
+        if (it_d != end) check_delta_(it_d->second, N_new, "PehSharedFrailty::set_current");
+        if (it_z != end)
+            check_z_(it_z->second, N_new, impl_->child(0).dim(), "PehSharedFrailty::set_current");
+
+        // 3. Write every copy step() uses. t, delta and z are the shared keys
+        //    of the contexts of both blocks, built in every sweep. Dynamic N led
+        //    by t: t may be written alone with a new N, and delta and z
+        //    afterwards with that N; step() raises while their lengths differ.
+        if (it_t != end) {
+            impl_->data().set("t", it_t->second);
+            if (N_new != N_) {
+                if (keep_history_) clear_history();   // the mixin's
+                N_ = N_new;
+            }
+        }
+        if (it_d != end) impl_->data().set("delta", it_d->second);
+        if (it_z != end) {
+            impl_->data().set("z", it_z->second);
+            impl_->data().refresh_key("expanded_w");   // w[z] of the new z
+        }
+        // Each block then holds its value, and the shared copies, with
+        // expanded_w, are written from the blocks.
+        if (it1 != end) {
             impl_->child(1).set_current(it1->second);
             impl_->sync_child(1);
         }
-        if (it2 != params.end()) {
+        if (it2 != end) {
             impl_->child(0).set_current(it2->second);
             impl_->sync_child(0);   // also recomputes expanded_w
         }
+        // S is not used by step(); predict_at recomputes it in every call.
     }
 
     AI4BayesCode::history_map get_history() const { return impl_->get_history(); }
     AI4BayesCode::dag_info    get_dag()     const { return impl_->get_dag(); }
 
-    /// Survival function of group g, S(t_q | g) = exp(-w_g H_0(t_q)), at the
-    /// query times new_data["t"] (n_q values), with H_0(t) = sum_k lambda_k
-    /// max(0, min(t, e_k) - e_{k-1}); new_data["g"] is one 0-based group
-    /// index, an integer with 0 <= g < G (anything else raises an error, also
-    /// when t is not given).
+    /// Survival function of each query pair (t_i, z_i), S(t_i | z_i) =
+    /// exp(-w_{z_i} H_0(t_i)), with H_0(t) = sum_k lambda_k
+    /// max(0, min(t, e_k) - e_{k-1}). new_data["t"] holds the query times and
+    /// new_data["z"] the 0-based group of each, integers with 0 <= z < G; t
+    /// and z are one co-indexed group of data inputs (z labels the rows):
+    ///   neither given (e.g. predict_at(list())): the training t and z;
+    ///   z alone: new groups for the training times (length N);
+    ///   t and z: one z per element of t;
+    ///   t alone: z is withheld, so S is not computed, and the call raises.
+    /// A key other than t and z (g of earlier versions among them) is
+    /// ignored, with one warning.
     /// Returns "S" with one row per draw:
     ///   keep_history TRUE, last_draw_only FALSE: row d from lambda and w of
     ///     stored draw d (row d of get_history()), n_draws x n_q;
     ///   last_draw_only TRUE, or keep_history FALSE: one row from the current
     ///     lambda and w, 1 x n_q.
-    /// Without "g" (e.g. predict_at(list())) the result is empty; without "t"
-    /// the query times are the training times t.
     /// predict_at(new_data) = predict_at(new_data, last_draw_only = false).
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data) const {
         return predict_at(new_data, /*last_draw_only=*/false);
@@ -303,76 +406,119 @@ public:
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
                                          bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
-        // A key that is not a declared data input is ignored, with a warning
-        // that names it and the declared data inputs (1.1.2 ignored it).
-        ai4b::warn_ignored_predict_keys("PehSharedFrailty::predict_at", new_data,
-                                        impl_->data().valid_predict_inputs());
+        // A key that is not a declared data input (t, z) is ignored, with one
+        // warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("PehSharedFrailty::predict_at", new_data, inputs);
+
+        const auto it_tq = new_data.find("t"), it_zq = new_data.find("z");
+        const bool t_given = it_tq != new_data.end(), z_given = it_zq != new_data.end();
+        // t without z withholds z, and S, whose parents include z: nothing is
+        // reachable.
+        if (t_given && !z_given)
+            ai4b::stop("PehSharedFrailty::predict_at: t is given without z; z, the "
+                       "0-based group of each query time, is withheld, so S(t | z) is "
+                       "not computed. Give z (one per element of t) with t, or z alone "
+                       "(length N = %d) for new groups at the training times.",
+                       static_cast<int>(impl_->data().get("t").n_elem));
+        // Data inputs: the supplied value, else the training value.
+        block_context data_in;
+        data_in["t"] = t_given ? it_tq->second : impl_->data().get("t");
+        data_in["z"] = z_given ? it_zq->second : impl_->data().get("z");
+        const arma::vec& t_q = data_in["t"];
+        const arma::vec& z_q = data_in["z"];
+        if (z_q.n_elem != t_q.n_elem)
+            ai4b::stop("PehSharedFrailty::predict_at: z has length %d and t has length "
+                       "%d (%s); z holds one 0-based group per query time",
+                       static_cast<int>(z_q.n_elem), static_cast<int>(t_q.n_elem),
+                       t_given ? "the t of this call" : "the training t");
+        // z indexes w; G = number of frailties = dim of the frailty block
+        // (child 0).
+        check_z_(z_q, z_q.n_elem, impl_->child(0).dim(), "PehSharedFrailty::predict_at");
+
         AI4BayesCode::history_map out;
-        auto it_tq = new_data.find("t"); auto it_g = new_data.find("g");
-        if (it_g == new_data.end()) return out;
-
-        // g indexes w; G = number of frailties = dim of the frailty block
-        // (child 0). g is checked whenever it is given, also without t.
-        const std::size_t G = impl_->child(0).dim();
-        const arma::vec& g_in = it_g->second;
-        if (g_in.n_elem != 1)
-            ai4b::stop("PehSharedFrailty::predict_at: g must be one group index "
-                       "(got %d values); g is an integer with 0 <= g < G = %d.",
-                       static_cast<int>(g_in.n_elem), static_cast<int>(G));
-        const double g_val = g_in[0];
-        if (!std::isfinite(g_val) || g_val != std::floor(g_val) || g_val < 0.0 ||
-            g_val >= static_cast<double>(G))
-            ai4b::stop("PehSharedFrailty::predict_at: g = %g is not a group index; "
-                       "g must be an integer with 0 <= g < G = %d.",
-                       g_val, static_cast<int>(G));
-        const std::size_t g = static_cast<std::size_t>(g_val);
-
-        const arma::vec& t_q = (it_tq != new_data.end()) ? it_tq->second
-                                                         : impl_->data().get("t");
-
-        const arma::vec& edges_local = impl_->data().get("edges");
-        const std::size_t K = edges_local.n_elem - 1;
-
-        // Row r of `lambda_rows` and of `w_rows` is one draw of
-        // (lambda_1, ..., lambda_K) and of (w_0, ..., w_{G-1}).
-        arma::mat lambda_rows, w_rows;
-        if (use_history) {
-            const AI4BayesCode::history_map hist = impl_->get_history();
-            lambda_rows = hist.at("lambda");                     // n_draws x K
-            w_rows      = hist.at("w");                          // n_draws x G
-            if (lambda_rows.n_rows != w_rows.n_rows)
-                ai4b::stop("PehSharedFrailty::predict_at: %d stored draws of "
-                           "lambda and %d of w.",
-                           static_cast<int>(lambda_rows.n_rows),
-                           static_cast<int>(w_rows.n_rows));
-        } else {
-            lambda_rows = impl_->data().get("lambda").t();       // 1 x K
-            w_rows      = impl_->data().get("w").t();            // 1 x G
+        if (!use_history) {                            // one row, current draw
+            block_context replaced = data_in;
+            for (const char* k : {"lambda", "w"})      // the keys of the history loop
+                replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
+            return out;
         }
-
-        arma::mat S(lambda_rows.n_rows, t_q.n_elem);
-        for (std::size_t r = 0; r < lambda_rows.n_rows; ++r) {
-            const double w_g = w_rows(r, g);
-            for (std::size_t i = 0; i < t_q.n_elem; ++i) {
-                double H = 0.0;
-                for (std::size_t k = 0; k < K; ++k) {
-                    const double lo = edges_local[k];
-                    const double hi = std::min(t_q[i], edges_local[k + 1]);
-                    const double dur = hi - lo;
-                    if (dur > 0.0) H += lambda_rows(r, k) * dur;
-                }
-                S(r, i) = std::exp(-w_g * H);
+        // One row per stored draw: draw d of lambda and w (row d of
+        // get_history()) is installed in `replaced`, and impl_->predict_at
+        // computes row d of S.
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::mat& lambda_hist = hist.at("lambda");        // n_draws x K
+        const arma::mat& w_hist      = hist.at("w");             // n_draws x G
+        if (lambda_hist.n_rows != w_hist.n_rows)
+            ai4b::stop("PehSharedFrailty::predict_at: %d stored draws of "
+                       "lambda and %d of w.",
+                       static_cast<int>(lambda_hist.n_rows),
+                       static_cast<int>(w_hist.n_rows));
+        const arma::uword n_draws = lambda_hist.n_rows;
+        for (arma::uword d = 0; d < n_draws; ++d) {
+            block_context replaced = data_in;
+            replaced["lambda"] = lambda_hist.row(d).t();
+            replaced["w"]      = w_hist.row(d).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first, arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(d) = kv.second.t();
             }
         }
-        out["S"] = std::move(S);
         return out;
     }
 
 private:
+    // Checks of the DATA keys (constructor, set_current, predict_at). t: n > 0
+    // finite times with 0 < t <= edges[K] (the blocks bin every time in
+    // (0, edges[K]]). delta: n values, each 0 or 1. z: n integers with
+    // 0 <= z < G (0-based group labels).
+    static void check_t_(const arma::vec& t, double e_K, const char* where) {
+        if (t.n_elem == 0) ai4b::stop("%s: t has no elements", where);
+        for (arma::uword i = 0; i < t.n_elem; ++i)
+            if (!std::isfinite(t[i]) || !(t[i] > 0.0) || t[i] > e_K)
+                ai4b::stop("%s: t[%d] (0-based) = %g; every t must be finite with "
+                           "0 < t <= edges[K] = %g", where, (int)i, t[i], e_K);
+    }
+    static void check_delta_(const arma::vec& delta, std::size_t n, const char* where) {
+        if (delta.n_elem != n)
+            ai4b::stop("%s: delta has length %d, expected N = %d, the length of t",
+                       where, (int)delta.n_elem, (int)n);
+        for (arma::uword i = 0; i < delta.n_elem; ++i)
+            if (!(delta[i] == 0.0 || delta[i] == 1.0))
+                ai4b::stop("%s: delta[%d] (0-based) = %g; every delta must be 0 or 1",
+                           where, (int)i, delta[i]);
+    }
+    static void check_z_(const arma::vec& z, std::size_t n, std::size_t G, const char* where) {
+        if (z.n_elem != n)
+            ai4b::stop("%s: z has length %d, expected N = %d, the length of t",
+                       where, (int)z.n_elem, (int)n);
+        for (arma::uword i = 0; i < z.n_elem; ++i)
+            if (!std::isfinite(z[i]) || z[i] != std::floor(z[i]) || z[i] < 0.0 ||
+                z[i] >= static_cast<double>(G))
+                ai4b::stop("%s: z[%d] (0-based) = %g is not a group index; z must "
+                           "hold integers with 0 <= z < G = %d", where, (int)i, z[i], (int)G);
+    }
+    // t written alone with a new N leaves delta and z at the old length until
+    // they are written with that N; the blocks raise an error when they differ.
+    void check_same_N_(const char* where) const {
+        const std::size_t N_t = impl_->data().get("t").n_elem;
+        const std::size_t N_d = impl_->data().get("delta").n_elem;
+        const std::size_t N_z = impl_->data().get("z").n_elem;
+        if (N_t != N_d || N_t != N_z)
+            ai4b::stop("%s: t has length %d, delta length %d and z length %d; write "
+                       "the other keys with the same N first", where, (int)N_t,
+                       (int)N_d, (int)N_z);
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
+    std::size_t                      N_ = 0;
 };
 
 #ifdef AI4BAYESCODE_RCPP_MODULE
@@ -383,18 +529,34 @@ RCPP_MODULE(PehSharedFrailty_module) {
         .constructor<arma::vec, arma::vec, arma::vec, int, arma::vec, double, double, double, int, bool>(
             "Construct with: t, delta, z (group labels in {0..G-1}), G, "
             "edges (K+1 bin boundaries), theta (fixed frailty concentration), "
-            "a0 & b0 (Gamma prior on lambda_k), seed, keep_history.")
+            "a0 & b0 (Gamma prior on lambda_k), rng_seed, keep_history.")
         .method("step", (void (PehSharedFrailty::*)())    &PehSharedFrailty::step, "Run one sweep.")
         .method("step", (void (PehSharedFrailty::*)(int)) &PehSharedFrailty::step, "Run n sweeps.")
-        .method("get_current", &PehSharedFrailty::get_current)
-        .method("set_current", &PehSharedFrailty::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(PehSharedFrailty)
+        .method("set_current", &PehSharedFrailty::set_current,
+                "set_current(params): any subset, in any order, of the parameter keys "
+                "lambda (length K = length(edges) - 1) and w (length G), each entry "
+                "positive and finite; the read-only key expanded_w (w[z], recomputed "
+                "from w and z; a value given for it changes nothing); and the DATA keys "
+                "t (length N; event or censoring times, each finite with 0 < t <= "
+                "edges[K]), delta (length N; 1 = event, 0 = censored) and z (length N; "
+                "0-based group labels, integers with 0 <= z < G). Dynamic N led by t: t "
+                "may be written alone with a new N (with keep_history, the history is "
+                "cleared), then delta and z with that N; step() raises while their "
+                "lengths differ. G and edges are STRUCTURE arguments, fixed at "
+                "construction. Any other key, G and edges included, is ignored with one "
+                "warning; a call that raises changes nothing, and no history row is "
+                "added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (PehSharedFrailty::*)(const AI4BayesCode::state_map&) const)
                     &PehSharedFrailty::predict_at,
-                "predict_at(list(t = <query times>, g = <group, 0 <= g < G>)): S(t | g) "
-                "with one row per stored (lambda, w) draw (keep_history = TRUE), or one "
-                "row from the current draw (keep_history = FALSE). Without g the "
-                "result is empty; without t, S at the training times.")
+                "predict_at(list(t = <query times>, z = <0-based group of each, 0 <= z < "
+                "G>)): S(t | z) = exp(-w_z H_0(t)) at each pair (t_i, z_i), with one row "
+                "per stored (lambda, w) draw (keep_history = TRUE), or one row from the "
+                "current draw (keep_history = FALSE). t and z are co-indexed: without "
+                "both, the training t and z; z alone (length N) gives new groups to the "
+                "training times; t without z raises an error (z is withheld). Any other "
+                "key, g of earlier versions included, is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (PehSharedFrailty::*)(const AI4BayesCode::state_map&, bool) const)
                     &PehSharedFrailty::predict_at,
@@ -421,18 +583,33 @@ PYBIND11_MODULE(PehSharedFrailty, m) {
              "wired via a shared_data refresher.")
         .def("step", (void (PehSharedFrailty::*)())    &PehSharedFrailty::step, "Run one sweep.")
         .def("step", (void (PehSharedFrailty::*)(int)) &PehSharedFrailty::step, pybind11::arg("n_steps"))
-        .def("get_current", &PehSharedFrailty::get_current)
-        .def("set_current", &PehSharedFrailty::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(PehSharedFrailty)
+        .def("set_current", &PehSharedFrailty::set_current, pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter keys "
+             "lambda (length K = len(edges) - 1) and w (length G), each entry positive "
+             "and finite; the read-only key expanded_w (w[z], recomputed from w and z; "
+             "a value given for it changes nothing); and the DATA keys t (length N; "
+             "event or censoring times, each finite with 0 < t <= edges[K]), delta "
+             "(length N; 1 = event, 0 = censored) and z (length N; 0-based group "
+             "labels, integers with 0 <= z < G). Dynamic N led by t: t may be written "
+             "alone with a new N (with keep_history, the history is cleared), then "
+             "delta and z with that N; step() raises while their lengths differ. G "
+             "and edges are STRUCTURE arguments, fixed at construction. Any other key, "
+             "G and edges included, is ignored with one warning; a call that raises "
+             "changes nothing, and no history row is added.")
         .def("predict_at",
              (AI4BayesCode::history_map (PehSharedFrailty::*)(const AI4BayesCode::state_map&, bool) const)
                  &PehSharedFrailty::predict_at,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
-             "predict_at({'t': query_times, 'g': group}, last_draw_only=False), "
-             "0 <= g < G: S(t | g) with one row per stored (lambda, w) draw "
-             "(keep_history=True and last_draw_only=False), else one row from the "
-             "current draw. Without 'g' the result is empty; without 't', S at "
-             "the training times.")
+             "predict_at({'t': query_times, 'z': groups}, last_draw_only=False), "
+             "0 <= z < G (0-based, one per query time): S(t | z) = exp(-w_z H_0(t)) "
+             "with one row per stored (lambda, w) draw (keep_history=True and "
+             "last_draw_only=False), else one row from the current draw. t and z are "
+             "co-indexed: without both, the training t and z; 'z' alone (length N) "
+             "gives new groups to the training times; 't' without 'z' raises an error "
+             "(z is withheld). Any other key, 'g' of earlier versions included, is "
+             "ignored with one warning.")
         .def("get_dag",     &PehSharedFrailty::get_dag)
         .def("get_history", &PehSharedFrailty::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(PehSharedFrailty);
@@ -459,13 +636,13 @@ int main() {
 
     // ---- Simulate w_g ~ Gamma(theta, theta), T_i | w[z[i]] via inverse CDF ----
     std::mt19937_64 sim_rng(2026);
-    std::gamma_distribution<double> gam_w(theta, 1.0 / theta);
+    std::gamma_distribution<double> gam_w(theta, 1.0 / theta);   // Gamma(shape theta, SCALE 1/theta), i.e. rate theta; E[X] = 1
     arma::vec w_true(G); for (std::size_t g = 0; g < G; ++g) w_true[g] = gam_w(sim_rng);
     arma::vec z(n); for (std::size_t g = 0; g < G; ++g)
         for (std::size_t i = 0; i < n_per; ++i) z[g * n_per + i] = static_cast<double>(g);
     arma::vec cumH(K + 1); cumH[0] = 0.0;
     for (std::size_t k = 0; k < K; ++k) cumH[k + 1] = cumH[k] + lambda_true[k] * (edges[k+1] - edges[k]);
-    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    std::uniform_real_distribution<double> unif(0.0, 1.0);   // U(0, 1); E[X] = 0.5
     arma::vec t(n), delta(n);
     for (std::size_t i = 0; i < n; ++i) {
         const double u = unif(sim_rng);

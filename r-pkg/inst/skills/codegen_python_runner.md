@@ -62,7 +62,7 @@ the runner deliverables are independent (`.R` + `.py`).
 
 1. Create output folder if missing (default `./generated/<ClassName>/`).
 2. Do NOT write or edit `<folder>/<ClassName>.cpp` here. It was written in
-   Phase 4 with BOTH its `@example:python` and `@example:R` header blocks
+   Phase 4 with its `@example` header block(s) for the chosen backend(s)
    (`codegen_cpp.md` Sec.5 "Header `@example` block"). Copy this runner's DGP
    FROM the `.cpp`. Any `.cpp` edit is
    re-checked by a new validator from L1 (`validator.md` Sec.0.5).
@@ -118,7 +118,8 @@ unknown / blacklisted family -- BART, genBART, softbart, VI, HMM --
 raise) while `unfreeze()` is permissive (`unfreeze()` releases all,
 `unfreeze([])` raises); element-level freeze works only on PER-ELEMENT
 components, coupled ones (ORDERED / SIMPLEX / CORR_MATRIX / COV_MATRIX)
-raise; nested dot-paths and rjmcmc sub-keys are also valid names; batch
+raise; nested dot-paths and rjmcmc sub-keys (both frozen together) are also
+valid names; batch
 refreeze takes `quiet=True`. Show only what THIS model supports.
 
 The delivered `example_<ClassName>.py` MUST contain, in order:
@@ -131,8 +132,8 @@ The delivered `example_<ClassName>.py` MUST contain, in order:
    check numbers), no explanations of what the example does NOT
    contain -- an acronym with no context, or an absence-explanation,
    only confuses the audience.
-2. **AI4BayesCode.source call** -- exact same form as in the runner
-   template below.
+2. **AI4BayesCode.source call** -- the same bare relative form as the
+   skeleton below.
 3. **Compact constructor reference + doc() pointer** -- a SHORT
    comment block: the `mod.<ClassName>(...)` call shape with one brief
    comment per data argument, then ONE pointer line:
@@ -213,10 +214,17 @@ The delivered `example_<ClassName>.py` MUST contain, in order:
 
    Single-chain use is `seeds=[1]` (or the stateful API below); never
    a bespoke wrapper. For a model with a `bart_block` / `genbart_block` /
-   `softbart_block` child, the lambda also passes `keep_tree=True` (the
+   `softbart_block` child, the lambda and the stateful constructor of item 7
+   also pass `keep_tree=True` (the
    constructor argument of `examples/BartNoise.cpp`):
-   `AI4BayesCode.predict()` at `X_test` computes each kept draw from that
-   draw's forest, and the forests are stored only with `keep_tree=True`.
+   `AI4BayesCode.predict()` and `predict_at()` at `X_test` compute each kept
+   draw from that draw's forest, and the forests are stored only with
+   `keep_tree=True`. For exchangeable components (mixture / LDA / BNP, an HMM
+   with sampled emissions) the `AI4BayesCode.rhat_summary` call passes
+   `keys=[<EXCHANGEABLE_KEYS>, <one-column keys>], order_components=True`, as in
+   `examples/DPGaussianMixture.cpp` (sorting leaves a one-column key unchanged;
+   a vector key outside EXCHANGEABLE_KEYS goes in a second call without
+   `order_components`).
 7. **Stateful-API usage**, in order: `model.step()`,
    `model.get_history()`, `model.get_current()`,
    `model.predict_at({"<X>": X_test})`, then
@@ -307,7 +315,7 @@ y_rep = model.predict_at({})["y_rep"]        # posterior predictive at training 
 # model.set_current({"sigma": 1.0})
 # model.freeze(["sigma"])     # sigma stays 1.0; everything else keeps sampling
 # model.step(1)
-# model.get_frozen()          # -> ["sigma"]
+# model.get_frozen()          # -> ["sigma"] (["<joint>.sigma"] when sigma is a slot of a joint block)
 # model.unfreeze(["sigma"])   # resume sampling it
 #
 # Same thing in one line at construction:
@@ -337,8 +345,11 @@ def run_chain_<ClassName>(<data_args>, *, seed, n_burn, n_keep,
     if newdata is None:
         newdata = {}
     model = mod.<ClassName>(<data_args>, rng_seed=int(seed), keep_history=True)
+    # For a model with a bart / genbart / softbart child this call also passes
+    # keep_tree=True: predict_at() at new covariates computes each stored draw
+    # from that draw's forest.
     # Kernel-control (freeze/unfreeze): must be re-issued per worker.
-    # run_chain constructs a fresh model per chain (via multiprocessing.Pool);
+    # run_chain constructs a fresh model per chain (one call per chain);
     # freeze state does NOT auto-propagate from the outer scope. If you
     # want to pin sigma (probit) or hold any block, add the calls HERE:
     #   model.set_current({"sigma": 1.0})
@@ -367,13 +378,13 @@ def run_chain_<ClassName>(<data_args>, *, seed, n_burn, n_keep,
 **Note -- pre-slice vs. n_burn.** The standard body above pre-slices the
 history inside the runner, so it calls `AI4BayesCode.diagnose(..., n_burn=0)`
 (the draws are already burn-in-stripped). The periodic-readapt body below
-does NOT pre-slice and passes `n_burn=int(n_burn)` -- mixing these up (calling
+also pre-slices and passes `n_burn=0` -- mixing these up (calling
 `diagnose(..., n_burn=int(n_burn))` on already-sliced draws, or vice versa) is
 an easy mistake that silently drops or double-strips warmup.
 
 **Return-shape contract (harness helper).** `run_chain_<ClassName>`
 MUST return a dict whose `"hist"` is a dict of numpy arrays keyed by
-parameter name -- scalars as `(n_keep,)` 1-D arrays, vectors as
+parameter name -- scalars as `(n_keep, 1)` arrays, vectors as
 `(n_keep, dim)` 2-D arrays. NEVER a list-of-per-step-dicts (the R2
 `_stack_param` helper branches on `arr.ndim == 1`, so a list breaks
 it). This is exactly what `model.get_history()` returns. Multi-chain
@@ -404,7 +415,12 @@ Concrete example -- the constructor block for a BART model:
 #       X:            (N, p) float array   -- predictor matrix
 #       y:            (N,)   float array   -- response vector
 #       ntrees:       int    = 200         -- number of trees
-#       rng_seed:     int                  -- RNG seed (0 = random_device)
+#       k, power, base, nu, numcut, dart, aug -- BART prior / cutpoint settings
+#                     (defaults 2.0, 2.0, 0.95, 3.0, 100, False, False)
+#       rng_seed:     int    = 1           -- RNG seed (0 = random_device)
+#       keep_tree:    bool   = False       -- store each draw's forest, needed by
+#                                             predict_at at new X (the runner
+#                                             passes True)
 #       keep_history: bool   = False       -- record per-iter draws
 #   )
 #   NOTE: sigma is initialized internally to bart_model's OLS-based sigest.
@@ -412,14 +428,17 @@ Concrete example -- the constructor block for a BART model:
 #         model.set_current({"sigma": ...}) AFTER construction.
 #
 #   Methods:
-#     .step(n)         -- run n Gibbs sweeps (one BART + one NUTS-sigma)
-#     .get_current()   -> {"f_bart": (N,), "sigma": float}
-#     .set_current(d)  -- overwrite sigma; f_bart is read-only
+#     .step(n)           -- run n Gibbs sweeps (one BART + one slice-sigma)
+#     .get_current()     -> {"f_bart": (N,), "sigma": (1,)}
+#     .get_current(True) -> the same plus "X" (flattened column-major) and "y"
+#     .set_current(d)    -- overwrite X, y and/or sigma; f_bart is accepted and
+#                           inert (read-only); a key it does not accept is
+#                           ignored with one warning line on stderr
 #
 #   get_history() keys (run_chains returns these KEEP-ONLY in chain["hist"];
 #   a get_history() call on a model stepped outside run_chains spans burn + keep):
 #     hist["f_bart"] -- (n_iter, N) posterior draws of f
-#     hist["sigma"]  -- (n_iter,)   posterior draws of sigma
+#     hist["sigma"]  -- (n_iter, 1) posterior draws of sigma
 # -------------------------------------------------------------------------
 ```
 
@@ -430,7 +449,7 @@ required for modular NUTS-in-composite where a `nuts_block` samples a
 parameter whose conditional posterior shifts across outer Gibbs
 iterations (typical when sigma^2, regression coefficients, hyper-
 parameters, or RJMCMC inclusion indicators update in a sibling block).
-Without periodic re-adaptation, the persistent metric from the initial
+Without periodic re-adaptation, the step size from the initial
 warmup becomes mis-tuned for later iterations' conditional,
 manifesting as the **stuck-fast pattern** (R-hat above 2, ESS in
 single digits, chain values bit-identical across hundreds of `step()`
@@ -464,6 +483,7 @@ def run_chain_<ClassName>(<data_args>, *, seed, n_burn, n_keep,
     if newdata is None: newdata = {}
     model = mod.<ClassName>(<data_args>, rng_seed=int(seed),
                              keep_history=True)
+    # (bart / genbart / softbart child: also keep_tree=True, as above)
     t0 = time.time()
     # Periodic readapt schedule -- covers BOTH burn-in and keep, since the
     # conditional keeps shifting throughout sampling under Gibbs siblings.
@@ -492,10 +512,10 @@ def run_chain_<ClassName>(<data_args>, *, seed, n_burn, n_keep,
     # SHIPPED library function AI4BayesCode.diagnose() -- do NOT reimplement:
     #   out["diagnosis"]      -> per-parameter table (R-hat / ESS / mean / sd / 90% CI)
     #   out["diagnosis_plot"] -> a callable drawing trace + autocorrelation + density
-    # get_history() returns burn-in + keep, so pass n_burn to strip it.
+    # out["hist"] is already burn-in-stripped, so n_burn=0.
     if diagnosis:
         out["diagnosis"], out["diagnosis_plot"] = \
-            AI4BayesCode.diagnose(out["hist"], n_burn=int(n_burn))
+            AI4BayesCode.diagnose(out["hist"], n_burn=0)
     return out
 
 # NOTE: AI4BayesCode.diagnose (the diagnostics table + the trace/ACF/density plot) is a
@@ -547,10 +567,9 @@ Follow this structure:
 **Path-resolution rule (mirror R skill -- no runtime detection).** The
 generated runner uses HARDCODED RELATIVE PATHS. No `inspect.stack`,
 no `__file__`-walking, no `os.getcwd` checks. The contract: the user
-runs Python from **the project root** -- the directory containing both
-`AI4BayesCode/` AND the `<folder>/` where the generator wrote the
-`.cpp`. If invoked elsewhere, the user gets a clear filesystem error
-and the fix is documented.
+runs Python from **the output folder** -- the directory that holds
+`<ClassName>.cpp` and the runner. If invoked elsewhere, the user gets a
+clear filesystem error and the fix is documented.
 
 ```python
 # === run_<ClassName>.py -- Layer 3 harness (R2 + R3; R1 runs in the validator's own script) ===
@@ -563,7 +582,7 @@ import AI4BayesCode
 
 # Compile + load the generated .cpp; returns the module (the class is an
 # attribute, e.g. mod.<ClassName>).
-mod = AI4BayesCode.source("<folder>/<ClassName>.cpp")
+mod = AI4BayesCode.source("<ClassName>.cpp")
 
 # Constructor reference (one row per argument; every codegen produces this)
 # -------------------------------------------------------------------------
@@ -571,13 +590,13 @@ mod = AI4BayesCode.source("<folder>/<ClassName>.cpp")
 #       <arg_1>:        <type>      <range/default>     # <description>
 #       <arg_2>:        ...
 #       ...
-#       rng_seed:       int         0 = random_device   # PRNG seed
+#       rng_seed:       int         1 (0 = random_device) # PRNG seed
 #       keep_history:   bool        False               # record per-iter draws
 #   )
 # -------------------------------------------------------------------------
 
-# (Synthetic data block -- exactly matches the codegen_priors.md "Validation
-# fixture" guidance; see Sec.6 of that skill for the shape conventions.)
+# (Synthetic data block -- copied from the .cpp `@example:python` DGP,
+# Sec.9 item 2.)
 # ... <data setup> ...
 #
 # HIERARCHICAL / random-effects / weight-variance models -- draw the scale or
@@ -603,7 +622,7 @@ def run_chain_<ClassName>(<data_args>, *, seed, n_burn, n_keep,
     ...  # verbatim from the template above, INCLUDING the attach:
     #   if diagnosis:
     #       out["diagnosis"], out["diagnosis_plot"] = \
-    #           AI4BayesCode.diagnose(out["hist"], n_burn=int(n_burn))
+    #           AI4BayesCode.diagnose(out["hist"], n_burn=0)
 # NOTE: AI4BayesCode.diagnose (table + trace/ACF/density plot) is SHIPPED in the
 # AI4BayesCode package -- there is NO helper to define here.
 
@@ -612,7 +631,7 @@ def run_chain_<ClassName>(<data_args>, *, seed, n_burn, n_keep,
 
 # === R2. 2-chain MCMC convergence (sequential; see _run_two_chains) ===
 # Defer to validator.md Sec.R2 for the budget/escalation policy + the
-# Dirac spike-and-slab Sec.R2.s exclusion rule for per-coordinate slab
+# spike-and-slab Sec.R2.s exclusion rule for per-coordinate slab
 # DISTRIBUTION parameters (e.g. per-j slab variance tau2_beta /
 # tau2_theta) -- NOT the slab-modelled beta_j / theta_jk themselves.
 
@@ -646,27 +665,52 @@ def _run_two_chains(n_burn, n_keep):
 
 c1, c2, total_wall_sec = _run_two_chains(n_burn, n_keep)
 
-# --- R2 precondition: kept draws finite ------------------------------------
-for _c in (c1, c2):
-    assert all(np.all(np.isfinite(np.asarray(v))) for v in _c["hist"].values()), \
-        "R2: non-finite kept draw"
+# --- R2 key sets (validator.md Sec.R2) -------------------------------------
+# Written from the composite; all empty for a model without exchangeable
+# components, VI children or per-coordinate slab distribution parameters.
+#   EXCHANGEABLE_KEYS -- history keys whose columns are exchangeable component
+#     slots (mixture / DP / PY atoms, weights and sticks, e.g. mu, lambda,
+#     pi, stick_V; HMM per-state parameters; LDA theta, phi). _stack_param
+#     replaces each draw (row) by its sorted values, the statistic of
+#     AI4BayesCode.rhat_summary(order_components=True).
+#   UNGATED_KEYS -- history keys left out of the R2 gate: per-observation
+#     allocations (z, LDA token z) and label-swap accept counters.
+#   VI_PARAMS -- the VI children. They and their "<name>__vi_history" keys are
+#     left out of the finiteness check and the R-hat gate; R2-VI gates them.
+#   INCL_PAIRS -- Sec.R2.s: per-coordinate slab distribution parameter ->
+#     its inclusion indicator, e.g. {"tau2_beta": "gamma"}.
+EXCHANGEABLE_KEYS: list[str] = []
+UNGATED_KEYS: list[str] = []
+VI_PARAMS: list[str] = []
+INCL_PAIRS: dict[str, str] = {}
+VI_KEYS = VI_PARAMS + [nm + "__vi_history" for nm in VI_PARAMS]
 
-# --- R-hat / ESS aggregation (rank-normalized, via arviz) ----------------
+# --- R2 precondition: kept draws finite (VI_KEYS left out: the final_khat
+# column of "<name>__vi_history" is NaN until SKL termination) --------------
+def _all_finite(chain):
+    return all(np.all(np.isfinite(np.asarray(v)))
+               for k, v in chain["hist"].items() if k not in VI_KEYS)
+for _c in (c1, c2):
+    assert _all_finite(_c), "R2: non-finite kept draw"
+
+# --- R-hat / ESS aggregation (rank-normalized, AI4BayesCode numpy helpers) --
 # Matches validator.md Sec.R2 and codegen_r_runner.md r2_diag(): rank-normalized
 # R-hat is a HARD gate (< 1.05); ESS is a SOFT criterion via
 # ess_ratio = min(ESS_bulk, ESS_tail) / n_keep -- >= 0.01 silent,
 # [0.005, 0.01) WARN and proceed, < 0.005 escalate. AI4BayesCode.rhat is the
 # rank-normalized split-R-hat of Vehtari et al. (2021) and matches
 # posterior::rhat R-side, so the 1.05 gate means the same thing on both.
-# AI4BayesCode.ess_bulk / ess_tail use a simpler autocorrelation estimator
-# and are indicative, not identical to posterior::ess_bulk / ess_tail.
+# AI4BayesCode.ess_bulk / ess_tail are the same split-ESS as
+# posterior::ess_bulk / ess_tail (utils.py).
 #
-# Sec.R2.s conditional-relevance exclusion (Dirac spike-and-slab): for per-j
-# slab DISTRIBUTION parameters (per-coordinate slab variance tau2_beta /
-# tau2_theta and similar -- NOT the slab-modelled beta_j / theta_jk
-# themselves), mask draws by inclusion indicator I_j == 1, truncate the two
-# chains to the common min retained count, then feed to AI4BayesCode.rhat. See
-# validator.md Sec.R2.s for the precise rule and the I_j  in  {0, 1} convention.
+# Sec.R2.s conditional-relevance exclusion (spike-and-slab): for each key of
+# INCL_PAIRS -- per-j slab DISTRIBUTION parameters (per-coordinate slab
+# variance tau2_beta / tau2_theta and similar -- NOT the slab-modelled beta_j /
+# theta_jk themselves) -- mask draws by inclusion indicator I_j == 1, truncate
+# the two chains to the common min retained count n_live (a coordinate with
+# n_live < 100 is skipped), then feed to AI4BayesCode.rhat / ess_bulk /
+# ess_tail in r2_diag in place of _stack_param. See validator.md Sec.R2.s for
+# the precise rule and the I_j  in  {0, 1} convention.
 
 def _stack_param(c1, c2, key):
     """Stack two chains' draws for one parameter into an arviz-shaped array.
@@ -678,6 +722,8 @@ def _stack_param(c1, c2, key):
     a1 = np.asarray(c1["hist"][key]); a2 = np.asarray(c2["hist"][key])
     if a1.ndim == 1:                       # scalar parameter -> single component
         return [np.stack([a1, a2], axis=0)]            # shape (2, n_keep)
+    if key in EXCHANGEABLE_KEYS and a1.shape[1] >= 2:  # each draw sorted
+        a1, a2 = np.sort(a1, axis=1), np.sort(a2, axis=1)
     return [np.stack([a1[:, j], a2[:, j]], axis=0)     # shape (2, n_keep)
             for j in range(a1.shape[1])]
 
@@ -710,17 +756,23 @@ def r2_diag(c1, c2, n_keep_used):
 # NOTE: if run_chain_<ClassName>() calls model.freeze(...) inside the worker,
 # set `frozen_names` here to the same list so R2.f can filter.
 frozen_names: list[str] = []   # <-- set to ["sigma", ...] if run_chain freezes
-def _apply_frozen_filter(chain):
-    if not frozen_names:
-        return chain
-    filt = {k: v for k, v in chain["hist"].items() if k not in frozen_names}
-    return {**chain, "hist": filt}
+# freeze() names -> get_history() keys: "<child>.<sub>" -> "<sub>"; a
+# whole-block-frozen joint_nuts_block / rjmcmc_block child -> its slot names /
+# gamma_key and beta_key (CHILD_KEYS, written from the .cpp).
+CHILD_KEYS: dict[str, list[str]] = {}
+frozen_keys = [k for f in frozen_names
+               for k in CHILD_KEYS.get(f, [f.rsplit(".", 1)[-1]])]
+# The R2 gate covers every history key except the frozen keys, UNGATED_KEYS and
+# VI_KEYS (a pure-VI composite has no gated key; R2-VI below is its gate).
+def _apply_r2_filter(chain):
+    drop = set(frozen_keys) | set(UNGATED_KEYS) | set(VI_KEYS)
+    return {**chain, "hist": {k: v for k, v in chain["hist"].items() if k not in drop}}
 if frozen_names:
     print(f"[R2.f] Excluding {len(frozen_names)} frozen param(s) from R2: "
           f"{', '.join(frozen_names)}")
 
 # Stage 1 diagnostic at the template's existing budget (4k + 4k).
-d = r2_diag(_apply_frozen_filter(c1), _apply_frozen_filter(c2), n_keep)
+d = r2_diag(_apply_r2_filter(c1), _apply_r2_filter(c2), n_keep)
 
 # Stage-2 escalation (within-attempt): re-run at 20000 + 20000 if Stage-1
 # shows max R-hat >= 1.05 OR a severely low ess_ratio (< 0.005), then
@@ -730,17 +782,20 @@ if d["rhat"] >= 1.05 or d["ess_ratio"] < 0.005:
     print("  [R2] Stage-1 inadequate -> escalating to 20000 + 20000 ...")
     n_burn = 20000; n_keep = 20000
     c1, c2, total_wall_sec = _run_two_chains(n_burn, n_keep)
-    assert all(np.all(np.isfinite(np.asarray(v))) for v in c1["hist"].values())
-    assert all(np.all(np.isfinite(np.asarray(v))) for v in c2["hist"].values())
-    d = r2_diag(_apply_frozen_filter(c1), _apply_frozen_filter(c2), n_keep)
+    assert _all_finite(c1), "R2: non-finite kept draw"
+    assert _all_finite(c2), "R2: non-finite kept draw"
+    d = r2_diag(_apply_r2_filter(c1), _apply_r2_filter(c2), n_keep)
 
 # worst rank-normalized R-hat across all parameters -- drives the final gate.
 worst_rhat = d["rhat"]
 
-# Final R2 gates: R-hat HARD (< 1.05); ESS SOFT (only ess_ratio < 0.005 at the
-# escalated budget is a FAILURE; [0.005, 0.01) only warns -- legitimate for slow
-# GP / hierarchical models).
-assert worst_rhat < 1.05, f"R2 FAIL: worst rank-Rhat {worst_rhat:.4f} >= 1.05"
+# Final R2 gates: R-hat HARD (< 1.05) -- worst_rhat >= 1.05 at the escalated
+# budget prints the FAIL sentinel and ends the run with exit status 1; ESS SOFT
+# (only ess_ratio < 0.005 at the escalated budget is a FAILURE; [0.005, 0.01)
+# only warns -- legitimate for slow GP / hierarchical models).
+if worst_rhat >= 1.05:
+    print(f"AI4BAYES_VALIDATE: FAIL maxRhat={worst_rhat:.4f}")
+    sys.exit(1)
 if d["ess_ratio"] < 0.005:
     raise RuntimeError(
         f"R2 FAIL: worst ess_ratio {d['ess_ratio']:.4f} < 0.005 "
@@ -751,9 +806,53 @@ elif d["ess_ratio"] < 0.01:
         f"R2: worst ess_ratio {d['ess_ratio']:.4f} in [0.005, 0.01) -- "
         f"model mixes slowly, proceeding")
 
+# --- R2-VI: PSIS-k-hat of each VI child (validator.md Sec.R2-VI) -----------
+# Runs iff VI_PARAMS is non-empty. final_khat is the last column of
+# "<nm>__vi_history" (the same value in every kept row, NaN until SKL
+# termination); the ELBO is its column 0. k-hat < 0.5 PASS; [0.5, 0.7) CAUTION
+# (warn: posterior expectations then require PSIS reweighting); >= 0.7 FAIL.
+if VI_PARAMS:
+    import warnings
+    khat = {}
+    for nm in VI_PARAMS:
+        vh = [c["hist"].get(nm + "__vi_history") for c in (c1, c2)]
+        ks = [float(np.asarray(v)[-1, -1]) if v is not None else float("nan") for v in vh]
+        if not np.all(np.isfinite(ks)):
+            raise RuntimeError(f"[R2-VI] VI child '{nm}' did not expose final_khat "
+                               f"(last column of '{nm}__vi_history').")
+        khat[nm] = ks
+    print("\n[R2-VI] PSIS-k-hat per VI child (worst across 2 seeds):")
+    for nm, ks in khat.items():
+        verdict = "PASS" if max(ks) < 0.5 else ("CAUTION" if max(ks) < 0.7 else "FAIL")
+        print(f"  {nm:<14}  khat_seed1={ks[0]:.3f}  khat_seed2={ks[1]:.3f}  {verdict}")
+    _caution = [nm for nm, ks in khat.items() if 0.5 <= max(ks) < 0.7]
+    if _caution:
+        warnings.warn(f"[R2-VI] CAUTION: 0.5 <= k-hat < 0.7 for {', '.join(_caution)}. "
+                      "Posterior expectations require PSIS reweighting.")
+    try:                                        # ELBO trajectory; matplotlib is optional
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        _fig, _axes = plt.subplots(len(VI_PARAMS), 1, squeeze=False)
+        for _ax, nm in zip(_axes[:, 0], VI_PARAMS):
+            for _c, _col in ((c1, "steelblue"), (c2, "tomato")):
+                _ax.plot(np.asarray(_c["hist"][nm + "__vi_history"])[:, 0], color=_col)
+            _ax.set_title(f"{nm} -- ELBO trajectory")
+        _fig.savefig("<ClassName>_elbo.png")
+    except Exception:
+        pass
+    assert all(max(ks) < 0.7 for ks in khat.values()), f"[R2-VI] FAIL: k-hat >= 0.7: {khat}"
+
 # === R3. Posterior check ===
 # Bayesian posterior-predictive p-values on up to 6 summary stats + an OPTIONAL
 # PSIS-LOO diagnostic. See validator.md Sec.R3 and codegen_r_runner.md Sec.R3.
+# With frozen parameters, R3.a and R3.b are conditional on the frozen values
+# (validator.md Sec.R3), and this note is printed.
+if frozen_names:
+    print(f"[R3] NOTE: {len(frozen_names)} frozen param(s) ({', '.join(frozen_names)}) -- "
+          "R3.a BPV / R3.b LOO are CONDITIONAL on the frozen values, not marginal. "
+          "Interpret as posterior predictive given the pinned parameters, not "
+          "unconditional model-vs-data fit.")
 #
 # R3.a Bayesian p-values on (up to) 6 summary statistics. y_rep is the
 # posterior-predictive draw matrix (n_keep x N) from predict_at(). The p-value
@@ -860,14 +959,9 @@ print(f"[timing] {total_wall_sec:.1f}s across {n_sweeps_total} sweeps "
       f"({total_wall_sec / n_sweeps_total:.3f}s / sweep)")
 
 # === Final validation verdict (MUST be the VERY LAST line printed) ===
-# The generator greps stdout for this exact sentinel. worst_rhat is from R2 above.
-# The PASS/FAIL token uses the DEFAULT HARD gate = 1.05 (matches the assert above
-# and validator.md Sec.R2); it MUST match the gate, else it prints FAIL while the run
-# continues at 1.05 (the confusing "FAIL-but-SUCCESS"). Keep the token text EXACT.
-if worst_rhat < 1.05:
-    print("AI4BAYES_VALIDATE: PASS")
-else:
-    print(f"AI4BAYES_VALIDATE: FAIL maxRhat={worst_rhat:.4f}")
+# The generator greps stdout for this exact sentinel. worst_rhat is from R2 above
+# (an R-hat failure printed the FAIL line at the R2 gate and ended the run, and
+# every other failed gate stops the run before this line).
 # R-hat GRAY ZONE (1.01, 1.05]: PASSES the default gate but not the strict
 # Vehtari-2021 1.01 bar. Do NOT auto-escalate -- follow start.md's "R-hat gray
 # zone -- opt-in stricter convergence" protocol: surface the structured question
@@ -880,6 +974,13 @@ else:
 if worst_rhat >= 1.01:
     print(f"  [convergence] gray zone: PASS at the default 1.05 gate, strict 1.01 "
           f"NOT met (maxRhat={worst_rhat:.4f}) -> apply start.md's opt-in stricter-convergence question.")
+# The PASS/FAIL token uses the DEFAULT HARD gate = 1.05 (matches the R2 gate above
+# and validator.md Sec.R2); it MUST match the gate, else it prints FAIL while the run
+# continues at 1.05 (the confusing "FAIL-but-SUCCESS"). Keep the token text EXACT.
+if worst_rhat < 1.05:
+    print("AI4BAYES_VALIDATE: PASS")
+else:
+    print(f"AI4BAYES_VALIDATE: FAIL maxRhat={worst_rhat:.4f}")
 ```
 
 ### Special case: per-step outputs NOT in `get_history()`
@@ -919,9 +1020,10 @@ dags = np.zeros((int(n_keep), p_var, p_var), dtype=int)
 for s in range(int(n_keep)):
     model.step(1)
     # sampled_DAG[i, j] = 1 iff j is a parent of i. get_current() returns a FLAT
-# length-n^2 vector filled column-major, so reshape with order="F".
-    dags[s] = np.asarray(model.get_current()["sampled_DAG"])
+    # length-n^2 vector filled column-major, so reshape with order="F".
+    dags[s] = np.asarray(model.get_current()["sampled_DAG"]).reshape(p_var, p_var, order="F")
 out = {"hist": _slice(model.get_history()),
+       "pp":   _slice(model.predict_at({})),
        "dags": dags,                                    # top-level, NOT inside "hist"
        "wall_sec": time.time() - t0}
 ```
@@ -970,5 +1072,5 @@ For backend selection rules (R-only / Python-only / dual R+Python),
 load `codegen.md` Sec.1 and `codegen_cpp.md` Sec.9.
 
 For the Layer-3 validator details (budget escalation, ESS gate, BPV
-gate, PSIS-LOO gate, Dirac spike-and-slab Sec.R2.s exclusion rule), load
+gate, PSIS-LOO gate, spike-and-slab Sec.R2.s exclusion rule), load
 `validator.md`.

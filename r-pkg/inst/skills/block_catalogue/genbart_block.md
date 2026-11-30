@@ -89,10 +89,13 @@ cfg.offset_key  = "";            // similarly for offset
 
 ### Nested MCMC
 
-`GBart*` wrappers' `set_current(Rcpp::List)` accepts any subset of
-`{X, y, offset}` (where applicable) -- see `examples/GBartPoisson.cpp`
-for the canonical pattern. Outer samplers push updated working
-responses / imputed covariates between sweeps:
+`GBart*` wrappers' `set_current(state_map)` accepts any subset of
+`{X, y}` (GBartMultinomial also its parameter `log_phi_aug`,
+GBartHeteroscedastic its parameter `phi`); the read-only keys of
+`get_current()` (`r` and the keys derived from it, e.g. `rate`, `p`) are accepted and
+change nothing, and any other key is ignored with one warning
+(`skills/stateful_interface.md` Sec.4). Outer samplers push
+updated working responses / imputed covariates between sweeps:
 
 ```r
 for (iter in seq_len(n_iter)) {

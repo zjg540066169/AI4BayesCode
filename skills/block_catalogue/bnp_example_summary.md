@@ -25,11 +25,11 @@ truncation error decays exponentially in K_trunc for moderate alpha
 
 **LABEL SWITCHING**: BNP mixtures are exchangeable in (mu, lambda,
 pi). Per `skills/label_switching.md`, post-MCMC relabeling is required
-for per-component summaries. Audits using R-hat on per-component
-parameters MUST apply Stephens 2000 (or equivalent) before computing.
-The shipped `audit_dp_gaussian_4chain.R` only checks GLOBALLY-IDENTIFIED
-quantities (alpha, K_active, predictive moments) for this reason;
-per-component R-hat is left to user post-processing.
+for per-component summaries. The R2 gate lists the component keys
+(`mu`, `lambda`, `pi`, `stick_V`) in `EXCHANGEABLE_KEYS`, whose draws are
+each sorted before R-hat and ESS (as `order_components = TRUE` does), and
+`z` and the label-swap accept counts in `UNGATED_KEYS`, excluded from the
+gate (validator.md R2).
 
 **Marginal-Neal-Alg-2/8 (CRP) alternative**: available via
 `categorical_gibbs_block` with a CRP `log_probs_fn` (see

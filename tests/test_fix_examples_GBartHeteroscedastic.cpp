@@ -41,6 +41,21 @@
 //    C9  a model with clear_history() after K1 sweeps and K2 more sweeps
 //        gives K2 rows of r and mean, equal to the last K2 rows of a model
 //        built and stepped with the same seed without the call, bit for bit.
+//  set_current with every key of get_current(true):
+//    C10 X and y at their stored values (a value equal to the stored one is
+//        not written) leave r, mean and phi bit-identical and add no history
+//        row.
+//  phi is a parameter key of set_current:
+//    C11 set_current(phi) sets get_current() phi and the shared phi to the
+//        value (a value below 1e-6 to 1e-6), leaves r and mean bit-identical
+//        and adds no history row; set_current(get_current()) restores phi
+//        after 7 more sweeps; a model built with phi_init = 1 and phi set to
+//        0.37 before its first sweep gives r and phi bit-identical to a model
+//        built with phi_init = 0.37 (same seed) after 5 sweeps;
+//    C12 phi = 0, -1, NaN, Inf or a length-2 vector raises the error
+//        "GBartHeteroscedastic::set_current: phi ..." and leaves phi (shared
+//        and the likelihood's), r, mean and X unchanged, also in a call with
+//        a valid new X.
 //  The forest's fit is the block's own current value; mean_r is compared
 //  with exp(fit) computed in this test (relative tolerance 1e-12).
 // ============================================================================
@@ -333,6 +348,95 @@ int main() {
     std::printf("C9 clear_history(): rows %d (model without the call: %d)\n",
                 (int)RA.n_rows, (int)RB.n_rows);
     check(tail9, "C9 after clear_history() the rows are the draws of the later sweeps");
+
+    // C10
+    const auto c10_before = mA.get_current();
+    const arma::uword c10_rows = mA.get_history().at("r").n_rows;
+    mA.set_current(mA.get_current(true));
+    const auto c10_after = mA.get_current();
+    check(same_bits(c10_before.at("r"), c10_after.at("r")) &&
+          same_bits(c10_before.at("mean"), c10_after.at("mean")) &&
+          same_bits(c10_before.at("phi"), c10_after.at("phi")) &&
+          mA.get_history().at("r").n_rows == c10_rows,
+          "C10 set_current(get_current(true)) leaves r, mean and phi bit-identical, no history row");
+
+    // C11
+    {
+        GBartHeteroscedastic pc(X, y, 20, 1.0, 23, false, true);
+        pc.step(5);
+        const auto ck = pc.get_current();                // checkpoint
+        pc.step(7);
+        const auto before = pc.get_current();
+        const arma::uword rows_r = pc.get_history().at("r").n_rows;
+        const arma::uword rows_p = pc.get_history().at("phi").n_rows;
+        AI4BayesCode::state_map sp;
+        sp["phi"] = arma::vec{0.37};
+        pc.set_current(sp);
+        const auto after = pc.get_current();
+        const bool set_ok = after.at("phi")[0] == 0.37 && impl(pc).data().get("phi")[0] == 0.37 &&
+                            same_bits(before.at("r"), after.at("r")) &&
+                            same_bits(before.at("mean"), after.at("mean")) &&
+                            pc.get_history().at("r").n_rows == rows_r &&
+                            pc.get_history().at("phi").n_rows == rows_p;
+        sp["phi"] = arma::vec{1e-8};
+        pc.set_current(sp);
+        const double floored = pc.get_current().at("phi")[0];
+        pc.set_current(ck);
+        const bool restore_ok = !same_bits(before.at("phi"), ck.at("phi")) &&
+                                same_bits(pc.get_current().at("phi"), ck.at("phi")) &&
+                                pc.get_history().at("phi").n_rows == rows_p;
+        std::printf("C11 set_current(phi): phi %.4f -> %.4f; 1e-8 stored as %g; checkpoint "
+                    "phi %.4f restored after 7 sweeps: %d\n", before.at("phi")[0],
+                    after.at("phi")[0], floored, ck.at("phi")[0], restore_ok ? 1 : 0);
+        check(set_ok, "C11 set_current(phi) sets phi, leaves r and mean bit-identical, no history row");
+        check(floored == 1e-6, "C11 a phi below 1e-6 is stored as 1e-6");
+        check(restore_ok, "C11 set_current(get_current()) restores phi after more sweeps");
+
+        // Built and stepped one after the other (they share the thread's
+        // kernel stream, which each constructor seeds).
+        GBartHeteroscedastic pa(X, y, 20, 0.37, 21, false, false);
+        pa.step(5);
+        const auto ca = pa.get_current();
+        GBartHeteroscedastic pb(X, y, 20, 1.0, 21, false, false);
+        AI4BayesCode::state_map s37;
+        s37["phi"] = arma::vec{0.37};
+        pb.set_current(s37);
+        pb.step(5);
+        const auto cb = pb.get_current();
+        check(same_bits(ca.at("r"), cb.at("r")) && same_bits(ca.at("phi"), cb.at("phi")),
+              "C11 the sweeps after set_current(phi) use that phi (= phi_init of the same value)");
+    }
+
+    // C12
+    {
+        GBartHeteroscedastic pv(X, y, 20, 1.0, 25, false, false);
+        pv.step(3);
+        const auto s0 = pv.get_current();
+        const arma::vec Xv = impl(pv).data().get("X");
+        const double lik0 = pv.get_history().at("phi")(0, 0);   // no stored sweep: the likelihood's phi
+        const std::vector<arma::vec> bads = {arma::vec{0.0}, arma::vec{-1.0}, arma::vec{NAN},
+                                             arma::vec{INFINITY}, arma::vec{0.5, 0.5}};
+        bool all_ok = true;
+        std::string first;
+        for (const arma::vec& b : bads) {
+            for (int with_X = 0; with_X <= 1; ++with_X) {
+                AI4BayesCode::state_map bp;
+                bp["phi"] = b;
+                if (with_X) bp["X"] = arma::vec(arma::vectorise(X2));
+                std::string what;
+                try { pv.set_current(bp); } catch (const std::exception& e) { what = e.what(); }
+                if (first.empty()) first = what;
+                const auto s1 = pv.get_current();
+                all_ok = all_ok && what.rfind("GBartHeteroscedastic::set_current: phi", 0) == 0 &&
+                         same_bits(s0.at("phi"), s1.at("phi")) && same_bits(s0.at("r"), s1.at("r")) &&
+                         same_bits(s0.at("mean"), s1.at("mean")) &&
+                         same_bits(Xv, impl(pv).data().get("X")) &&
+                         pv.get_history().at("phi")(0, 0) == lik0;
+            }
+        }
+        std::printf("C12 set_current(phi = 0): \"%s\"\n", first.c_str());
+        check(all_ok, "C12 an invalid phi raises set_current's error on phi and changes nothing");
+    }
 
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail,
                 g_fail == 1 ? "" : "s");

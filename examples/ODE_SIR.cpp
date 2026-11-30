@@ -14,7 +14,11 @@
 //      dI/dt =  beta * S * I / N  -  gamma * I
 //      dR/dt =  gamma * I
 //
-//  Observation: I_obs(t_k) ~ LogNormal(log I(t_k; beta, gamma), sigma^2)
+//  Observation: I_obs(t_k) ~ LogNormal(log I(t_k; beta, gamma), sigma^2),
+//  I(t; beta, gamma) the infected compartment at time t of the solution with
+//  state (S0, I0, R0) at time 0; t_obs is strictly increasing with
+//  t_obs[0] >= 0 (when t_obs[0] > 0, the solve starts at time 0, and the row
+//  of time 0 is dropped).
 //
 //  Priors:
 //      beta  ~ half-Normal(0, 1)    =>  -0.5 * beta^2
@@ -49,22 +53,25 @@
 //
 //  Posterior predictive (predict_at)
 //  ---------------------------------
-//  new_data is empty or holds "t_obs" (prediction times t_1 < ... < t_n,
-//  finite, t_1 >= 0) and/or "y0" (initial compartments (S0, I0, R0) at time
-//  0, finite, >= 0, S0 + I0 + R0 > 0); a key left out is set to its
-//  training value. For stored draw d (row d of get_history()$theta =
-//  (beta_d, gamma_d) and of get_history()$sigma = sigma_d):
+//  new_data is empty or holds any of "t_obs" (prediction times t_1 < ... <
+//  t_n, finite, t_1 >= 0) and "S0", "I0", "R0" (initial compartments at
+//  time 0, one value each, finite, >= 0, S0 + I0 + R0 > 0); a key left out
+//  is set to its training value, and any other key ("y0" of earlier
+//  versions among them) is ignored with one warning. With y0 = (S0, I0, R0),
+//  for stored draw d (row d of get_history()$theta = (beta_d, gamma_d) and
+//  of get_history()$sigma = sigma_d):
 //      I_traj[d, i] = I(t_i; beta_d, gamma_d, y0)
 //      y_rep[d, i]  = I_traj[d, i] * exp(sigma_d * z_{d,i}),  z ~ N(0, 1),
 //  i.e. y_rep[d, i] ~ LogNormal(log I_traj[d, i], sigma_d^2), the likelihood
 //  above. I(t; beta, gamma, y0) is the infected compartment at time t of the
 //  SIR solution with state y0 at time 0, computed by ode::rk45 with
 //  rtol = atol = 1e-6 (the training path's solver) and its step size capped
-//  at the largest spacing of the training t_obs: when t_1 > 0, time 0 is
-//  added to the solver's output times and its row is dropped. At the
-//  training t_obs the cap changes no step, so I_traj there equals the I of
-//  the training solve bit for bit; at other times every step is at most the
-//  largest training spacing, for any set of requested times and any scale of
+//  at the largest spacing of the training t_obs (from time 0 when
+//  t_obs[0] > 0): when t_1 > 0, time 0 is added to the solver's output
+//  times and its row is dropped. At the training t_obs the cap changes no
+//  step, so I_traj there equals the I of the training solve bit for bit; at
+//  other times every step is at most the largest training spacing, for any
+//  set of requested times and any scale of
 //  y0 (tests/test_fix_examples_ODE_SIR.cpp, C12: at t = 30, 60, 90, 120,
 //  relative error below 3e-6 against an RK4 solve with step 1/64, for y0 in
 //  counts and in fractions). A value of I_traj below 0 (rounding error where
@@ -73,7 +80,7 @@
 //  d = 1..n_draws. Output: I_traj and y_rep, n_draws x n (history mode, one
 //  row per stored draw), or 1 x n from the current (beta, gamma, sigma)
 //  (keep_history = false or last_draw_only = true); an EMPTY new_data uses
-//  the training t_obs and y0 in both paths.
+//  the training t_obs and (S0, I0, R0) in both paths.
 // ============================================================================
 
 // @example:R
@@ -90,21 +97,21 @@
 //     k1<-sir(y,c(beta_t,gamma_t)); k2<-sir(y+h/2*k1,c(beta_t,gamma_t))
 //     k3<-sir(y+h/2*k2,c(beta_t,gamma_t)); k4<-sir(y+h*k3,c(beta_t,gamma_t))
 //     y <- y + h/6*(k1+2*k2+2*k3+k4); I_true[k] <- y[2] }
-//   I_obs <- I_true * exp(sigma_t * rnorm(15))              # LogNormal noise
-//   t_obs_test <- 15:21; y0_test <- c(980, 20, 0)           # held-out days 15-21; new (S0, I0, R0)
+//   I_obs <- I_true * exp(sigma_t * rnorm(15))              # LogNormal noise; rnorm: N(mean 0, SD 1), E = 0
+//   t_obs_test <- 15:21                                     # held-out days 15-21, from new (S0, I0, R0) below
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(ODE_SIR, S0, I0, R0, t_obs, I_obs, seed, TRUE),
+//       function(seed) new(ODE_SIR, S0, I0, R0, t_obs, I_obs, rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run))          # CROSS-chain R-hat / ESS
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
-//   pred <- predict(run, list(t_obs = t_obs_test, y0 = y0_test), pool = FALSE)   # predict for all chains
-//   pred_chain1 <- pred[[1]]                                                     # prediction in the first chain
+//   pred <- predict(run, list(t_obs = t_obs_test, S0 = 980, I0 = 20, R0 = 0), pool = FALSE)   # predict for all chains
+//   pred_chain1 <- pred[[1]]                                                                  # prediction in the first chain
 //   fc <- predict(run, list(t_obs = 0:28))         # I_traj, y_rep at t = 0..28: 8000 x 29
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(ODE_SIR, S0, I0, R0, t_obs, I_obs, 7L, TRUE)   # S0,I0,R0,t_obs,I_obs,seed,keep_history
+//   m <- new(ODE_SIR, S0, I0, R0, t_obs, I_obs, rng_seed = 7L, keep_history = TRUE)
 //   m$step(2500); str(m$get_current())
-//   str(m$predict_at(list(t_obs = c(20, 30), y0 = c(900, 100, 0)), TRUE))  # current draw only
+//   str(m$predict_at(list(t_obs = c(20, 30), S0 = 900, I0 = 100, R0 = 0), TRUE))  # current draw only
 // @example:python
 //   import numpy as np, AI4BayesCode
 //   beta_t, gamma_t, sigma_t = 0.6, 0.2, 0.05              # ground truth
@@ -118,21 +125,22 @@
 //       k1=sir(y,[beta_t,gamma_t]); k2=sir(y+0.5*k1,[beta_t,gamma_t])
 //       k3=sir(y+0.5*k2,[beta_t,gamma_t]); k4=sir(y+k3,[beta_t,gamma_t])
 //       y = y + (k1+2*k2+2*k3+k4)/6.0; I_true[k] = y[1]
-//   rng = np.random.default_rng(1); I_obs = I_true * np.exp(sigma_t * rng.standard_normal(15))
-//   t_obs_test = np.arange(15.0, 22.0); y0_test = np.array([980.0, 20.0, 0.0])  # held-out days 15-21; new (S0, I0, R0)
+//   rng = np.random.default_rng(1); I_obs = I_true * np.exp(sigma_t * rng.standard_normal(15))  # N(mean 0, SD 1), E = 0
+//   t_obs_test = np.arange(15.0, 22.0)                     # held-out days 15-21, from new (S0, I0, R0) below
 //   Mod = AI4BayesCode.example("ODE_SIR")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.ODE_SIR(S0, I0, R0, t_obs, I_obs, seed, True),
+//       lambda seed: Mod.ODE_SIR(S0, I0, R0, t_obs, I_obs, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains))   # CROSS-chain R-hat / ESS
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
-//   pred = AI4BayesCode.predict(chains, {"t_obs": t_obs_test, "y0": y0_test}, pool=False)   # predict for all chains
-//   pred_chain1 = pred[0]                                                                   # prediction in the first chain
+//   nd_test = {"t_obs": t_obs_test, "S0": 980.0, "I0": 20.0, "R0": 0.0}
+//   pred = AI4BayesCode.predict(chains, nd_test, pool=False)   # predict for all chains
+//   pred_chain1 = pred[0]                                      # prediction in the first chain
 //   fc = chains.predict({"t_obs": np.arange(29.0)})  # I_traj, y_rep at t = 0..28: 8000 x 29
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.ODE_SIR(S0, I0, R0, t_obs, I_obs, 7, True); m.step(2500); print(m.get_current())
-//   nd = {"t_obs": np.array([20.0, 30.0]), "y0": np.array([900.0, 100.0, 0.0])}
+//   m = Mod.ODE_SIR(S0, I0, R0, t_obs, I_obs, rng_seed=7, keep_history=True); m.step(2500); print(m.get_current())
+//   nd = {"t_obs": np.array([20.0, 30.0]), "S0": 900.0, "I0": 100.0, "R0": 0.0}
 //   print(m.predict_at(nd, True))              # current draw only
 // @example:end
 
@@ -211,15 +219,44 @@ inline void sir_rhs_ip(double /*t*/, const double* y, const double* theta_ode,
     dy[2] =  gamma * I;
 }
 
-// Solve SIR and return I(t_obs). Reads y0 and t_obs from ctx.
+// y0 = (S0, I0, R0), the state at time 0, from the one-value keys S0, I0, R0.
+inline arma::vec y0_of(const arma::vec& S0, const arma::vec& I0, const arma::vec& R0) {
+    return arma::vec{S0[0], I0[0], R0[0]};
+}
+
+// The output times of the training solve for the observation times t
+// (strictly increasing, t[0] >= 0): t itself when t[0] == 0, else time 0
+// followed by t, since ode::rk45 takes its first output time as the time of
+// y0 (time 0). `off` (0 or 1) is the row of t[0] in the solution.
+inline arma::vec solve_grid(const arma::vec& t, arma::uword& off) {
+    off = (t[0] > 0.0) ? 1u : 0u;
+    if (off == 0) return t;
+    arma::vec ts(t.n_elem + 1);
+    ts[0] = 0.0;
+    ts.subvec(1, t.n_elem) = t;
+    return ts;
+}
+
+// h_cap of sir_I_at for the training times t: the largest spacing of the
+// grid of solve_grid(t).
+inline double grid_h_cap(const arma::vec& t) {
+    arma::uword off = 0;
+    const arma::vec ts = solve_grid(t, off);
+    return arma::max(arma::diff(ts));
+}
+
+// Solve SIR from y0 at time 0 and return I at the observation times t_obs.
+// Takes S0, I0, R0 and t_obs from ctx.
 inline arma::vec solve_sir_I(double beta, double gamma,
                              const block_context& ctx) {
-    const arma::vec& y0    = ctx.at("y0");
+    const arma::vec y0     = y0_of(ctx.at("S0"), ctx.at("I0"), ctx.at("R0"));
     const arma::vec& t_obs = ctx.at("t_obs");
+    arma::uword off = 0;
+    const arma::vec ts = solve_grid(t_obs, off);
     const arma::vec theta_ode = {beta, gamma};
-    arma::mat y_traj = ode::rk45(sir_rhs, y0, t_obs, theta_ode,
+    arma::mat y_traj = ode::rk45(sir_rhs, y0, ts, theta_ode,
                                   /*rtol=*/1e-6, /*atol=*/1e-6);  // Stan integrate_ode_rk45 default; 1e-8 forces tiny adaptive steps (~tens x slower) for no MCMC-relevant accuracy gain
-    return y_traj.col(1);   // infected compartment
+    return y_traj(arma::span(off, off + t_obs.n_elem - 1), 1);   // infected compartment
 }
 
 // I(t_i) of the SIR solution with state y0 at time 0, at the times t
@@ -290,6 +327,10 @@ double sir_joint_log_density(const arma::vec& theta_cat,
 
     const arma::vec& I_obs = ctx.at("I_obs");
     const std::size_t N    = I_obs.n_elem;
+    const arma::vec& t_obs = ctx.at("t_obs");
+    if (t_obs.n_elem != N)   // dimension assert; step() checks it first
+        ai4b::stop("ODE_SIR joint log-density: t_obs has length %d and I_obs has "
+                   "length %d", (int)t_obs.n_elem, (int)N);
 
     const double Nd     = static_cast<double>(N);
     const double sigma2 = sigma * sigma;
@@ -299,17 +340,19 @@ double sir_joint_log_density(const arma::vec& theta_cat,
     // Gradient path: ONE augmented forward-sensitivity solve yields both the
     // trajectory I_pred and the parameter Jacobian S = d I(t)/d(beta,gamma),
     // replacing the old central-FD path's (1 + 2p) ODE re-solves. Value-only
-    // path: a single cheap base solve.
+    // path: a single cheap base solve. Both solve on the grid of solve_grid:
+    // t_obs, with time 0 in front when t_obs[0] > 0 (row `off` holds t_obs[0]).
     arma::vec I_pred;
-    const arma::vec& y0    = ctx.at("y0");
-    const arma::vec& t_obs = ctx.at("t_obs");
+    const arma::vec y0     = y0_of(ctx.at("S0"), ctx.at("I0"), ctx.at("R0"));
+    arma::uword off = 0;
+    const arma::vec ts     = solve_grid(t_obs, off);
     arma::vec theta_ode    = {beta, gamma};
     ode::rk45_sens_result R;
     try {
         if (grad_nat) {
-            R = ode::rk45_sens_fd_inplace(sir_rhs_ip, y0, t_obs, theta_ode,
+            R = ode::rk45_sens_fd_inplace(sir_rhs_ip, y0, ts, theta_ode,
                                           arma::uvec(), 1e-6, 1e-6);
-            I_pred = R.y.col(1);
+            I_pred = R.y(arma::span(off, off + N - 1), 1);
         } else {
             I_pred = solve_sir_I(beta, gamma, ctx);
         }
@@ -353,10 +396,11 @@ double sir_joint_log_density(const arma::vec& theta_cat,
     // --- Forward-sensitivity gradient w.r.t. beta and gamma ----------------
     //   d(lp)/d theta = sum_k [ d(lp)/d I_pred[k] ] * S[k]  +  prior derivative,
     //   d(lp)/d I_pred[k] = (log I_obs[k] - log I_pred[k]) / (sigma^2 I_pred[k]).
-    // Only the infected compartment (column 1) carries likelihood weight.
-    arma::mat dlp(N, 3, arma::fill::zeros);
+    // Only the infected compartment (column 1) carries likelihood weight; the
+    // row of time 0 added by solve_grid (off = 1) has none.
+    arma::mat dlp(ts.n_elem, 3, arma::fill::zeros);
     for (arma::uword k = 0; k < N; ++k)
-        dlp(k, 1) = (std::log(I_obs[k]) - std::log(I_pred[k])) / (sigma2 * I_pred[k]);
+        dlp(k + off, 1) = (std::log(I_obs[k]) - std::log(I_pred[k])) / (sigma2 * I_pred[k]);
     arma::vec g_lik = ode::sens_chain(R, dlp);   // [d/d beta, d/d gamma] of the likelihood
     (*grad_nat)[0] = g_lik[0] - beta;            // + half-Normal(0,1) prior derivative
     (*grad_nat)[1] = g_lik[1] - gamma;
@@ -388,25 +432,23 @@ public:
           impl_(std::make_unique<composite_block>("ODE_SIR")),
           keep_history_(keep_history)
     {
-        if (!(S0 > 0) || !(I0 > 0) || !(R0 >= 0))
-            throw std::runtime_error("S0, I0 must be > 0, R0 must be >= 0");
+        if (!std::isfinite(S0) || !(S0 > 0) || !std::isfinite(I0) || !(I0 > 0) ||
+            !std::isfinite(R0) || !(R0 >= 0))
+            ai4b::stop("ODE_SIR: S0, I0 must be finite and > 0, R0 must be finite and >= 0");
         if (t_obs.n_elem != I_obs.n_elem)
-            throw std::runtime_error("t_obs and I_obs must have same length");
-        if (t_obs.n_elem < 2)
-            throw std::runtime_error("need at least 2 observation times");
-        if (t_obs[0] != 0.0)
-            throw std::runtime_error("t_obs[0] must be 0 (initial time)");
-        for (arma::uword i = 1; i < t_obs.n_elem; ++i)
-            if (t_obs[i] <= t_obs[i - 1])
-                throw std::runtime_error("t_obs must be strictly increasing");
-        for (arma::uword i = 0; i < I_obs.n_elem; ++i)
-            if (!(I_obs[i] > 0))
-                throw std::runtime_error("I_obs must be strictly positive");
+            ai4b::stop("ODE_SIR: t_obs and I_obs must have same length");
+        check_t_obs_(t_obs, 2, "ODE_SIR");
+        check_I_obs_(I_obs, t_obs.n_elem, "ODE_SIR");
 
-        // Fixed data.
-        impl_->data().set("y0",    arma::vec{S0, I0, R0});
+        // Fixed data, under the constructor names (S0, I0, R0 one value each).
+        impl_->data().set("S0",    arma::vec{S0});
+        impl_->data().set("I0",    arma::vec{I0});
+        impl_->data().set("R0",    arma::vec{R0});
         impl_->data().set("t_obs", t_obs);
         impl_->data().set("I_obs", I_obs);
+        // h_cap of sir_I_at: the largest spacing of the training grid
+        // (solve_grid); set_current recomputes it with t_obs.
+        impl_->data().set("h_cap", arma::vec{grid_h_cap(t_obs)});
 
         // Initial natural-scale parameter values.
         const arma::vec theta_init = {0.3, 0.1};   // [beta, gamma]
@@ -421,46 +463,52 @@ public:
 
         // ---- Dependency DAG -----------------------------------------------
         // The joint block's dependencies are keyed under the JOINT BLOCK NAME
-        // ("theta_sigma_joint"). They are the union of what the original two
-        // blocks read from data() -- only the true external data() inputs:
-        //   theta block read: y0, t_obs, I_obs  (sigma came from ctx/block state)
-        //   sigma block read: y0, t_obs, I_obs  (theta came from ctx/block state)
-        // Together: {y0, t_obs, I_obs}. theta and sigma now come from the
-        // joint block's own concatenated draw, not from data() cross-reads.
+        // ("theta_sigma_joint"): the data keys of sir_joint_log_density, S0,
+        // I0, R0 (the state y0 at time 0), t_obs and I_obs. theta and sigma
+        // come from the joint block's own concatenated draw, not from data()
+        // cross-reads.
         impl_->data().declare_dependencies(
-            "theta_sigma_joint", {"y0", "t_obs", "I_obs"});
+            "theta_sigma_joint", {"S0", "I0", "R0", "t_obs", "I_obs"});
 
         // Data inputs of predict_at (get_dag()$data_inputs): the keys of
-        // new_data. A key left out of new_data is set to its training value;
-        // predict_at passes both to the BFS.
-        impl_->data().declare_data_input("y0");
+        // new_data, under the constructor names. A key left out of new_data
+        // is set to its training value; predict_at passes all four to the BFS.
+        impl_->data().declare_data_input("S0");
+        impl_->data().declare_data_input("I0");
+        impl_->data().declare_data_input("R0");
         impl_->data().declare_data_input("t_obs");
 
         // ---- Predict DAG ----------------------------------------------------
-        //   y0, t_obs, theta -> I_traj  (deterministic ODE solve, sir_I_at)
-        //   I_traj, sigma    -> y_rep   (LogNormal noise draw)
+        //   S0, I0, R0, t_obs, theta, h_cap -> I_traj  (deterministic ODE solve, sir_I_at)
+        //   I_traj, sigma                  -> y_rep   (LogNormal noise draw)
         // declare_predict_edges is keyed by SUB-PARAM NAME (theta, sigma),
         // not by the joint block's name.
-        impl_->data().declare_predict_edges("y0",     {"I_traj"});
+        impl_->data().declare_predict_edges("S0",     {"I_traj"});
+        impl_->data().declare_predict_edges("I0",     {"I_traj"});
+        impl_->data().declare_predict_edges("R0",     {"I_traj"});
         impl_->data().declare_predict_edges("t_obs",  {"I_traj"});
         impl_->data().declare_predict_edges("theta",  {"I_traj"});
+        impl_->data().declare_predict_edges("h_cap",  {"I_traj"});
         impl_->data().declare_predict_edges("I_traj", {"y_rep"});
         impl_->data().declare_predict_edges("sigma",  {"y_rep"});
 
-        // I_traj refresher: I at t_obs of the solution from y0 at time 0 with
-        // the rates theta; h_cap, the largest spacing of the training t_obs,
-        // caps the solver step. At the training t_obs (t_obs[0] == 0)
-        // sir_I_at equals the plain rk45 solve; a t_obs that predict_at
-        // installs may start after time 0.
-        const double h_cap = arma::max(arma::diff(t_obs));
+        // I_traj refresher: I at t_obs of the solution from y0 = (S0, I0, R0)
+        // at time 0 with the rates theta; h_cap, the largest spacing of the
+        // training grid, caps the solver step. At the training t_obs sir_I_at
+        // equals the uncapped rk45 solve of the log-density; a t_obs that
+        // predict_at installs may start after time 0.
         impl_->data().register_refresher(
             "I_traj",
-            [h_cap](const AI4BayesCode::shared_data_t& d) -> arma::vec {
-                return sir_I_at(d.get("y0"), d.get("t_obs"), d.get("theta"), h_cap);
+            [](const AI4BayesCode::shared_data_t& d) -> arma::vec {
+                return sir_I_at(y0_of(d.get("S0"), d.get("I0"), d.get("R0")),
+                                d.get("t_obs"), d.get("theta"), d.get("h_cap")[0]);
             });
         // Keyed under the JOINT BLOCK NAME (the joint block updates theta+sigma
         // together; composite_block calls refresh_derived_for(block_name)).
         impl_->data().declare_invalidates("theta_sigma_joint", {"I_traj"});
+        // set_current recomputes I_traj after every write of a value it is
+        // computed from (beta, gamma, theta, S0, I0, R0, t_obs).
+        impl_->data().declare_refreshed_after_set_current({"I_traj"});
 
         // y_rep stochastic refresher: y_rep[k] = I_traj[k] * exp(sigma * z_k),
         // z_k ~ N(0, 1), i.e. LogNormal(log I_traj[k], sigma^2).
@@ -470,7 +518,7 @@ public:
                std::mt19937_64& rng) {
                 const arma::vec& I_traj = d.get("I_traj");
                 const double sigma = d.get("sigma")[0];
-                std::normal_distribution<double> nd(0.0, 1.0);
+                std::normal_distribution<double> nd(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec I_rep(I_traj.n_elem);
                 for (arma::uword k = 0; k < I_traj.n_elem; ++k)
                     I_rep[k] = I_traj[k] * std::exp(sigma * nd(rng));
@@ -507,12 +555,14 @@ public:
         // before the first sweep draws I_rep around it.
         impl_->data().refresh_all();
 
+        N_ = t_obs.n_elem;
         if (keep_history_) impl_->set_keep_history(true);
     }
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) throw std::runtime_error("n_steps must be >= 0");
+        if (n_steps < 0) ai4b::stop("ODE_SIR::step: n_steps must be >= 0");
+        check_same_N_("ODE_SIR::step");   // before any sweep
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -525,55 +575,119 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA keys under their constructor names:
+    /// S0, I0, R0 (one value each), t_obs and I_obs (length N each).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data)
+            for (const char* k : {"S0", "I0", "R0", "t_obs", "I_obs"})
+                out[k] = impl_->data().get(k);
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
+        // 1. Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("ODE_SIR::set_current", params,
+            {"beta", "gamma", "sigma",                 // parameters
+             "theta",                                  // joint slot = (beta, gamma)
+             "S0", "I0", "R0", "t_obs", "I_obs"});     // DATA, constructor names
+        const auto end      = params.end();
+        const auto it_beta  = params.find("beta"),  it_gamma = params.find("gamma"),
+                   it_sigma = params.find("sigma"), it_theta = params.find("theta"),
+                   it_S0    = params.find("S0"),    it_I0    = params.find("I0"),
+                   it_R0    = params.find("R0"),    it_t     = params.find("t_obs"),
+                   it_I     = params.find("I_obs");
+
+        // 2. Validate every key; nothing is written before this block ends,
+        //    so a call that raises changes nothing.
         auto& jblk = dynamic_cast<joint_nuts_block&>(impl_->child(0));
         arma::vec cat_new = jblk.current();   // [beta, gamma, sigma]
-        bool touched = false;
+        auto one_value = [](const arma::vec& v, const char* key, bool zero_ok) {
+            if (v.n_elem != 1)
+                ai4b::stop("ODE_SIR::set_current: %s has length %d, expected 1",
+                           key, (int)v.n_elem);
+            if (!std::isfinite(v[0]) || !(zero_ok ? v[0] >= 0.0 : v[0] > 0.0))
+                ai4b::stop("ODE_SIR::set_current: %s must be finite and %s 0; received %g",
+                           key, zero_ok ? ">=" : ">", v[0]);
+            return v[0];
+        };
+        if (it_theta != end && (it_beta != end || it_gamma != end))
+            ai4b::stop("ODE_SIR::set_current: theta = (beta, gamma) and beta or gamma "
+                       "in one call; give either theta or beta and gamma");
+        if (it_theta != end) {
+            const arma::vec& th = it_theta->second;
+            if (th.n_elem != 2)
+                ai4b::stop("ODE_SIR::set_current: theta has length %d, expected 2 "
+                           "(beta, gamma)", (int)th.n_elem);
+            cat_new[0] = one_value(arma::vec{th[0]}, "theta[0] (beta)", false);
+            cat_new[1] = one_value(arma::vec{th[1]}, "theta[1] (gamma)", false);
+        }
+        if (it_beta  != end) cat_new[0] = one_value(it_beta->second,  "beta",  false);
+        if (it_gamma != end) cat_new[1] = one_value(it_gamma->second, "gamma", false);
+        if (it_sigma != end) cat_new[2] = one_value(it_sigma->second, "sigma", false);
+        if (it_S0 != end) one_value(it_S0->second, "S0", false);
+        if (it_I0 != end) one_value(it_I0->second, "I0", false);
+        if (it_R0 != end) one_value(it_R0->second, "R0", true);
+        std::size_t N_new = N_;               // the length of t_obs in this call, else the current N
+        if (it_t != end) {
+            check_t_obs_(it_t->second, 2, "ODE_SIR::set_current");
+            N_new = it_t->second.n_elem;
+        }
+        if (it_I != end) check_I_obs_(it_I->second, N_new, "ODE_SIR::set_current");
+        const bool touched = it_beta != end || it_gamma != end || it_sigma != end ||
+                             it_theta != end;
 
-        auto it_beta = params.find("beta");
-        if (it_beta != params.end()) {
-            if (it_beta->second.n_elem < 1)
-                throw std::runtime_error("beta must have length 1");
-            const double b = it_beta->second[0];
-            if (!(b > 0.0)) throw std::runtime_error("beta must be > 0");
-            cat_new[0] = b; touched = true;
-        }
-        auto it_gamma = params.find("gamma");
-        if (it_gamma != params.end()) {
-            if (it_gamma->second.n_elem < 1)
-                throw std::runtime_error("gamma must have length 1");
-            const double g = it_gamma->second[0];
-            if (!(g > 0.0)) throw std::runtime_error("gamma must be > 0");
-            cat_new[1] = g; touched = true;
-        }
-        auto it_sigma = params.find("sigma");
-        if (it_sigma != params.end()) {
-            if (it_sigma->second.n_elem < 1)
-                throw std::runtime_error("sigma must have length 1");
-            const double s = it_sigma->second[0];
-            if (!(s > 0.0)) throw std::runtime_error("sigma must be > 0");
-            cat_new[2] = s; touched = true;
-        }
-        if (touched) {
-            // "I_traj" at the loaded theta (predict_at({}) uses it), computed
-            // on a copy of the shared data before anything is written, so a
-            // call for which the ODE solver stops with an error leaves the
-            // model unchanged.
+        // 3. "I_traj" at the new values (predict_at({}) uses it), computed on a
+        //    copy of the shared data before anything is written, so a call for
+        //    which the ODE solver stops with an error leaves the model
+        //    unchanged.
+        const bool traj = it_beta != end || it_gamma != end || it_theta != end ||
+                          it_S0 != end || it_I0 != end || it_R0 != end || it_t != end;
+        arma::vec I_traj_new;
+        if (traj) {
             AI4BayesCode::shared_data_t trial = impl_->data();
             trial.set("theta", arma::vec{cat_new[0], cat_new[1]});
-            try {
-                trial.refresh_derived_for("theta_sigma_joint");
-            } catch (const std::exception& e) {
-                throw std::runtime_error(
-                    std::string("set_current: the SIR solution at the loaded "
-                                "beta and gamma could not be computed (")
-                    + e.what() + ")");
+            if (it_S0 != end) trial.set("S0", it_S0->second);
+            if (it_I0 != end) trial.set("I0", it_I0->second);
+            if (it_R0 != end) trial.set("R0", it_R0->second);
+            if (it_t != end) {
+                trial.set("t_obs", it_t->second);
+                trial.set("h_cap", arma::vec{grid_h_cap(it_t->second)});
             }
-            jblk.set_current(cat_new);
-            impl_->data().set("theta", arma::vec{cat_new[0], cat_new[1]});
-            impl_->data().set("sigma", arma::vec{cat_new[2]});
-            impl_->data().set("I_traj", trial.get("I_traj"));
+            try {
+                trial.refresh_key("I_traj");
+            } catch (const std::exception& e) {
+                ai4b::stop(std::string("ODE_SIR::set_current: the SIR solution at the "
+                                       "loaded values could not be computed (")
+                           + e.what() + ")");
+            }
+            I_traj_new = trial.get("I_traj");
         }
+
+        // 4. Write every copy step() uses: the joint block (natural-scale
+        //    [beta, gamma, sigma]) and the shared keys.
+        if (touched) {
+            jblk.set_current(cat_new);
+            // shared keys = the values the block publishes: a constrained slot round-trips
+            // through its transform (exp(log v) can differ from v in the last bit)
+            for (const auto& kv : jblk.current_named_outputs()) impl_->data().set(kv.first, kv.second);
+        }
+        if (it_S0 != end) impl_->data().set("S0", it_S0->second);
+        if (it_I0 != end) impl_->data().set("I0", it_I0->second);
+        if (it_R0 != end) impl_->data().set("R0", it_R0->second);
+        // Dynamic N led by t_obs: t_obs may be written alone with a new N, and
+        // I_obs afterwards with that N; step() raises while their lengths differ.
+        if (it_t != end) {
+            impl_->data().set("t_obs", it_t->second);
+            impl_->data().set("h_cap", arma::vec{grid_h_cap(it_t->second)});
+            if (N_new != N_) {
+                impl_->data().set("y_rep", arma::vec(N_new, arma::fill::zeros));
+                if (keep_history_) clear_history();   // the mixin's
+                N_ = N_new;
+            }
+        }
+        if (it_I != end) impl_->data().set("I_obs", it_I->second);
+        if (traj) impl_->data().set("I_traj", I_traj_new);
     }
 
     /// One-argument form: predict_at(new_data) = predict_at(new_data, false).
@@ -583,46 +697,39 @@ public:
         return predict_at(new_data, /*last_draw_only=*/false);
     }
 
-    /// new_data: empty, or "t_obs" (prediction times) and/or "y0" (initial
-    /// compartments at time 0); a key left out is set to its training value.
-    /// Output: I_traj and y_rep at those times (formulas: "Posterior
-    /// predictive" in the file header), one row per stored draw in history
-    /// mode. last_draw_only = true returns the single-draw output (the
-    /// keep_history = false output) and leaves the stored draws unchanged:
-    /// one row from the current (beta, gamma, sigma).
+    /// new_data: empty, or any of "t_obs" (prediction times) and "S0", "I0",
+    /// "R0" (initial compartments at time 0); a key left out is set to its
+    /// training value, and any other key (y0 of earlier versions among them)
+    /// is ignored with one warning. Output: I_traj and y_rep at those times
+    /// (formulas: "Posterior predictive" in the file header), one row per
+    /// stored draw in history mode. last_draw_only = true returns the
+    /// single-draw output (the keep_history = false output) and leaves the
+    /// stored draws unchanged: one row from the current (beta, gamma, sigma).
     AI4BayesCode::history_map predict_at(const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // A key that is not a declared data input (S0, I0, R0, t_obs) is
+        // ignored, with one warning that names it and the declared data inputs.
+        const auto& inputs = impl_->data().valid_predict_inputs();
+        ai4b::warn_ignored_predict_keys("ODE_SIR::predict_at", new_data, inputs);
 
-        // The declared data inputs (get_dag()$data_inputs: y0, t_obs) are
-        // the only keys accepted. A key absent from new_data is set to its
-        // training value.
-        arma::vec y0_new    = impl_->data().get("y0");
-        arma::vec t_obs_new = impl_->data().get("t_obs");
-        for (const auto& kv : new_data) {
-            if (impl_->data().valid_predict_inputs().count(kv.first) == 0u)
-                throw std::invalid_argument(
-                    "ODE_SIR.predict_at: unknown key '" + kv.first + "'. Valid: "
-                    "'t_obs' (prediction times) and 'y0' (initial compartments "
-                    "S0, I0, R0 at time 0), or an empty map/list for the "
-                    "training t_obs and y0.");
-            if (kv.first == "t_obs") {
-                check_t_obs_(kv.second);
-                t_obs_new = kv.second;
-            } else {
-                check_y0_(kv.second);
-                y0_new = kv.second;
-            }
-        }
+        // Data inputs: the supplied value, else the training value. All four
+        // are installed, so the BFS recomputes I_traj from them.
+        block_context data_in;
+        for (const char* k : {"S0", "I0", "R0", "t_obs"}) data_in[k] = impl_->data().get(k);
+        for (const auto& kv : new_data)
+            if (inputs.count(kv.first)) data_in[kv.first] = kv.second;
+        check_t_obs_(data_in.at("t_obs"), 1, "ODE_SIR::predict_at");
+        check_y0_(data_in.at("S0"), data_in.at("I0"), data_in.at("R0"));
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            // Both inputs are installed (a key left out at its training
-            // value), so the BFS recomputes I_traj from them and the current
-            // theta and returns it with the y_rep drawn around it.
-            block_context replaced;
-            replaced["y0"]    = y0_new;
-            replaced["t_obs"] = t_obs_new;
+            // One row: the current theta and sigma (the keys of the history
+            // loop) are installed with the data inputs; the BFS recomputes
+            // I_traj and draws y_rep around it.
+            block_context replaced = data_in;
+            replaced["theta"] = impl_->data().get("theta");
+            replaced["sigma"] = impl_->data().get("sigma");
             block_context result = impl_->predict_at(replaced, predict_rng_);
             for (const auto& kv : result) {
                 arma::mat m(1, kv.second.n_elem);
@@ -635,8 +742,8 @@ public:
 
         // History mode: theta and sigma are sub-outputs of the joint block
         // (keyed by sub-param name in get_history(), NOT by block name).
-        // For each stored draw d, the BFS recomputes I_traj from y0, t_obs and
-        // theta_d and draws y_rep from I_traj and sigma_d.
+        // For each stored draw d, the BFS recomputes I_traj from S0, I0, R0,
+        // t_obs and theta_d and draws y_rep from I_traj and sigma_d.
         AI4BayesCode::history_map hist = impl_->get_history();
         const arma::mat& theta_hist = hist.at("theta");   // n_draws x 2: [beta, gamma]
         const arma::mat& sigma_hist = hist.at("sigma");   // n_draws x 1
@@ -646,9 +753,7 @@ public:
         for (std::size_t d = 0; d < n_draws; ++d) {
             // Inject sub-param draws so the predict DAG BFS can run.
             // theta and sigma are keyed by sub-param name (not block name).
-            block_context replaced;
-            replaced["y0"]    = y0_new;
-            replaced["t_obs"] = t_obs_new;
+            block_context replaced = data_in;
             replaced["theta"] = theta_hist.row(d).t();
             replaced["sigma"] = arma::vec{sigma_hist(d, 0)};
             block_context result = impl_->predict_at(replaced, predict_rng_);
@@ -678,6 +783,9 @@ public:
     // readapt_NUTS(n, reset, mtd) call sites working.
     void readapt_NUTS(int n, bool reset, int max_tree_depth, double target_accept) {
         if (n < 0) ai4b::stop("readapt_NUTS: n must be non-negative");
+        // The re-adaptation evaluates sir_joint_log_density, which pairs
+        // t_obs[k] with I_obs[k]: the same check as step().
+        check_same_N_("ODE_SIR::readapt_NUTS");
         impl_->readapt_NUTS(static_cast<std::size_t>(n), reset, readapt_rng_,
                                 max_tree_depth < 0 ? std::size_t(0) : static_cast<std::size_t>(max_tree_depth),
                                 target_accept);
@@ -690,47 +798,67 @@ public:
     }
 
 private:
-    // Checks of the predict_at inputs. t_obs: at least one time, each finite
-    // and >= 0 (y0 is the state at time 0), strictly increasing (ode::rk45
-    // requires strictly increasing output times). y0 = (S0, I0, R0): finite,
-    // >= 0, with a finite S0 + I0 + R0 > 0 (the SIR right-hand side divides
-    // by N = S + I + R).
+    // Checks of the data. t_obs: at least min_n times, each finite and >= 0
+    // (y0 is the state at time 0), strictly increasing (ode::rk45 requires
+    // strictly increasing output times); the constructor and set_current
+    // take min_n = 2, predict_at min_n = 1. I_obs: N values, each finite and
+    // > 0. For predict_at, (S0, I0, R0): one value each, finite and >= 0,
+    // with a finite S0 + I0 + R0 > 0 (the SIR right-hand side divides by
+    // N = S + I + R).
     static std::string num_(double x) {
         std::ostringstream os;
         os << x;
         return os.str();
     }
-    static void check_t_obs_(const arma::vec& t) {
-        if (t.n_elem == 0)
-            throw std::invalid_argument(
-                "ODE_SIR.predict_at: 't_obs' has no elements; pass at least one "
-                "prediction time, or leave 't_obs' out for the training times.");
+    static void check_t_obs_(const arma::vec& t, std::size_t min_n, const char* where) {
+        if (t.n_elem < min_n)
+            ai4b::stop(std::string(where) + ": 't_obs' has " + std::to_string(t.n_elem) +
+                       " element(s); at least " + std::to_string(min_n) + " required" +
+                       (min_n == 1 ? " (leave 't_obs' out for the training times)" : "") + ".");
         for (arma::uword i = 0; i < t.n_elem; ++i) {
             if (!std::isfinite(t[i]) || t[i] < 0.0)
-                throw std::invalid_argument(
-                    "ODE_SIR.predict_at: every 't_obs' must be finite and >= 0 "
-                    "(y0 is the state at time 0); got " + num_(t[i]) + ".");
+                ai4b::stop(std::string(where) + ": every 't_obs' must be finite and >= 0 "
+                           "(y0 is the state at time 0); got " + num_(t[i]) + ".");
             if (i > 0 && !(t[i] > t[i - 1]))
-                throw std::invalid_argument(
-                    "ODE_SIR.predict_at: 't_obs' must be strictly increasing; got "
-                    + num_(t[i]) + " after " + num_(t[i - 1]) + ".");
+                ai4b::stop(std::string(where) + ": 't_obs' must be strictly increasing; got "
+                           + num_(t[i]) + " after " + num_(t[i - 1]) + ".");
         }
     }
-    static void check_y0_(const arma::vec& y0) {
-        if (y0.n_elem != 3)
-            throw std::invalid_argument(
-                "ODE_SIR.predict_at: 'y0' must have 3 elements (S0, I0, R0); got "
-                + std::to_string(y0.n_elem) + ".");
-        for (arma::uword i = 0; i < 3; ++i)
-            if (!std::isfinite(y0[i]) || y0[i] < 0.0)
-                throw std::invalid_argument(
-                    "ODE_SIR.predict_at: every element of 'y0' = (S0, I0, R0) must "
-                    "be finite and >= 0; got " + num_(y0[i]) + ".");
-        const double N0 = y0[0] + y0[1] + y0[2];
+    static void check_I_obs_(const arma::vec& I, std::size_t n, const char* where) {
+        if (I.n_elem != n)
+            ai4b::stop("%s: I_obs has length %d, expected N = %d, the length of t_obs",
+                       where, (int)I.n_elem, (int)n);
+        for (arma::uword i = 0; i < I.n_elem; ++i)
+            if (!std::isfinite(I[i]) || !(I[i] > 0.0))
+                ai4b::stop("%s: I_obs[%d] (0-based) = %g; I_obs must be finite and "
+                           "strictly positive", where, (int)i, I[i]);
+    }
+    static void check_y0_(const arma::vec& S0, const arma::vec& I0, const arma::vec& R0) {
+        const char* key[3] = {"S0", "I0", "R0"};
+        const arma::vec* v[3] = {&S0, &I0, &R0};
+        for (int j = 0; j < 3; ++j) {
+            if (v[j]->n_elem != 1)
+                ai4b::stop(std::string("ODE_SIR::predict_at: '") + key[j] + "' must be one "
+                           "value (the compartment at time 0); got " +
+                           std::to_string(v[j]->n_elem) + " values.");
+            if (!std::isfinite((*v[j])[0]) || (*v[j])[0] < 0.0)
+                ai4b::stop(std::string("ODE_SIR::predict_at: '") + key[j] + "' must be "
+                           "finite and >= 0; got " + num_((*v[j])[0]) + ".");
+        }
+        const double N0 = S0[0] + I0[0] + R0[0];
         if (!(N0 > 0.0) || !std::isfinite(N0))
-            throw std::invalid_argument(
-                "ODE_SIR.predict_at: 'y0' must have a finite S0 + I0 + R0 > 0 "
-                "(the SIR equations divide by N = S + I + R).");
+            ai4b::stop("ODE_SIR::predict_at: S0 + I0 + R0 must be finite and > 0 "
+                       "(the SIR equations divide by N = S + I + R).");
+    }
+    // t_obs written alone with a new N leaves I_obs at the old length until
+    // I_obs is written with that N; the log-density pairs t_obs[k] with
+    // I_obs[k], so the lengths must agree.
+    void check_same_N_(const char* where) const {
+        const std::size_t N_t = impl_->data().get("t_obs").n_elem;
+        const std::size_t N_I = impl_->data().get("I_obs").n_elem;
+        if (N_t != N_I)
+            ai4b::stop("%s: t_obs has length %d and I_obs has length %d; write the "
+                       "other key with the same N first", where, (int)N_t, (int)N_I);
     }
 
     std::mt19937_64                  rng_;
@@ -738,6 +866,7 @@ private:
     mutable std::mt19937_64          readapt_rng_;
     std::unique_ptr<composite_block> impl_;
     bool                             keep_history_ = false;
+    std::size_t                      N_ = 0;
 };
 
 // ============================================================================
@@ -751,26 +880,41 @@ RCPP_MODULE(ODE_SIR_module) {
             "Legacy constructor; keep_history defaults to FALSE.")
         .constructor<double, double, double, arma::vec, arma::vec, int, bool>(
             "Joint-NUTS SIR ODE model. Args: S0, I0, R0 (initial compartments "
-            "at t=0), t_obs (strictly increasing, t_obs[0]=0), I_obs (observed "
+            "at t=0), t_obs (strictly increasing, t_obs[0] >= 0), I_obs (observed "
             "infected counts > 0 at each t_obs), rng_seed, keep_history. "
             "Infers (beta, gamma, sigma) jointly via one joint_nuts_block. "
             "Priors: beta,gamma ~ half-Normal(0,1); sigma ~ Jeffreys. "
             "Gradient w.r.t. beta/gamma via forward sensitivity; w.r.t. sigma analytic.")
         .method("step", (void (ODE_SIR::*)())    &ODE_SIR::step, "Run one sweep.")
         .method("step", (void (ODE_SIR::*)(int)) &ODE_SIR::step, "Run n sweeps.")
-        .method("get_current",  &ODE_SIR::get_current)
-        .method("set_current",  &ODE_SIR::set_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(ODE_SIR)
+        .method("set_current",  &ODE_SIR::set_current,
+                "set_current(params): any subset, in any order, of the parameter keys "
+                "beta, gamma and sigma (one value each, finite and > 0), the joint "
+                "slot theta = (beta, gamma) (length 2; not with beta or gamma in one "
+                "call; get_current() reports it as beta and gamma), and the DATA keys "
+                "S0, I0 (one value each, finite and > 0), R0 (one value, finite and "
+                ">= 0), t_obs (length N >= 2; finite, >= 0, strictly increasing; "
+                "(S0, I0, R0) is the state at time 0) and I_obs (length N; finite and "
+                "> 0). Dynamic N led by t_obs: t_obs may be written alone with a new N "
+                "(y_rep is resized and, with keep_history, the history is cleared), "
+                "then I_obs with that N; step() and readapt_NUTS raise while their "
+                "lengths differ. I_traj (not a key) is recomputed at the new values; a "
+                "call for which the ODE solve fails raises. No read-only keys and no "
+                "STRUCTURE arguments. Any other key is ignored with one warning; a call "
+                "that raises changes nothing, and no history row is added.")
         .method("predict_at",
                 (AI4BayesCode::history_map (ODE_SIR::*)(const AI4BayesCode::state_map&) const)
                     &ODE_SIR::predict_at,
                 "predict_at(new_data): new_data = list() for the training t_obs "
-                "and y0, or list(t_obs = <times: finite, >= 0, strictly "
-                "increasing>, y0 = c(S0, I0, R0)), either key optional (a key "
-                "left out is set to its training value). Returns I_traj (I(t) of "
-                "the SIR solution from y0 at time 0) and y_rep (LogNormal("
-                "log I_traj, sigma^2)), one row per stored draw of (beta, "
-                "gamma, sigma) with keep_history = TRUE, else one row from the "
-                "current draw.")
+                "and (S0, I0, R0), or a list of any of t_obs = <times: finite, >= 0, "
+                "strictly increasing>, S0, I0, R0 (one value each, finite, >= 0, "
+                "S0 + I0 + R0 > 0); a key left out is set to its training value, and "
+                "any other key (y0 of earlier versions among them) is ignored with "
+                "one warning. Returns I_traj (I(t) of the SIR solution from "
+                "(S0, I0, R0) at time 0) and y_rep (LogNormal(log I_traj, sigma^2)), "
+                "one row per stored draw of (beta, gamma, sigma) with keep_history = "
+                "TRUE, else one row from the current draw.")
         .method("predict_at",
                 (AI4BayesCode::history_map (ODE_SIR::*)(const AI4BayesCode::state_map&, bool) const)
                     &ODE_SIR::predict_at,
@@ -802,28 +946,41 @@ PYBIND11_MODULE(ODE_SIR, m) {
              "sensitivity; w.r.t. sigma analytic.")
         .def("step", (void (ODE_SIR::*)())    &ODE_SIR::step, "Run one sweep.")
         .def("step", (void (ODE_SIR::*)(int)) &ODE_SIR::step, pybind11::arg("n_steps"))
-        .def("get_current",  &ODE_SIR::get_current)
-        .def("set_current",  &ODE_SIR::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(ODE_SIR)
+        .def("set_current",  &ODE_SIR::set_current, pybind11::arg("params"),
+             "set_current(params): any subset, in any order, of the parameter keys "
+             "beta, gamma and sigma (one value each, finite and > 0), the joint "
+             "slot theta = (beta, gamma) (length 2; not with beta or gamma in one "
+             "call; get_current() reports it as beta and gamma), and the DATA keys "
+             "S0, I0 (one value each, finite and > 0), R0 (one value, finite and "
+             ">= 0), t_obs (length N >= 2; finite, >= 0, strictly increasing; "
+             "(S0, I0, R0) is the state at time 0) and I_obs (length N; finite and "
+             "> 0). Dynamic N led by t_obs: t_obs may be written alone with a new N "
+             "(y_rep is resized and, with keep_history, the history is cleared), "
+             "then I_obs with that N; step() and readapt_NUTS raise while their "
+             "lengths differ. I_traj (not a key) is recomputed at the new values; a "
+             "call for which the ODE solve fails raises. No read-only keys and no "
+             "STRUCTURE arguments. Any other key is ignored with one warning; a call "
+             "that raises changes nothing, and no history row is added.")
         .def("predict_at",
              (AI4BayesCode::history_map (ODE_SIR::*)(const AI4BayesCode::state_map&, bool) const)
                  &ODE_SIR::predict_at,
              pybind11::arg("new_data"),
              pybind11::arg("last_draw_only") = false,
              "predict_at(new_data, last_draw_only=False): new_data = {} for the "
-             "training t_obs and y0, or {'t_obs': <times: finite, >= 0, strictly "
-             "increasing>, 'y0': [S0, I0, R0]} as numpy arrays, either key "
-             "optional (a key left out is set to its training value). Returns "
-             "I_traj (I(t) of the SIR solution from y0 at time 0) and y_rep "
-             "(LogNormal(log I_traj, sigma^2)), one row per stored draw of "
-             "(beta, gamma, sigma) with keep_history=True, else one row from "
-             "the current draw. last_draw_only=True takes "
-             "the single-draw path without discarding the history.")
+             "training t_obs and (S0, I0, R0), or a dict of any of 't_obs' (times: "
+             "finite, >= 0, strictly increasing) and 'S0', 'I0', 'R0' (one value "
+             "each, finite, >= 0, S0 + I0 + R0 > 0); a key left out is set to its "
+             "training value, and any other key ('y0' of earlier versions among "
+             "them) is ignored with one warning. Returns I_traj (I(t) of the SIR "
+             "solution from (S0, I0, R0) at time 0) and y_rep (LogNormal(log "
+             "I_traj, sigma^2)), one row per stored draw of (beta, gamma, sigma) "
+             "with keep_history=True, else one row from the current draw. "
+             "last_draw_only=True takes the single-draw path without discarding "
+             "the history.")
         .def("get_dag",      &ODE_SIR::get_dag)
         .def("get_history",  &ODE_SIR::get_history)
-        .def("readapt_NUTS", (void (ODE_SIR::*)(int, bool, int, double)) &ODE_SIR::readapt_NUTS,
-             pybind11::arg("n"), pybind11::arg("reset") = false,
-             pybind11::arg("max_tree_depth") = -1,
-             pybind11::arg("target_accept") = -1.0)
+        AI4BAYESCODE_PYBIND_READAPT_NUTS(ODE_SIR)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(ODE_SIR);
 }
 #endif  // AI4BAYESCODE_PYBIND_MODULE
@@ -879,7 +1036,7 @@ int main() {
 
     // ---- Add LogNormal observation noise -----------------------------------
     std::mt19937_64 sim_rng(20260621ULL);
-    std::normal_distribution<double> noise(0.0, 1.0);
+    std::normal_distribution<double> noise(0.0, 1.0);   // N(mean 0, SD 1), SD not variance; E[X] = 0
     arma::vec I_obs(n_obs);
     for (std::size_t k = 0; k < n_obs; ++k)
         I_obs[k] = I_true[k] * std::exp(sigma_true * noise(sim_rng));

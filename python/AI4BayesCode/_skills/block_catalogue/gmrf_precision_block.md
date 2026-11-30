@@ -36,7 +36,7 @@ dependency.
   `set_current("kappa")` for downstream hierarchical composition.
 - `examples/ICARSpatialGMRF.cpp` -- full Bayesian ICAR with Gaussian
   observations (hybrid composite: gmrf_precision_block for phi +
-  separate nuts_block instances for Intercept / tau / sigma).
+  one joint_nuts_block over Intercept / tau / sigma).
 
 **Scope (v1.2 ship):**
 - Symbolic factorisation cached; the analysis is redone when the stored

@@ -17,11 +17,14 @@ agent reads `skills/codegen.md` and emits:
 - one `.R` runner that calls the produced Rcpp module.
 
 That agent never modifies `include/AI4BayesCode/*.hpp`, never edits
-`bart_pure_cpp/src/*.h`, never adds `.method(` lines to an RCPP_MODULE, never
-defines a new C++ class. It only uses what exists.
+`bart_pure_cpp/src/*.h`, never defines a new block class; the one class it
+writes is the wrapper, whose RCPP_MODULE binds exactly the Sec.1 methods
+(`skills/stateful_interface.md`). It only uses what exists.
 
 From the code-gen agent's point of view, every block is opaque:
-- Construct with `new(ClassName, args..., rng_seed, keep_history)`.
+- Construct with `new(ClassName, <DATA and STRUCTURE args>)`, by name in
+  any order; every other argument (hyperparameters, `rng_seed`,
+  `keep_history`) has a literal C++ default (`skills/stateful_interface.md`).
 - Advance with `m$step(n)`.
 - Read with `m$get_current()`, `m$get_history()`, `m$get_dag()`.
 - Push new state with `m$set_current(list(key = value, ...))`.
@@ -46,17 +49,27 @@ state contract (always present, uniform across every wrapper) and the
 KERNEL-CONTROL category (per-wrapper members determined by composite
 content):**
 
+The required behaviour of each method below (key handling, constructor
+defaults, the checks validator.md R1 runs): `skills/stateful_interface.md`.
+
 **Core six (always present, every wrapper):**
 
 ```
 step         ()                                  -> void   (one sweep)
 step         (int n)                             -> void
 get_current  ()                                  -> state_map
+get_current  (bool include_data)                 -> state_map
 set_current  (const state_map& params)           -> void
 predict_at   (const state_map& new_data) const   -> history_map
+predict_at   (const state_map& new_data,
+              bool last_draw_only)         const -> history_map
 get_dag      ()                            const -> dag_info
 get_history  ()                            const -> history_map
 ```
+
+Key contract of `set_current` / `get_current` / `predict_at` (ignored
+and read-only keys, `get_current(TRUE)`, both `predict_at` arities):
+`skills/stateful_interface.md` Sec.3-5.
 
 **Kernel-control category (per-wrapper, presence dictated by composite):**
 
@@ -66,7 +79,8 @@ freeze       (Rcpp::CharacterVector names, bool quiet = false) -- always
    * names must be non-empty valid child block names OR joint_nuts_block
      sub-parameter (slot) names OR nested dot-path names for composite-
      of-composite structures (`"outer.inner.child"`) OR rjmcmc_block
-     sub-keys (`"<rjmcmc_name>.gamma"` / `"<rjmcmc_name>.beta"`);
+     sub-keys (`"<rjmcmc_name>.gamma"` / `"<rjmcmc_name>.beta"`; both
+     sub-keys together, or the whole block);
    * unknown-name / blacklist-family / no-arg -> ai4b::stop;
    * already-frozen name -> Rcpp::warning (idempotent) UNLESS quiet=true;
    * quiet=true suppresses redundant-refreeze warnings -- use for
@@ -111,9 +125,10 @@ clear_history () -> void -- always
 readapt_NUTS (int n, bool reset, int max_tree_depth, double target_accept) -> void
              (a 3-arg forwarder without target_accept is also bound)
    * present ONLY on wrappers whose composite contains at least
-     one `nuts_block` or `joint_nuts_block` child;
-   * pure NUTS metric re-adaptation (mass matrix + step size +
-     dual-averaging state); chain state is preserved (snapshot
+     one child whose `supports_readapt()` is true (`nuts_block`,
+     `joint_nuts_block`, or a block that owns a NUTS kernel);
+   * pure NUTS step-size re-adaptation (step size +
+     dual-averaging state; mass matrix kept); chain state is preserved (snapshot
      + restore around the n internal adaptation iterations);
    * `max_tree_depth = -1` means "keep current value"; a non-negative
      value overrides the sampler's tree-depth cap for the adaptation
@@ -189,33 +204,35 @@ using dbarts / mcmclib / etc. directly.
 
 ### How to verify the invariant
 
-- Grep every `examples/*.cpp` for `\.method(` inside its
-  `RCPP_MODULE(..._module)`. The set of method names must exactly
-  match the following formula:
+- Grep every `examples/*.cpp` for `\.method(` and `AI4BAYESCODE_BIND_`
+  inside its `RCPP_MODULE(..._module)`. The set of `.method(` names plus
+  the methods the binding macros emit (`AI4BAYESCODE_BIND_GET_CURRENT` ->
+  `get_current`, `AI4BAYESCODE_BIND_READAPT_NUTS` -> `readapt_NUTS`,
+  `AI4BAYESCODE_BIND_KERNEL_CONTROL` -> `freeze` / `unfreeze` /
+  `get_frozen` / `clear_history`) must exactly match the following formula:
   ```
   { step, get_current, set_current, predict_at, get_dag, get_history }
     ALWAYS (core-6)
   U { freeze, unfreeze, get_frozen, clear_history }
     ALWAYS (kernel-control, via AI4BAYESCODE_BIND_KERNEL_CONTROL macro)
   U { readapt_NUTS }
-    iff composite contains any nuts_block / joint_nuts_block child
+    iff composite contains any child whose supports_readapt() is true
+    (nuts_block / joint_nuts_block / a block that owns a NUTS kernel)
   U { get_tree, set_tree, get_tree_history }
     iff composite contains any bart_block / genbart_block / softbart_block child
   ```
   Any name outside this formula is a bug. Missing a member the composite
   requires is also a bug (e.g., a NUTS-family wrapper without
   `readapt_NUTS`, or ANY wrapper without freeze/unfreeze/get_frozen/clear_history).
-- In R: `names(m)` on any constructed wrapper should show only the
-  reference-class internals (`.self`, `.module`, `.pointer`,
-  `.refClassDef`, `.cppclass`, `initialize`, `finalize`) and
-  NOTHING else. Rcpp's `.method` shows up as callable via `$`,
-  but not in `names()`. Either way, no extra names / functions
-  outside the formula above should appear.
+- In R: `setdiff(names(<Class>@methods), <formula above>)` is empty
+  (validator R1 sweep (1)).
 - Validator Check #23 verifies `readapt_NUTS` presence/absence + state
   preservation; validator Check #26 verifies freeze/unfreeze/get_frozen/
   clear_history presence + whitelist/blacklist gate + refreeze warning +
   stale-derived warning; the R1 member-function sweep (validator.md Layer 3)
   verifies the clear_history invariants.
+- Runtime conformance of every method: validator.md R1 member-function
+  sweep, against `skills/stateful_interface.md`.
 
 **Freeze name resolution -- resolver step order.** `composite_block`
 resolves each name passed to `freeze(...)` in this fixed order (see

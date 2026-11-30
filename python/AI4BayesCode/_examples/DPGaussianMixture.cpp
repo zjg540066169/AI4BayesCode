@@ -102,9 +102,9 @@
 //        Bishop-PRML / Murphy-2007 textbook update.
 //      - pi: NEW Tier-B block stick_breaking_block. Per-stick Beta
 //        gamma-trick is the standard mechanism.
-//      - alpha: nuts_block per Q9 lean (NUTS preferred over Escobar-West
-//        1995 auxiliary trick to keep the example free of new
-//        block types).
+//      - alpha: univariate_slice_sampling_block per Q9 lean (slice preferred
+//        over Escobar-West 1995 auxiliary trick to keep the example free of
+//        new block types).
 //
 // @example:R
 //   library(AI4BayesCode)
@@ -115,14 +115,16 @@
 //              matrix(rnorm(n_per * d, 0, 0.7), n_per, d) + rep(mu_true[2, ], each = n_per))
 //   # ---- Parallel chains + convergence diagnosis (default) ----
 //   run <- ai4bayescode_run_chains(
-//       function(seed) new(DPGaussianMixture, y, 60L, seed, TRUE),
+//       function(seed) new(DPGaussianMixture, y = y, K_trunc = 60L,
+//                          rng_seed = seed, keep_history = TRUE),
 //       n_chains = 4, n_burn = 1000, n_keep = 2000)
 //   print(ai4bayescode_rhat_summary(run, keys = c("alpha", "pi", "stick_V", "mu", "lambda"), order_components = TRUE))  # label-invariant (sorted per draw)
 //   ai4bayescode_diagnose(run$histories[[1]])      # chain 1: summary + plots
 //   pred <- predict(run, pool = FALSE)   # predict for all chains
 //   pred_chain1 <- pred[[1]]             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m <- new(DPGaussianMixture, y, 60L, 42L, TRUE)        # y (N x d), K_trunc=60, seed=42, keep_history
+//   m <- new(DPGaussianMixture, y = y, K_trunc = 60L, rng_seed = 42L,
+//            keep_history = TRUE)                         # y is N x d
 //   m$step(2000L); cur <- m$get_current()                # $z $pi $mu $lambda $alpha $K_trunc
 //   K <- as.integer(cur$K_trunc); d <- ncol(y)
 //   mu_mat <- matrix(cur$mu, nrow = K, ncol = d)          # mu flat (col-major) -> K x d
@@ -138,14 +140,14 @@
 //   Mod = AI4BayesCode.example("DPGaussianMixture")
 //   # ---- Parallel chains + diagnosis (default) ----
 //   chains = AI4BayesCode.run_chains(
-//       lambda seed: Mod.DPGaussianMixture(y, 60, seed, True),
+//       lambda seed: Mod.DPGaussianMixture(y, K_trunc=60, rng_seed=seed, keep_history=True),
 //       seeds=[101, 202, 303, 404], n_burn=1000, n_keep=2000, n_cores=1)
 //   print(AI4BayesCode.rhat_summary(chains, keys=["alpha", "pi", "stick_V", "mu", "lambda"], order_components=True))  # label-invariant (sorted per draw)
 //   AI4BayesCode.diagnose(chains[0]["hist"])   # chain 1: summary + plots
 //   pred = AI4BayesCode.predict(chains, pool=False)   # predict for all chains
 //   pred_chain1 = pred[0]                             # prediction in the first chain
 //   # ---- Advanced: stateful single-chain control ----
-//   m = Mod.DPGaussianMixture(y, 60, 42, True)             # (y N x d, K_trunc, seed, keep_history)
+//   m = Mod.DPGaussianMixture(y, K_trunc=60, rng_seed=42, keep_history=True)  # y is N x d
 //   m.step(2000); cur = m.get_current()                   # 'z' 'pi' 'mu' 'lambda' 'alpha' 'K_trunc'
 //   K = int(np.asarray(cur["K_trunc"]).ravel()[0])
 //   mu_mat = np.asarray(cur["mu"]).reshape(K, d, order="F")  # mu flat (col-major) -> K x d
@@ -234,7 +236,7 @@ inline double diag_normal_log_density(const double* y, const double* mu,
 }
 
 /// log p(alpha | k, n) on the NATURAL scale (no Jacobian) -- the Antoniak
-/// (1974) (k, n) marginal. PRIOR-AGNOSTIC NUTS update; NOT conjugate Gibbs.
+/// (1974) (k, n) marginal. PRIOR-AGNOSTIC slice update; NOT conjugate Gibbs.
 ///
 ///   log p(alpha) [Gamma(a_alpha, rate=b_alpha)]
 ///       = (a_alpha - 1) * log(alpha) - b_alpha * alpha + const
@@ -243,7 +245,7 @@ inline double diag_normal_log_density(const double* y, const double* mu,
 ///   Conditions on the data-identified sufficient statistic (k, n), reading
 ///   cluster_counts -- NOT the empty-tail sticks stick_V, whose Beta(1, alpha)
 ///   prior draws are chain-specific and broke mixing (rank-R-hat ~ 1.42).
-///   Staying on NUTS keeps the prior swappable: the Gamma(a_alpha, b_alpha)
+///   Staying on slice keeps the prior swappable: the Gamma(a_alpha, b_alpha)
 ///   line is the ONLY prior-specific term (conjugate Gibbs would lock Gamma).
 ///
 /// Gradient (per-natural-alpha):
@@ -468,6 +470,9 @@ public:
         impl_->data().declare_invalidates("z", {"cluster_counts"});
         impl_->data().declare_dependencies("label_swap", {"z", "mu", "lambda", "pi", "stick_V", "alpha"});
         impl_->data().declare_invalidates("label_swap", {"cluster_counts"});
+        // set_current(z) recomputes cluster_counts (sync_child(0)), also
+        // while z is frozen.
+        impl_->data().declare_refreshed_after_set_current({"cluster_counts"});
         // cluster_params writes mu and lambda; no derived keys.
         // pi writes pi and stick_V; no derived keys.
         // alpha writes alpha; no derived keys.
@@ -507,8 +512,8 @@ public:
                 const arma::vec& pi  = dat.get("pi");
                 const arma::vec& mu  = dat.get("mu");
                 const arma::vec& lam = dat.get("lambda");
-                std::uniform_real_distribution<double> uniform(0.0, 1.0);
-                std::normal_distribution<double> stdnorm(0.0, 1.0);
+                std::uniform_real_distribution<double> uniform(0.0, 1.0);  // U(0, 1); E[X] = 0.5
+                std::normal_distribution<double> stdnorm(0.0, 1.0);        // N(mean 0, SD 1), SD not variance; E[X] = 0
                 arma::vec out(N * d);
                 for (std::size_t i = 0; i < N; ++i) {
                     // sample z_rep_i ~ Categorical(pi)
@@ -647,7 +652,15 @@ public:
 
     void step() { step(1); }              // no-arg convenience: one sweep
     void step(int n_steps) {
-        if (n_steps < 0) ai4b::stop("n_steps must be >= 0");
+        if (n_steps < 0) ai4b::stop("DPGaussianMixture::step: n_steps must be >= 0");
+        // label_swap (child 4) relabels z, mu, lambda, pi and stick_V
+        // together. While freeze() holds z, cluster_params (whole or a
+        // sub-key) or pi, these sweeps run with label_swap frozen as well,
+        // so step() leaves the held values unchanged.
+        struct release_t {
+            AI4BayesCode::block_sampler* b;
+            ~release_t() { if (b) b->unfreeze(); }
+        } release{hold_label_swap_()};
         for (int i = 0; i < n_steps; ++i) impl_->step(rng_);
     }
 
@@ -679,12 +692,34 @@ public:
         return out;
     }
 
+    /// include_data = true adds the DATA key y (N x d), flattened
+    /// column-major as set_current takes it: y(i, j) at j*N + i (the shared
+    /// copy is row-major, y(i, j) at i*d + j).
+    AI4BayesCode::state_map get_current(bool include_data) const {
+        AI4BayesCode::state_map out = get_current();
+        if (include_data) {
+            const arma::vec& y_flat = impl_->data().get("y");
+            arma::vec y_col(N_ * d_);
+            for (std::size_t i = 0; i < N_; ++i)
+                for (std::size_t j = 0; j < d_; ++j)
+                    y_col[j * N_ + i] = y_flat[i * d_ + j];
+            out["y"] = y_col;
+        }
+        return out;
+    }
+
     void set_current(const AI4BayesCode::state_map& params) {
-        // Backend-neutral: any subset of (z, pi, mu, lambda, alpha, y).
-        // Matrix-valued keys (y is N x d; mu, lambda are K_trunc x d) arrive
-        // as a VECTORISED column-major arma::vec under their key -- element
-        // (row, col) lives at col*nrow + row. We convert back to the internal
-        // ROW/cluster-major storage (flat[row*ncol + col]).
+        // Keys outside this list are ignored, with one warning.
+        ai4b::warn_ignored_set_current_keys("DPGaussianMixture::set_current", params,
+            {"z", "pi", "mu", "lambda", "alpha",   // parameters
+             "K_trunc",                            // read-only key of get_current()
+             "y"});                                // DATA
+        // Any subset of the accepted keys; K_trunc is fixed at construction
+        // and changes nothing. Matrix-valued keys (y is N x d; mu, lambda
+        // are K_trunc x d) arrive as a VECTORISED column-major arma::vec
+        // under their key -- element (row, col) lives at col*nrow + row. We
+        // convert back to the internal ROW/cluster-major storage
+        // (flat[row*ncol + col]).
         // Every supplied key is checked before anything is written, so a
         // call that throws leaves the model unchanged.
         const bool has_y = params.count("y") > 0, has_z = params.count("z") > 0,
@@ -700,10 +735,10 @@ public:
             // To change N, reconstruct the wrapper. (y arrives flat col-major;
             // we can only validate total length here.)
             if (y_new.n_elem != N_ * d_)
-                ai4b::stop("set_current: DPGaussianMixture fixes (N, d) at "
-                           "construction (z allocation + cluster suffstats "
-                           "are length-N). Supplied y has %zu elements but "
-                           "requires N*d = %zu. To change N, reconstruct.",
+                ai4b::stop("DPGaussianMixture::set_current: y has %zu elements; "
+                           "N*d = %zu is fixed at construction (z allocation "
+                           "+ cluster suffstats are length-N). Construct a new "
+                           "model to change N or d.",
                            static_cast<std::size_t>(y_new.n_elem), N_ * d_);
             yflat.set_size(N_ * d_);
             for (std::size_t i = 0; i < N_; ++i)
@@ -713,28 +748,31 @@ public:
         if (has_z) {
             const arma::vec& znew = params.at("z");
             if (znew.n_elem != N_)
-                ai4b::stop("set_current: z length must equal N");
+                ai4b::stop("DPGaussianMixture::set_current: z has length %zu, "
+                           "expected N = %zu",
+                           static_cast<std::size_t>(znew.n_elem), N_);
             for (std::size_t i = 0; i < N_; ++i) {
                 const long lab = static_cast<long>(std::llround(znew[i]));
                 if (lab < 1 || static_cast<std::size_t>(lab) > K_) {
-                    ai4b::stop("set_current: z[i] out of {1, ..., K_trunc}");
+                    ai4b::stop("DPGaussianMixture::set_current: z[%zu] = %g is "
+                               "not in {1, ..., K_trunc = %zu}", i, znew[i], K_);
                 }
             }
         }
         if (has_pi) {
-            // The conditions and exceptions of
-            // stick_breaking_block::set_current.
+            // The conditions of stick_breaking_block::set_current.
             const arma::vec& pinew = params.at("pi");
             if (pinew.n_elem != K_)
-                ai4b::stop("set_current: pi length must equal K_trunc");
+                ai4b::stop("DPGaussianMixture::set_current: pi has length %zu, "
+                           "expected K_trunc = %zu",
+                           static_cast<std::size_t>(pinew.n_elem), K_);
             if (std::abs(arma::sum(pinew) - 1.0) > 1e-8)
-                throw std::invalid_argument(
-                    "stick_breaking_block::set_current: pi must sum to 1");
+                ai4b::stop("DPGaussianMixture::set_current: pi must sum to 1 "
+                           "(sum = %.17g)", arma::sum(pinew));
             for (std::size_t k = 0; k < K_; ++k)
                 if (!(pinew[k] > 0.0))
-                    throw std::invalid_argument(
-                        "stick_breaking_block::set_current: pi entries must "
-                        "be > 0");
+                    ai4b::stop("DPGaussianMixture::set_current: pi entries must "
+                               "be > 0 (pi[%zu] = %g)", k, pinew[k]);
         }
         // mu and lambda: the current values with the supplied ones in place.
         arma::vec mu_flat = impl_->data().get("mu");
@@ -743,8 +781,9 @@ public:
             // Accept K_trunc x d matrix as a vectorised column-major arma::vec.
             const arma::vec& mu_new = params.at("mu");
             if (mu_new.n_elem != K_ * d_) {
-                ai4b::stop("set_current: mu must be K_trunc x d "
-                           "(flat length K_trunc*d)");
+                ai4b::stop("DPGaussianMixture::set_current: mu has length %zu, "
+                           "expected K_trunc*d = %zu",
+                           static_cast<std::size_t>(mu_new.n_elem), K_ * d_);
             }
             for (std::size_t k = 0; k < K_; ++k)
                 for (std::size_t j = 0; j < d_; ++j)
@@ -753,24 +792,29 @@ public:
         if (has_lam) {
             const arma::vec& lam_new = params.at("lambda");
             if (lam_new.n_elem != K_ * d_) {
-                ai4b::stop("set_current: lambda must be K_trunc x d "
-                           "(flat length K_trunc*d)");
+                ai4b::stop("DPGaussianMixture::set_current: lambda has length "
+                           "%zu, expected K_trunc*d = %zu",
+                           static_cast<std::size_t>(lam_new.n_elem), K_ * d_);
             }
             for (std::size_t k = 0; k < K_; ++k) {
                 for (std::size_t j = 0; j < d_; ++j) {
                     const double v = lam_new[j * K_ + k];  // col-major -> row-major
                     if (!(v > 0.0)) {
-                        ai4b::stop("set_current: lambda must be > 0");
+                        ai4b::stop("DPGaussianMixture::set_current: lambda "
+                                   "entries must be > 0 (got %g)", v);
                     }
                     lam_flat[k * d_ + j] = v;
                 }
             }
         }
-        if (has_alpha && params.at("alpha").n_elem < 1)
-            ai4b::stop("set_current: alpha must have length 1");
+        if (has_alpha && params.at("alpha").n_elem != 1)
+            ai4b::stop("DPGaussianMixture::set_current: alpha has length %zu, "
+                       "expected 1",
+                       static_cast<std::size_t>(params.at("alpha").n_elem));
         const double a_new = has_alpha ? params.at("alpha")[0] : 0.0;
         if (has_alpha && !(a_new > 0.0))
-            ai4b::stop("set_current: alpha must be > 0");
+            ai4b::stop("DPGaussianMixture::set_current: alpha must be > 0 "
+                       "(got %g)", a_new);
 
         if (has_y) impl_->data().set("y", yflat);
         if (has_z) {
@@ -820,61 +864,43 @@ public:
             const AI4BayesCode::state_map& new_data,
             bool last_draw_only) const {
         const bool use_history = keep_history_ && !last_draw_only;
+        // The model declares no data input (y is the observed response, not
+        // a covariate), so every key of new_data is ignored, with one warning.
+        ai4b::warn_ignored_predict_keys("DPGaussianMixture::predict_at", new_data,
+                                        impl_->data().valid_predict_inputs());
 
-        if (!new_data.empty())
-            ai4b::stop(
-                "DPGaussianMixture: predict_at(new_data) does NOT support "
-                "covariate-dependent BNP at v0; pass an empty list/map to draw "
-                "y_rep at training X.");
-
+        // The parents of y_rep, installed per draw (cluster-major layout, as
+        // the shared data and the history store them).
+        static const char* const kParents[] = {"pi", "mu", "lambda"};
         AI4BayesCode::history_map out;
 
         if (!use_history) {
-            // No-history mode: one posterior-predictive draw. y_rep arrives as
-            // a flat N*d vec (row-major over observations); emit it as a 1 x
-            // (N*d) arma::mat row, mirroring the other dual examples.
+            // No-history mode: one posterior-predictive draw from the current
+            // state. y_rep arrives as a flat N*d vec (row-major over
+            // observations); emit it as a 1 x (N*d) arma::mat row.
             block_context replaced;
-            block_context result = impl_->predict_at(replaced, predict_rng_);
-            for (const auto& kv : result) {
-                const arma::vec& v = kv.second;
-                arma::mat m(1, v.n_elem);
-                for (std::size_t j = 0; j < v.n_elem; ++j) m(0, j) = v[j];
-                out.emplace(kv.first, std::move(m));
-            }
+            for (const char* k : kParents) replaced[k] = impl_->data().get(k);
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_))
+                out.emplace(kv.first, arma::mat(kv.second.t()));
             return out;
         }
 
-        // History mode: mu and lambda are sub-outputs of the
-        // "cluster_params" block; pi is its own block. Manual-compute
-        // y_rep per draw mirrors the refresher lambda. Returned as an
-        // n_draws x (N*d) arma::mat (row-major over observations per draw).
-        AI4BayesCode::history_map hist = impl_->get_history();
-        const arma::mat& pi_hist  = hist.at("pi");      // n_draws x K
-        const arma::mat& mu_hist  = hist.at("mu");      // n_draws x (K*d)
-        const arma::mat& lam_hist = hist.at("lambda");  // n_draws x (K*d)
-        const std::size_t n_draws = pi_hist.n_rows;
-
-        arma::mat yrep_mat(n_draws, N_ * d_);
-        std::uniform_real_distribution<double> unif(0.0, 1.0);
-        std::normal_distribution<double> nd(0.0, 1.0);
-        for (std::size_t draw = 0; draw < n_draws; ++draw) {
-            for (std::size_t i = 0; i < N_; ++i) {
-                const double u = unif(predict_rng_);
-                double cumul = 0.0;
-                std::size_t z_i = K_ - 1;
-                for (std::size_t k = 0; k < K_; ++k) {
-                    cumul += pi_hist(draw, k);
-                    if (u < cumul) { z_i = k; break; }
-                }
-                for (std::size_t j = 0; j < d_; ++j) {
-                    const double mu_kj  = mu_hist (draw, z_i * d_ + j);
-                    const double lam_kj = lam_hist(draw, z_i * d_ + j);
-                    const double sd = 1.0 / std::sqrt(lam_kj);
-                    yrep_mat(draw, i * d_ + j) = mu_kj + sd * nd(predict_rng_);
-                }
+        // History mode: one row per retained draw, the predict DAG evaluated
+        // at that draw's pi, mu and lambda. y_rep is n_draws x (N*d)
+        // (row-major over observations per draw).
+        const AI4BayesCode::history_map hist = impl_->get_history();
+        const arma::uword n_draws = hist.at("pi").n_rows;
+        for (arma::uword r = 0; r < n_draws; ++r) {
+            block_context replaced;
+            for (const char* k : kParents) replaced[k] = hist.at(k).row(r).t();
+            for (const auto& kv : impl_->predict_at(replaced, predict_rng_)) {
+                auto it = out.find(kv.first);
+                if (it == out.end())
+                    it = out.emplace(kv.first,
+                                     arma::mat(n_draws, kv.second.n_elem)).first;
+                it->second.row(r) = kv.second.t();
             }
         }
-        out.emplace("y_rep", std::move(yrep_mat));
         return out;
     }
 
@@ -882,6 +908,35 @@ public:
     AI4BayesCode::history_map  get_history() const { return impl_->get_history(); }
 
 private:
+    // When freeze() holds z, cluster_params (whole or a sub-key) or pi, each
+    // held block first loads its shared value (label_swap may have relabelled
+    // it after the block's last step), so the block holds, and its history
+    // records, the value get_current() reports. Then label_swap, unless
+    // already frozen, is frozen with zero accepted moves; the return value
+    // is label_swap in that case (step() unfreezes it), else nullptr.
+    AI4BayesCode::block_sampler* hold_label_swap_() {
+        bool z_held = false, cp_held = false, pi_held = false;
+        for (const std::string& nm : impl_->get_frozen()) {
+            const std::string top = nm.substr(0, nm.find('.'));
+            z_held  = z_held  || top == "z";
+            cp_held = cp_held || top == "cluster_params";
+            pi_held = pi_held || top == "pi";
+        }
+        if (!(z_held || cp_held || pi_held)) return nullptr;
+        const auto& dat = impl_->data();
+        if (z_held) impl_->child(0).set_current(dat.get("z"));
+        if (cp_held)
+            impl_->child(1).set_current(arma::join_cols(dat.get("mu"), dat.get("lambda")));
+        const arma::vec& pi = dat.get("pi");
+        if (pi_held && std::abs(arma::sum(pi) - 1.0) <= 1e-8 && pi.min() > 0.0)
+            impl_->child(2).set_current(pi);
+        AI4BayesCode::block_sampler& swap = impl_->child(4);
+        if (swap.is_frozen()) return nullptr;
+        swap.set_current(arma::vec(2, arma::fill::zeros));
+        swap.freeze();
+        return &swap;
+    }
+
     std::mt19937_64                  rng_;
     mutable std::mt19937_64          predict_rng_;
     std::unique_ptr<composite_block> impl_;
@@ -928,18 +983,31 @@ RCPP_MODULE(DPGaussianMixture_module) {
             "constructor.")
         .method("step", (void (DPGaussianMixture::*)())    &DPGaussianMixture::step, "Run one sweep.")
         .method("step", (void (DPGaussianMixture::*)(int)) &DPGaussianMixture::step, "Run n sweeps.")
-        .method("get_current", &DPGaussianMixture::get_current)
+        AI4BAYESCODE_BIND_GET_CURRENT(DPGaussianMixture)
         .method("set_current", &DPGaussianMixture::set_current,
-                "Overwrite z, pi, mu, lambda, alpha, or y from a named list.")
+                "set_current(params): any subset of the keys below; another "
+                "key is ignored with one warning. Parameters: z (length N, "
+                "labels 1..K_trunc), pi (length K_trunc, > 0, sums to 1), mu "
+                "and lambda (K_trunc x d, flattened column-major; lambda > 0), "
+                "alpha (one value > 0). Read-only: K_trunc (fixed at "
+                "construction; any value changes nothing). DATA: y (N x d, "
+                "flattened column-major); N and d are fixed at construction "
+                "(a y of another length raises; construct a new model to "
+                "change N), and mu_0 and b_lambda_0 keep the values computed "
+                "from the construction y. No STRUCTURE arguments.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DPGaussianMixture::*)(const AI4BayesCode::state_map&) const)
                     &DPGaussianMixture::predict_at,
-                "Posterior predictive y_rep at training X. Empty list only.")
+                "predict_at(new_data): posterior predictive y_rep at the "
+                "training data, one row per retained draw (N*d columns, "
+                "row-major over observations). The model has no data input: "
+                "every key of new_data is ignored with one warning.")
         .method("predict_at",
                 (AI4BayesCode::history_map (DPGaussianMixture::*)(const AI4BayesCode::state_map&, bool) const)
                     &DPGaussianMixture::predict_at,
                 "predict_at(new_data, last_draw_only): TRUE takes the "
-                "single-draw path without discarding the history.")
+                "single-draw path (current state) without discarding the "
+                "history.")
         .method("get_dag",     &DPGaussianMixture::get_dag)
         .method("get_history", &DPGaussianMixture::get_history)
         AI4BAYESCODE_BIND_KERNEL_CONTROL(DPGaussianMixture);
@@ -972,13 +1040,20 @@ PYBIND11_MODULE(DPGaussianMixture, m) {
              pybind11::arg("keep_history") = false)
         .def("step", (void (DPGaussianMixture::*)())    &DPGaussianMixture::step, "Run one sweep.")
         .def("step", (void (DPGaussianMixture::*)(int)) &DPGaussianMixture::step, pybind11::arg("n_steps"))
-        .def("get_current",  &DPGaussianMixture::get_current)
-        .def("set_current",  &DPGaussianMixture::set_current, pybind11::arg("params"))
+        AI4BAYESCODE_PYBIND_GET_CURRENT(DPGaussianMixture)
+        .def("set_current",  &DPGaussianMixture::set_current, pybind11::arg("params"),
+             "set_current(params): any subset of z, pi, mu, lambda, alpha "
+             "(parameters), K_trunc (read-only; changes nothing) and y (DATA, "
+             "N x d, flattened column-major; N and d fixed at construction). "
+             "Another key is ignored with one warning.")
         .def("predict_at",
              (AI4BayesCode::history_map (DPGaussianMixture::*)(const AI4BayesCode::state_map&, bool) const)
                  &DPGaussianMixture::predict_at,
              pybind11::arg("new_data"),
-             pybind11::arg("last_draw_only") = false)
+             pybind11::arg("last_draw_only") = false,
+             "Posterior predictive y_rep at the training data; the model has "
+             "no data input, so every key of new_data is ignored with one "
+             "warning.")
         .def("get_dag",      &DPGaussianMixture::get_dag)
         .def("get_history",  &DPGaussianMixture::get_history)
         AI4BAYESCODE_PYBIND_KERNEL_CONTROL(DPGaussianMixture);
@@ -1009,7 +1084,7 @@ int main() {
     const double sd_true       = 0.7;          // per-dim std (precision 1/sd^2)
 
     std::mt19937_64 sim_rng(20260621);
-    std::normal_distribution<double> noise(0.0, sd_true);
+    std::normal_distribution<double> noise(0.0, sd_true);  // N(mean 0, SD sd_true), SD not variance; E[X] = 0
 
     // y as an N x d arma::mat (Tier-A constructor takes a matrix).
     arma::mat y(N, d);
