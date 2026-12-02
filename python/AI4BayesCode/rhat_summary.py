@@ -53,7 +53,8 @@ class _SummaryDict(dict):
         self.attrs = {}
 
 
-def rhat_summary(chains, keys=None, drop_burn=0, order_components=False, *, n_burn=None):
+def rhat_summary(chains, keys=None, drop_burn=0, order_components=False, *, n_burn=None,
+                 exchangeable=None):
     """Per-parameter cross-chain split-R-hat + bulk-ESS.
 
     Parameters
@@ -65,9 +66,14 @@ def rhat_summary(chains, keys=None, drop_burn=0, order_components=False, *, n_bu
         Restrict to these parameter names (default: all keys of the first chain).
     drop_burn : int
         Drop this many leading draws from each chain before summarising.
-    order_components : bool
-        If ``True``, sort each draw's components within every matrix key (a
-        label-invariant summary for exchangeable/mixture parameters).
+    order_components : bool or list of str
+        ``True`` sorts each draw's components within every matrix key; a list
+        sorts only those keys (a label-invariant summary for exchangeable
+        component slots). Sorting a non-exchangeable vector reports order
+        statistics, not its components.
+    exchangeable : list of str, optional
+        Keys whose columns are exchangeable component slots. Only these keys
+        are checked for label switching; ``None`` (default) checks none.
 
     Returns
     -------
@@ -109,14 +115,17 @@ def rhat_summary(chains, keys=None, drop_burn=0, order_components=False, *, n_bu
             continue
         a0 = np.asarray(hists[0][k])
         dim = 1 if a0.ndim == 1 else a0.reshape(a0.shape[0], -1).shape[1]
-        rh = np.array([rhat(_stack(hists, k, j, drop_burn, order_components))
+        do_sort = order_components is True or (
+            isinstance(order_components, (list, tuple, set)) and k in order_components)
+        rh = np.array([rhat(_stack(hists, k, j, drop_burn, do_sort))
                        for j in range(dim)])
-        eb = np.array([ess_bulk(_stack(hists, k, j, drop_burn, order_components))
+        eb = np.array([ess_bulk(_stack(hists, k, j, drop_burn, do_sort))
                        for j in range(dim)])
 
-        # Label switching (matrix keys only): compare raw vs ordered max R-hat;
-        # flag ONLY when ordering brings it below a converged level (< 1.05).
-        if dim >= 2 and not order_components:
+        # Label switching, checked on the keys named in `exchangeable` only:
+        # flagged when the raw max R-hat is above 1.05 and the max R-hat of the
+        # sorted components below it.
+        if dim >= 2 and k in (exchangeable or ()):
             rh_raw = np.array([rhat(_stack(hists, k, j, drop_burn, False))
                                for j in range(dim)])
             rh_ord = np.array([rhat(_stack(hists, k, j, drop_burn, True))
@@ -145,13 +154,14 @@ def rhat_summary(chains, keys=None, drop_burn=0, order_components=False, *, n_bu
         # and `diagnose` already uses it.
         out = _SummaryDict(out)
         out.attrs["label_switch"] = label_switch
-        if not order_components:
-            nm0 = next(iter(label_switch))
-            ex = label_switch[nm0]
-            print(f"rhat_summary: {', '.join(label_switch)} MIGHT have LABEL SWITCHING "
-                  f"-- ordering components within each draw brings R-hat to a converged "
-                  f"level (e.g. {nm0}: {ex['raw']:.2f} -> {ex['ordered']:.2f}), so the "
-                  f"high raw R-hat MAY be a labelling artefact rather than "
-                  f"non-convergence. Pass order_components=True for a label-invariant "
-                  f"summary, or canonicalize the labels in the sampler.")
+        pending = [nm for nm in label_switch
+                   if not (order_components is True or (
+                       isinstance(order_components, (list, tuple, set))
+                       and nm in order_components))]
+        if pending:
+            ex = label_switch[pending[0]]
+            print(f"rhat_summary: label switching in {', '.join(pending)} -- the max "
+                  f"R-hat is {ex['raw']:.2f}, and {ex['ordered']:.2f} after sorting each "
+                  f"draw's components. Pass order_components={pending!r} for a "
+                  f"label-invariant summary.")
     return out

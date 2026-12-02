@@ -459,23 +459,58 @@ ai4bayescode_perf_hint <- function(wall_sec,
 }
 
 
-# Scan matrix-valued history keys for LABEL SWITCHING: a key is flagged when its
-# raw max split-R-hat is high but collapses after ordering the components within
-# each draw (order statistics are invariant to relabelling).
+# Chains for ai4bayescode_diagnose(): a model (its get_history()), one chain's
+# history (a named list of draws), a run from ai4bayescode_run_chains() (its
+# $histories) or a list of such histories.
 #' @keywords internal
 #' @noRd
-# A key is flagged as label switching ONLY when the raw max split-R-hat is high
-# (> hi) AND ordering components within each draw brings it BELOW a converged
-# level (< converged). If ordering does NOT bring R-hat down to convergence, the
-# high R-hat is genuine non-convergence, not a labelling artefact -- do not flag.
-.ai4b_label_switch_scan <- function(hist, hi = 1.05, converged = 1.05) {
-    if (!requireNamespace("posterior", quietly = TRUE)) return(list())
+.ai4b_diag_chains <- function(hist) {
+    if (!is.list(hist) &&
+        is.function(tryCatch(hist$get_history, error = function(e) NULL)))
+        return(list(hist$get_history()))
+    if (is.list(hist) && is.list(hist$histories))
+        return(hist$histories)
+    if (is.list(hist) && length(hist) && is.null(names(hist)) &&
+        all(vapply(hist, function(h) is.list(h) && !is.null(names(h)), NA)))
+        return(hist)
+    list(hist)
+}
+
+# Every key of one chain's history as a numeric matrix with draws in rows: a
+# vector becomes one column, an array of 3 or more dimensions is flattened to
+# (draws x everything else).
+#' @keywords internal
+#' @noRd
+.ai4b_diag_matrices <- function(h) {
+    if (!is.list(h) || is.null(names(h)) || !all(nzchar(names(h))))
+        stop("ai4bayescode_diagnose(): each history must be a named list of ",
+             "posterior draws (scalars as vectors, vector parameters as matrices ",
+             "with draws in rows); pass a model, a history, a run from ",
+             "ai4bayescode_run_chains() or a list of histories.", call. = FALSE)
+    stats::setNames(lapply(names(h), function(nm) {
+        x <- h[[nm]]
+        if (!is.numeric(x) && !is.logical(x))
+            stop("ai4bayescode_diagnose(): key '", nm, "' is not numeric.", call. = FALSE)
+        if (is.null(dim(x))) matrix(as.numeric(x), ncol = 1L)
+        else matrix(as.numeric(x), nrow = dim(x)[1L])
+    }), names(h))
+}
+
+# Label switching, checked only on the keys named in `keys` (exchangeable
+# component slots). A key is flagged when its max R-hat is above `hi` and the
+# max R-hat of the per-draw sorted components is below `converged`.
+#' @keywords internal
+#' @noRd
+.ai4b_label_switch_scan <- function(chains, keys, hi = 1.05, converged = 1.05) {
     out <- list()
-    rh <- function(m) suppressWarnings(max(apply(m, 2L, posterior::rhat), na.rm = TRUE))
-    for (nm in names(hist)) {
-        x <- hist[[nm]]
-        if (is.null(dim(x)) || ncol(x) < 2L || nrow(x) < 8L) next
-        raw <- rh(x); ord <- rh(t(apply(x, 1L, sort)))
+    if (!length(keys)) return(out)
+    rh <- function(ms) suppressWarnings(max(vapply(seq_len(ncol(ms[[1L]])), function(j)
+        posterior::rhat(do.call(cbind, lapply(ms, function(m) m[, j]))), 0), na.rm = TRUE))
+    for (nm in intersect(keys, names(chains[[1L]]))) {
+        ms <- lapply(chains, `[[`, nm)
+        if (ncol(ms[[1L]]) < 2L || nrow(ms[[1L]]) < 8L) next
+        raw <- rh(ms)
+        ord <- rh(lapply(ms, function(m) t(apply(m, 1L, sort))))
         if (is.finite(raw) && is.finite(ord) && raw > hi && ord < converged)
             out[[nm]] <- list(raw = raw, ordered = ord)
     }
@@ -484,154 +519,205 @@ ai4bayescode_perf_hint <- function(wall_sec,
 
 #' Model-independent posterior diagnostics and plot
 #'
-#' @description Computes per-parameter convergence diagnostics (split-R-hat,
-#'   bulk/tail ESS, mean/sd/median/90\% CI via the \pkg{posterior} package)
-#'   from a named list of posterior draws, and returns a combined
-#'   trace + autocorrelation + density plot (via \pkg{bayesplot}, with a base-R
-#'   fallback when bayesplot is absent). Shipped so generated
-#'   `run_chain_<Model>(diagnosis = TRUE)` runners call ONE function instead of
-#'   re-emitting it. PSIS-LOO is intentionally excluded (it needs a
+#' @description Computes per-parameter convergence diagnostics (R-hat,
+#'   bulk/tail ESS, mean/sd/median/90\% CI via the \pkg{posterior} package) for
+#'   one chain or several, and returns a trace + autocorrelation + density plot
+#'   (via \pkg{bayesplot}, with a base-R fallback when bayesplot is absent).
+#'   With one chain R-hat is the split-R-hat of that chain; with several it is
+#'   the R-hat across them. PSIS-LOO is not included (it needs a
 #'   model-specific pointwise log-likelihood).
-#' @param hist Named list of posterior draws (scalars as numeric vectors,
-#'   vector parameters as matrices, draws in rows), or a model object with a
-#'   `get_history()` method, whose history is then used.
-#' @param n_burn Integer; number of leading draws to drop from EVERY key before
-#'   summarising. Pass the warmup length when `hist` contains the warmup
-#'   draws, as `get_history()` of a model stepped through warmup and sampling
-#'   does. Use `0` (default) when `hist` holds post-warmup draws only:
-#'   `run$histories[[i]]`, `run$models[[i]]` when `run$history_cleared[i]` is
-#'   `TRUE`, or a model on which `clear_history()` was called after the
-#'   warmup. Errors if `n_burn` leaves no post-burn-in draws.
+#' @param hist A model with a `get_history()` method; one chain's history (a
+#'   named list of draws: scalars as vectors or one-column matrices, vector
+#'   parameters as matrices with draws in rows, arrays flattened to columns);
+#'   a run from [ai4bayescode_run_chains()] (all its chains); or an unnamed
+#'   list of histories (one per chain). Every key of a chain has the same
+#'   number of draws.
+#' @param n_burn Integer; number of leading draws dropped from every key of
+#'   every chain. Pass the warmup length for a `get_history()` that holds the
+#'   warmup draws; `0` (default) for post-warmup draws (`run$histories`,
+#'   `run$models`, a model after `clear_history()`).
 #' @param plot Logical; build the diagnostic plot. Defaults to `TRUE`.
-#' @return A list with `summary` (a `posterior::summarise_draws` table), `plot`
-#'   (a \pkg{bayesplot} object, a base-R plotting closure, or `NULL`), and
-#'   `label_switch` (named list of keys flagged as label-switching, each with the
-#'   `raw` and `ordered` max split-R-hat; empty if none).
-#' @param order_components Logical; if `TRUE`, sort each draw's components within
-#'   every matrix-valued key (order statistics) before summarising -> a LABEL-
-#'   INVARIANT per-component summary for exchangeable (mixture/cluster) params.
-#'   Defaults to `FALSE`, in which case `ai4bayescode_diagnose` still scans for label
-#'   switching and warns when a high R-hat is a labelling artefact.
+#' @param order_components `FALSE` (default), `TRUE` (sort each draw's
+#'   components within every matrix key before summarising) or a character
+#'   vector of keys to sort: a label-invariant summary for exchangeable
+#'   component slots (mixture / DP / PY atoms and weights, HMM states, LDA
+#'   topics). Sorting a non-exchangeable vector (e.g. regression
+#'   coefficients) reports order statistics, not its components.
+#' @param exchangeable Character vector of keys whose columns are exchangeable
+#'   component slots. Only these keys are checked for label switching; `NULL`
+#'   (default) checks none.
+#' @param pars Character vector of keys or parameter names (`"beta[2]"`) to
+#'   plot. `NULL` (default) plots the first `max_plot` parameters, scalars
+#'   first.
+#' @param max_plot Integer; the most parameters plotted when `pars` is `NULL`.
+#'   Defaults to 12.
+#' @return A list with `summary` (a `posterior::summarise_draws` table),
+#'   `plot` (a \pkg{bayesplot} object, a base-R plotting closure, or `NULL`)
+#'   and `label_switch` (the keys of `exchangeable` flagged as label switching,
+#'   each with the `raw` and `ordered` max R-hat; empty if none).
 #' @examples
 #' \dontrun{
 #' hist <- list(mu = rnorm(2000), sigma = abs(rnorm(2000)))
 #' ai4bayescode_diagnose(hist)                 # all draws
 #' ai4bayescode_diagnose(hist, n_burn = 1000)  # drop the first 1000 draws first
-#' # a model from ai4bayescode_run_chains() holds the kept draws only:
-#' # ai4bayescode_diagnose(run$models[[1]])
+#' # all chains of a run, R-hat across chains:
+#' # ai4bayescode_diagnose(run)
 #' # a model stepped by hand (m$step(1000); m$step(2000)) includes the warmup:
 #' # ai4bayescode_diagnose(m, n_burn = 1000)
 #' }
 #' @export
-ai4bayescode_diagnose <- function(hist, n_burn = 0, plot = TRUE, order_components = FALSE) {
-    # A model object is accepted in place of its history.
-    if (!is.list(hist) &&
-        is.function(tryCatch(hist$get_history, error = function(e) NULL)))
-        hist <- hist$get_history()
+ai4bayescode_diagnose <- function(hist, n_burn = 0, plot = TRUE, order_components = FALSE,
+                                  exchangeable = NULL, pars = NULL, max_plot = 12) {
     if (!requireNamespace("posterior", quietly = TRUE)) {
         stop("ai4bayescode_diagnose() needs the 'posterior' package. ",
              "Install it with install.packages('posterior').", call. = FALSE)
     }
-    if (!is.list(hist) || is.null(names(hist)) || !all(nzchar(names(hist)))) {
-        stop("`hist` must be a named list of posterior draws or a model with get_history() ",
-             "(scalars as vectors, vector parameters as matrices).",
-             call. = FALSE)
-    }
-    # Drop the first n_burn draws of EVERY key (scalars: leading elements; matrices:
-    # leading rows). A model's get_history() includes the warmup draws unless
-    # clear_history() was called after them; for such a history callers pass
-    # the warmup length, and n_burn = 0 leaves hist untouched. Same as Python
-    # diagnose()'s `np.asarray(x)[n_burn:]` + the "no post-burn-in draws" ValueError.
-    n_burn <- as.integer(n_burn)
-    if (is.na(n_burn) || n_burn < 0L)
+    n_burn <- suppressWarnings(as.integer(n_burn))
+    if (length(n_burn) != 1L || is.na(n_burn) || n_burn < 0L)
         stop("`n_burn` must be a non-negative integer.", call. = FALSE)
-    if (n_burn > 0L) {
-        drop_burn_key <- function(x) {
-            if (is.null(dim(x))) {
-                n <- length(x)
-                if (n_burn >= n) return(x[integer(0)])
-                x[(n_burn + 1L):n]
-            } else {
-                n <- nrow(x)
-                if (n_burn >= n) return(x[integer(0), , drop = FALSE])
-                x[(n_burn + 1L):n, , drop = FALSE]
-            }
-        }
-        hist <- lapply(hist, drop_burn_key)
-        lens <- vapply(hist, function(x)
-            if (is.null(dim(x))) length(x) else nrow(x), integer(1))
-        if (length(lens) && min(lens) == 0L)
-            stop(sprintf(
-"ai4bayescode_diagnose: n_burn=%d leaves no post-burn-in draws (the shortest history key has <= %d draws). Reduce n_burn.",
-                n_burn, n_burn), call. = FALSE)
+    chains <- lapply(.ai4b_diag_chains(hist), .ai4b_diag_matrices)
+    keys <- names(chains[[1L]])
+    for (i in seq_along(chains)) {
+        if (!setequal(names(chains[[i]]), keys))
+            stop("ai4bayescode_diagnose(): chain ", i, " has keys {",
+                 paste(names(chains[[i]]), collapse = ", "), "}, chain 1 has {",
+                 paste(keys, collapse = ", "), "}.", call. = FALSE)
+        n_i <- vapply(chains[[i]], nrow, 1L)
+        if (length(unique(n_i)) > 1L)
+            stop("ai4bayescode_diagnose(): the keys of ",
+                 if (length(chains) > 1L) paste("chain", i) else "the history",
+                 " have different numbers of draws (",
+                 paste(sprintf("%s: %d", names(n_i), n_i), collapse = ", "),
+                 "); every key needs one row per draw.", call. = FALSE)
+        chains[[i]] <- chains[[i]][keys]
     }
-    # Detect label switching on the RAW draws (before any ordering).
-    label_switch <- .ai4b_label_switch_scan(hist)
-    if (length(label_switch) && !isTRUE(order_components)) {
-        ex <- label_switch[[1L]]
+    n_draws <- vapply(chains, function(ch) nrow(ch[[1L]]), 1L)
+    if (min(n_draws) <= n_burn)
+        stop(sprintf(
+"ai4bayescode_diagnose: n_burn=%d leaves no post-burn-in draws (the shortest chain has %d draws). Reduce n_burn.",
+            n_burn, min(n_draws)), call. = FALSE)
+    n_use <- min(n_draws) - n_burn
+    if (length(unique(n_draws)) > 1L)
+        message("ai4bayescode_diagnose: the chains have ", paste(n_draws, collapse = "/"),
+                " draws; the last ", n_use, " after n_burn of each are used.")
+    chains <- lapply(seq_along(chains), function(i) lapply(chains[[i]], function(m)
+        m[(n_draws[i] - n_use + 1L):n_draws[i], , drop = FALSE]))
+    width <- vapply(chains[[1L]], ncol, 1L)
+    keys <- keys[width > 0L]
+    if (!length(keys))
+        stop("ai4bayescode_diagnose(): no key holds a value (every key has 0 columns).",
+             call. = FALSE)
+
+    label_switch <- if (length(exchangeable) && requireNamespace("posterior", quietly = TRUE))
+        .ai4b_label_switch_scan(chains, as.character(exchangeable)) else list()
+    sorted <- if (isTRUE(order_components)) keys
+              else if (is.character(order_components)) intersect(order_components, keys)
+              else character(0)
+    if (length(setdiff(names(label_switch), sorted))) {
+        nm <- setdiff(names(label_switch), sorted)
         message(sprintf(
-"ai4bayescode_diagnose: %s MIGHT have LABEL SWITCHING -- ordering components within each\n  draw brings R-hat down to a converged level (e.g. %s: %.2f -> %.2f), so the high raw\n  R-hat MAY be a labelling artefact rather than non-convergence. Pass order_components =\n  TRUE for a label-invariant summary, or canonicalize the labels in the sampler.",
-            paste(names(label_switch), collapse = ", "),
-            names(label_switch)[1L], ex$raw, ex$ordered))
+"ai4bayescode_diagnose: label switching in %s -- the max R-hat is %.2f, and %.2f after\n  sorting each draw's components. Pass order_components = c(%s) for a label-invariant summary.",
+            paste(nm, collapse = ", "), label_switch[[nm[1L]]]$raw, label_switch[[nm[1L]]]$ordered,
+            paste0('"', nm, '"', collapse = ", ")))
     }
-    # order_components: sort each draw's components within every matrix key (order
-    # statistics) -> a label-invariant per-component summary for exchangeable params.
-    sort_key <- function(x) if (is.null(dim(x)) || ncol(x) < 2L) x else t(apply(x, 1L, sort))
-    hist_use <- if (isTRUE(order_components)) lapply(hist, sort_key) else hist
-    cols <- list()
-    for (nm in names(hist_use)) {
-        x <- hist_use[[nm]]
-        if (is.null(dim(x))) cols[[nm]] <- as.numeric(x)
-        else {
-            # Flatten anything with more than 2 dimensions down to
-            # (n_draws x everything-else), as the Python side does. A
-            # covariance history is n x r x c, and `x[, j]` on a 3-D array
-            # raises "incorrect number of dimensions" -- a shape that the
-            # documentation of ai4bayescode_run_chains lists as supported.
-            if (length(dim(x)) > 2L) x <- matrix(x, nrow = dim(x)[1L])
-            for (j in seq_len(ncol(x))) cols[[sprintf("%s[%d]", nm, j)]] <- x[, j]
-        }
+
+    # draws_array: iterations x chains x variables; a one-column key is named
+    # after the key, a column j of a wider key "key[j]".
+    vn <- unlist(lapply(keys, function(k)
+        if (width[[k]] == 1L) k else sprintf("%s[%d]", k, seq_len(width[[k]]))))
+    A <- array(NA_real_, c(n_use, length(chains), length(vn)),
+               dimnames = list(NULL, NULL, vn))
+    for (i in seq_along(chains)) {
+        M <- do.call(cbind, lapply(keys, function(k) {
+            m <- chains[[i]][[k]]
+            if (k %in% sorted && ncol(m) > 1L) t(apply(m, 1L, sort)) else m
+        }))
+        A[, i, ] <- M
     }
-    M <- do.call(cbind, cols); colnames(M) <- names(cols)
-    # posterior::summarise_draws happily returns an R-hat near 1 for a column
-    # containing Inf/NaN, so a non-finite draw reads as "converged". Say so.
-    .bad <- colnames(M)[apply(M, 2L, function(v) any(!is.finite(v)))]
-    if (length(.bad))
-        warning("non-finite draws in: ", paste(.bad, collapse = ", "),
-                ". The diagnostics below are not meaningful for those.",
-                call. = FALSE)
-    drw <- posterior::as_draws_matrix(M)
+    bad <- vn[apply(A, 3L, function(v) any(!is.finite(v)))]
+    if (length(bad))
+        warning("non-finite draws in: ", paste(bad, collapse = ", "),
+                ". The diagnostics below are not meaningful for those.", call. = FALSE)
+    drw <- posterior::as_draws_array(A)
     summary <- posterior::summarise_draws(drw)
+
     plt <- NULL
     if (isTRUE(plot)) {
+        sel <- if (length(pars)) {
+            want <- unlist(lapply(as.character(pars), function(p)
+                if (p %in% keys) vn[vn == p | startsWith(vn, paste0(p, "["))] else p))
+            miss <- setdiff(want, vn)
+            if (length(miss))
+                stop("ai4bayescode_diagnose(): `pars` names no parameter: ",
+                     paste(miss, collapse = ", "), call. = FALSE)
+            unique(want)
+        } else {
+            scal <- vn[vn %in% keys[width[keys] == 1L]]
+            ord <- c(scal, setdiff(vn, scal))
+            ord[seq_len(min(length(ord), max(1L, as.integer(max_plot))))]
+        }
+        if (!length(pars) && length(sel) < length(vn))
+            message("ai4bayescode_diagnose: plotting ", length(sel), " of ", length(vn),
+                    " parameters; pass pars = c(...) to choose them.")
+        s_idx <- match(sel, summary$variable)
+        lab <- sprintf("%s   R-hat %s   ESS %s", sel,
+                       ifelse(is.finite(summary$rhat[s_idx]), sprintf("%.3f", summary$rhat[s_idx]), "NA"),
+                       ifelse(is.finite(summary$ess_bulk[s_idx]), sprintf("%.0f", summary$ess_bulk[s_idx]), "NA"))
+        P <- A[, , sel, drop = FALSE]
+        dimnames(P)[[3L]] <- lab
+        multi <- dim(P)[2L] > 1L
         if (requireNamespace("bayesplot", quietly = TRUE)) {
-            # bayesplot's ACF panel can ABORT the whole plot (e.g. "Too few
-            # iterations for lags=20") on degenerate / near-constant columns --
-            # empty mixture components in DP/PY/HDP models, constant params. The
-            # diagnostic plot is secondary; never let it crash the diagnose (the
-            # summary + R-hat/ESS are the point). Fall back to trace+dens, then none.
-            plt <- tryCatch(
-                bayesplot::mcmc_combo(drw, combo = c("trace", "acf", "dens")),
-                error = function(e) tryCatch(
-                    bayesplot::mcmc_combo(drw, combo = c("trace", "dens")),
-                    error = function(e2) {
-                        warning("ai4bayescode_diagnose: diagnostic plot skipped (",
-                                conditionMessage(e2), ").", call. = FALSE)
-                        NULL
-                    }))
+            pd <- posterior::as_draws_array(P)
+            # Several chains are drawn in distinct colours; the caller's
+            # bayesplot colour scheme is restored on exit.
+            if (multi) {
+                old_scheme <- unname(unlist(bayesplot::color_scheme_get()))
+                bayesplot::color_scheme_set("viridis")
+                on.exit(bayesplot::color_scheme_set(old_scheme), add = TRUE)
+            }
+            one <- list(ncol = 1)
+            # A panel that fails to build (the ACF of a near-constant column: an
+            # empty mixture component, a frozen parameter) is left out; the
+            # summary is the result either way.
+            panel <- function(f) tryCatch({
+                p <- f()
+                if (requireNamespace("ggplot2", quietly = TRUE)) ggplot2::ggplot_build(p)
+                p
+            },
+                                          error = function(e) NULL)
+            panels <- Filter(Negate(is.null), list(
+                panel(function() bayesplot::mcmc_trace(pd, facet_args = one)),
+                # bayesplot facets a multi-chain ACF by chain; chain 1 is shown.
+                panel(function() bayesplot::mcmc_acf_bar(
+                    if (multi) posterior::subset_draws(pd, chain = 1L) else pd, facet_args = one)),
+                panel(function() if (multi) bayesplot::mcmc_dens_overlay(pd, facet_args = one)
+                                 else bayesplot::mcmc_dens(pd, facet_args = one))))
+            plt <- if (!length(panels)) NULL else tryCatch(
+                bayesplot::bayesplot_grid(plots = panels, legends = FALSE,
+                                          grid_args = list(ncol = length(panels),
+                                                           widths = rep(1, length(panels)))),
+                error = function(e) {
+                    warning("ai4bayescode_diagnose: diagnostic plot skipped (",
+                            conditionMessage(e), ").", call. = FALSE)
+                    NULL
+                })
         } else {
             message("Install 'bayesplot' for a ready-to-print diagnostic plot; ",
                     "returning a base-R plotting function instead.")
             plt <- function() {
-                op <- graphics::par(mfrow = c(min(ncol(M), 4L), 3L),
-                                    mar = c(3, 3, 2, 1))
+                cols <- grDevices::hcl.colors(dim(P)[2L], "Dark 3")
+                op <- graphics::par(mfrow = c(min(length(lab), 4L), 3L), mar = c(3, 3, 2, 1))
                 on.exit(graphics::par(op))
-                for (nm in colnames(M)) {
-                    graphics::plot(M[, nm], type = "l",
-                                   main = paste("trace:", nm), xlab = "", ylab = "")
-                    stats::acf(M[, nm], main = paste("ACF:", nm))
-                    graphics::plot(stats::density(M[, nm]),
-                                   main = paste("density:", nm))
+                for (v in seq_along(lab)) {
+                    X <- P[, , v, drop = TRUE]
+                    X <- if (is.null(dim(X))) matrix(X, ncol = 1L) else X
+                    graphics::matplot(X, type = "l", lty = 1, col = cols,
+                                      main = lab[v], xlab = "", ylab = "")
+                    stats::acf(X[, 1L], main = "autocorrelation (chain 1)")
+                    d <- lapply(seq_len(ncol(X)), function(j) stats::density(X[, j]))
+                    graphics::plot(d[[1L]], main = "density", col = cols[1L],
+                                   ylim = c(0, max(vapply(d, function(z) max(z$y), 0))))
+                    for (j in seq_along(d)[-1L]) graphics::lines(d[[j]], col = cols[j])
                 }
             }
         }
@@ -2449,19 +2535,22 @@ print.ai4bayescode_chain_model <- function(x, ...) {
 #'   to all keys.
 #' @param drop_burn Number of leading draws to drop per chain before computing
 #'   diagnostics. Defaults to 0.
-#' @param order_components Logical; if `TRUE`, sort each draw's components within
-#'   every matrix-valued key (order statistics) before computing R-hat/ESS -> a
-#'   LABEL-INVARIANT summary for exchangeable (mixture/cluster) parameters.
-#'   Defaults to `FALSE`, in which case the RAW R-hat is reported (unchanged
-#'   behaviour) but the function still scans for label switching and warns when a
-#'   high R-hat is only a labelling artefact.
+#' @param order_components `FALSE` (default, the raw R-hat), `TRUE` (sort each
+#'   draw's components within every matrix-valued key before computing
+#'   R-hat/ESS) or a character vector of keys to sort: a label-invariant summary
+#'   for exchangeable component slots (mixture / DP / PY atoms and weights, HMM
+#'   states, LDA topics). Sorting a non-exchangeable vector reports order
+#'   statistics, not its components.
+#' @param exchangeable Character vector of keys whose columns are exchangeable
+#'   component slots. Only these keys are checked for label switching; `NULL`
+#'   (default) checks none.
 #' @return A named list, one entry per key, each with `rhat` and `ess_bulk`
 #'   (plus `max_rhat` / `min_ess` for matrix-valued keys). When label switching is
 #'   detected, the affected keys (each with their `raw` and `ordered` max R-hat)
 #'   are also attached as `attr(<result>, "label_switch")`.
 #' @export
 ai4bayescode_rhat_summary <- function(run, keys = NULL, drop_burn = 0,
-                                      order_components = FALSE) {
+                                      order_components = FALSE, exchangeable = NULL) {
     if (!requireNamespace("posterior", quietly = TRUE)) {
         stop("posterior package required for R-hat summary")
     }
@@ -2540,16 +2629,21 @@ ai4bayescode_rhat_summary <- function(run, keys = NULL, drop_burn = 0,
             n <- nrow(vals[[1]])
             if (drop_burn > 0 && drop_burn < n)
                 vals <- lapply(vals, function(m) m[(drop_burn + 1):n, , drop=FALSE])
+            do_sort <- isTRUE(order_components) ||
+                (is.character(order_components) && k %in% order_components)
+            scan <- k %in% exchangeable
             raw <- col_diag(vals)
-            ord <- if (ncol(vals[[1]]) >= 2L) col_diag(lapply(vals, sort_rows)) else raw
-            # Flag label switching ONLY when the high raw max R-hat drops BELOW a
-            # converged level after ordering components within each draw. If it
-            # stays high, the non-convergence is genuine (bad sampler / wrong
-            # model / slow mixing) -- NOT a labelling artefact -- so do not flag.
-            mr <- max(raw$rhat, na.rm = TRUE); mo <- max(ord$rhat, na.rm = TRUE)
-            if (is.finite(mr) && is.finite(mo) && mr > 1.05 && mo < 1.05)
-                label_switch[[k]] <- list(raw = mr, ordered = mo)
-            chosen <- if (isTRUE(order_components)) ord else raw
+            ord <- if ((do_sort || scan) && ncol(vals[[1]]) >= 2L)
+                col_diag(lapply(vals, sort_rows)) else raw
+            # Label switching is checked on the keys named in `exchangeable` only:
+            # flagged when the raw max R-hat is above 1.05 and the max R-hat of the
+            # sorted components below it.
+            if (scan) {
+                mr <- max(raw$rhat, na.rm = TRUE); mo <- max(ord$rhat, na.rm = TRUE)
+                if (is.finite(mr) && is.finite(mo) && mr > 1.05 && mo < 1.05)
+                    label_switch[[k]] <- list(raw = mr, ordered = mo)
+            }
+            chosen <- if (do_sort) ord else raw
             out[[k]] <- list(rhat = chosen$rhat, ess_bulk = chosen$ess,
                               max_rhat = max(chosen$rhat, na.rm = TRUE),
                               min_ess  = min(chosen$ess,  na.rm = TRUE))
@@ -2557,13 +2651,14 @@ ai4bayescode_rhat_summary <- function(run, keys = NULL, drop_burn = 0,
     }
     if (length(label_switch)) {
         attr(out, "label_switch") <- label_switch
-        if (!isTRUE(order_components)) {
-            ex <- label_switch[[1L]]
+        nm <- setdiff(names(label_switch),
+                      if (isTRUE(order_components)) names(label_switch)
+                      else if (is.character(order_components)) order_components else character(0))
+        if (length(nm))
             message(sprintf(
-"ai4bayescode_rhat_summary: %s MIGHT have LABEL SWITCHING -- ordering components within\n  each draw brings R-hat down to a converged level (e.g. %s: %.2f -> %.2f), so the high\n  raw R-hat MAY be a labelling artefact rather than non-convergence. Pass order_components\n  = TRUE for a label-invariant summary, or canonicalize the labels in the sampler.",
-                paste(names(label_switch), collapse = ", "),
-                names(label_switch)[1L], ex$raw, ex$ordered))
-        }
+"ai4bayescode_rhat_summary: label switching in %s -- the max R-hat is %.2f, and %.2f after\n  sorting each draw's components. Pass order_components = c(%s) for a label-invariant summary.",
+                paste(nm, collapse = ", "), label_switch[[nm[1L]]]$raw, label_switch[[nm[1L]]]$ordered,
+                paste0('"', nm, '"', collapse = ", ")))
     }
     out
 }

@@ -1081,8 +1081,10 @@ def test_rhat_summary_and_diagnose_take_the_result():
         for arg in (chains[0]["hist"], chains[0], chains.models[0]):
             summ, _ = AI4BayesCode.diagnose(arg, plot=False)
             assert len(summ) == 4                   # mu, beta[0], beta[1], beta[2]
-        with pytest.raises(TypeError, match="list of 4 chains"):
-            AI4BayesCode.diagnose(chains)
+        summ_all, _ = AI4BayesCode.diagnose(chains, plot=False)   # across the 4 chains
+        assert len(summ_all) == 4
+        r_mu = summ_all.loc["mu", "rhat"] if hasattr(summ_all, "loc") else summ_all["mu"]["rhat"]
+        assert abs(float(r_mu) - s["mu"]["rhat"]) < 1e-9
     finally:
         chains.close()
 

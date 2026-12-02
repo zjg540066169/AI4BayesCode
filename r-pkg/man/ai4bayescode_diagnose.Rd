@@ -4,43 +4,62 @@
 \alias{ai4bayescode_diagnose}
 \title{Model-independent posterior diagnostics and plot}
 \usage{
-ai4bayescode_diagnose(hist, n_burn = 0, plot = TRUE, order_components = FALSE)
+ai4bayescode_diagnose(
+  hist,
+  n_burn = 0,
+  plot = TRUE,
+  order_components = FALSE,
+  exchangeable = NULL,
+  pars = NULL,
+  max_plot = 12
+)
 }
 \arguments{
-\item{hist}{Named list of posterior draws (scalars as numeric vectors,
-vector parameters as matrices, draws in rows), or a model object with a
-`get_history()` method, whose history is then used.}
+\item{hist}{A model with a `get_history()` method; one chain's history (a
+named list of draws: scalars as vectors or one-column matrices, vector
+parameters as matrices with draws in rows, arrays flattened to columns);
+a run from [ai4bayescode_run_chains()] (all its chains); or an unnamed
+list of histories (one per chain). Every key of a chain has the same
+number of draws.}
 
-\item{n_burn}{Integer; number of leading draws to drop from EVERY key before
-summarising. Pass the warmup length when `hist` contains the warmup
-draws, as `get_history()` of a model stepped through warmup and sampling
-does. Use `0` (default) when `hist` holds post-warmup draws only:
-`run$histories[[i]]`, `run$models[[i]]` when `run$history_cleared[i]` is
-`TRUE`, or a model on which `clear_history()` was called after the
-warmup. Errors if `n_burn` leaves no post-burn-in draws.}
+\item{n_burn}{Integer; number of leading draws dropped from every key of
+every chain. Pass the warmup length for a `get_history()` that holds the
+warmup draws; `0` (default) for post-warmup draws (`run$histories`,
+`run$models`, a model after `clear_history()`).}
 
 \item{plot}{Logical; build the diagnostic plot. Defaults to `TRUE`.}
 
-\item{order_components}{Logical; if `TRUE`, sort each draw's components within
-every matrix-valued key (order statistics) before summarising -> a LABEL-
-INVARIANT per-component summary for exchangeable (mixture/cluster) params.
-Defaults to `FALSE`, in which case `ai4bayescode_diagnose` still scans for label
-switching and warns when a high R-hat is a labelling artefact.}
+\item{order_components}{`FALSE` (default), `TRUE` (sort each draw's
+components within every matrix key before summarising) or a character
+vector of keys to sort: a label-invariant summary for exchangeable
+component slots (mixture / DP / PY atoms and weights, HMM states, LDA
+topics). Sorting a non-exchangeable vector (e.g. regression
+coefficients) reports order statistics, not its components.}
+
+\item{exchangeable}{Character vector of keys whose columns are exchangeable
+component slots. Only these keys are checked for label switching; `NULL`
+(default) checks none.}
+
+\item{pars}{Character vector of keys or parameter names (`"beta[2]"`) to
+plot. `NULL` (default) plots the first `max_plot` parameters, scalars
+first.}
+
+\item{max_plot}{Integer; the most parameters plotted when `pars` is `NULL`.
+Defaults to 12.}
 }
 \value{
-A list with `summary` (a `posterior::summarise_draws` table), `plot`
-  (a \pkg{bayesplot} object, a base-R plotting closure, or `NULL`), and
-  `label_switch` (named list of keys flagged as label-switching, each with the
-  `raw` and `ordered` max split-R-hat; empty if none).
+A list with `summary` (a `posterior::summarise_draws` table),
+  `plot` (a \pkg{bayesplot} object, a base-R plotting closure, or `NULL`)
+  and `label_switch` (the keys of `exchangeable` flagged as label switching,
+  each with the `raw` and `ordered` max R-hat; empty if none).
 }
 \description{
-Computes per-parameter convergence diagnostics (split-R-hat,
-  bulk/tail ESS, MCSE, mean/sd/median/90\% CI via the \pkg{posterior} package)
-  from a named list of posterior draws, and returns a combined
-  trace + autocorrelation + density plot (via \pkg{bayesplot}, with a base-R
-  fallback when bayesplot is absent). Shipped so generated
-  `run_chain_<Model>(diagnosis = TRUE)` runners call ONE function instead of
-  re-emitting it. PSIS-LOO is intentionally excluded (it needs a
+Computes per-parameter convergence diagnostics (R-hat,
+  bulk/tail ESS, mean/sd/median/90\% CI via the \pkg{posterior} package) for
+  one chain or several, and returns a trace + autocorrelation + density plot
+  (via \pkg{bayesplot}, with a base-R fallback when bayesplot is absent).
+  With one chain R-hat is the split-R-hat of that chain; with several it is
+  the R-hat across them. PSIS-LOO is not included (it needs a
   model-specific pointwise log-likelihood).
 }
 \examples{
@@ -48,8 +67,8 @@ Computes per-parameter convergence diagnostics (split-R-hat,
 hist <- list(mu = rnorm(2000), sigma = abs(rnorm(2000)))
 ai4bayescode_diagnose(hist)                 # all draws
 ai4bayescode_diagnose(hist, n_burn = 1000)  # drop the first 1000 draws first
-# a model from ai4bayescode_run_chains() holds the kept draws only:
-# ai4bayescode_diagnose(run$models[[1]])
+# all chains of a run, R-hat across chains:
+# ai4bayescode_diagnose(run)
 # a model stepped by hand (m$step(1000); m$step(2000)) includes the warmup:
 # ai4bayescode_diagnose(m, n_burn = 1000)
 }

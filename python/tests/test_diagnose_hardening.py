@@ -45,10 +45,12 @@ def test_diagnose_failed_chain_clear_error():
         diag.diagnose(_record(2, ok=False))
 
 
-def test_diagnose_rejects_chain_list():
+def test_diagnose_takes_chain_list():
+    # A list of chains is summarised across them (R-hat across the chains).
     runs = [_record(1), _record(2)]
-    with pytest.raises(TypeError, match="list of 2 chains"):
-        diag.diagnose(runs)
+    summ, _ = diag.diagnose(runs, plot=False)
+    one, _ = diag.diagnose(runs[0], plot=False)
+    assert len(summ) == len(one)
 
 
 def test_diagnose_drop_burn_alias():

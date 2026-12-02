@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "AI4BayesCode"
-version = "1.1.4"
+version = "1.1.5"
 description = "Python helper for the AI4BayesCode Bayesian sampler library"
 readme = "README.md"
 requires-python = ">=3.11"

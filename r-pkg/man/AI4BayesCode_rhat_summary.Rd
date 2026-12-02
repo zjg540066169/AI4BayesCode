@@ -8,7 +8,8 @@ ai4bayescode_rhat_summary(
   run,
   keys = NULL,
   drop_burn = 0,
-  order_components = FALSE
+  order_components = FALSE,
+  exchangeable = NULL
 )
 }
 \arguments{
@@ -21,12 +22,16 @@ to all keys.}
 \item{drop_burn}{Number of leading draws to drop per chain before computing
 diagnostics. Defaults to 0.}
 
-\item{order_components}{Logical; if `TRUE`, sort each draw's components within
-every matrix-valued key (order statistics) before computing R-hat/ESS -> a
-LABEL-INVARIANT summary for exchangeable (mixture/cluster) parameters.
-Defaults to `FALSE`, in which case the RAW R-hat is reported (unchanged
-behaviour) but the function still scans for label switching and warns when a
-high R-hat is only a labelling artefact.}
+\item{order_components}{`FALSE` (default, the raw R-hat), `TRUE` (sort each
+draw's components within every matrix-valued key before computing
+R-hat/ESS) or a character vector of keys to sort: a label-invariant summary
+for exchangeable component slots (mixture / DP / PY atoms and weights, HMM
+states, LDA topics). Sorting a non-exchangeable vector reports order
+statistics, not its components.}
+
+\item{exchangeable}{Character vector of keys whose columns are exchangeable
+component slots. Only these keys are checked for label switching; `NULL`
+(default) checks none.}
 }
 \value{
 A named list, one entry per key, each with `rhat` and `ess_bulk`
