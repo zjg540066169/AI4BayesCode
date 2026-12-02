@@ -200,7 +200,7 @@ def install_skill(agent=_AGENTS, ref: str = "main", quiet: bool = False,
                   "    restart Claude Code, then type /AI4BayesCode")
         if "codex" in dests:
             print(f"  Codex:       {dests['codex']}\n"
-                  "    restart Codex, then type $AI4BayesCode or pick it from /skills")
+                  "    restart Codex, then type $Ai4bayescode or pick it from /skills")
             legacy = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") \
                 / "skills" / "AI4BayesCode"
             if legacy.is_dir():

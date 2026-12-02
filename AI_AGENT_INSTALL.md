@@ -2,7 +2,7 @@
 
 This file is for an AI coding agent installing this repository as an agent skill. Keep
 installation safe and non-destructive. After install, the user activates the skill by typing
-`/AI4BayesCode` in Claude Code, or `$AI4BayesCode` in Codex, which loads `SKILL.md` and
+`/AI4BayesCode` in Claude Code, or `$Ai4bayescode` in Codex, which loads `SKILL.md` and
 bootstraps `start.md`.
 
 Every command below runs unchanged in bash, zsh, Git Bash, Windows PowerShell 5.1 and
@@ -93,7 +93,7 @@ git init -q "$HOME/.agents/skills/AI4BayesCode"; git -C "$HOME/.agents/skills/AI
   profile folder.
 
 Afterwards tell the user to restart Claude Code (then type `/AI4BayesCode`) or Codex (then type
-`$AI4BayesCode` or pick it from `/skills`).
+`$Ai4bayescode` or pick it from `/skills`).
 
 ## 4. Install for Cursor project rule
 
@@ -126,5 +126,5 @@ Report:
 - Skill entry path(s):     (e.g. $HOME/.claude/skills/AI4BayesCode/SKILL.md)
 - Library path for codegen: (the installed skill root; its include/ holds the built-in blocks)
 - R / Python backends available (R with the AI4BayesCode R package, needed for validation; on Windows, Rtools or MSYS2 UCRT64 present):
-- Restart needed:          (yes, then /AI4BayesCode in Claude Code or $AI4BayesCode in Codex)
+- Restart needed:          (yes, then /AI4BayesCode in Claude Code or $Ai4bayescode in Codex)
 ```

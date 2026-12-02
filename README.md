@@ -27,7 +27,7 @@ Prompt. If your agent runs inside WSL, run it inside WSL.
 git init -q "$HOME/.claude/skills/AI4BayesCode"; git -C "$HOME/.claude/skills/AI4BayesCode" pull -q --ff-only https://github.com/zjg540066169/AI4BayesCode.git main
 ```
 
-**Codex** -- install into `~/.agents/skills`, restart, then type `$AI4BayesCode` or
+**Codex** -- install into `~/.agents/skills`, restart, then type `$Ai4bayescode` or
 pick it from `/skills` (the Codex app also lists it among the slash commands):
 ```bash
 git init -q "$HOME/.agents/skills/AI4BayesCode"; git -C "$HOME/.agents/skills/AI4BayesCode" pull -q --ff-only https://github.com/zjg540066169/AI4BayesCode.git main

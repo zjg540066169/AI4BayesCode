@@ -189,7 +189,7 @@ ai4bayescode_install_skill <- function(agent = c("claude", "codex"), ref = "main
                     "\n    restart Claude Code, then type /AI4BayesCode")
         if ("codex" %in% agent) {
             message("  Codex:       ", dests[["codex"]],
-                    "\n    restart Codex, then type $AI4BayesCode or pick it from /skills")
+                    "\n    restart Codex, then type $Ai4bayescode or pick it from /skills")
             legacy <- file.path(Sys.getenv("CODEX_HOME",
                                            unset = file.path(.ai4b_home_dir(), ".codex")),
                                 "skills", "AI4BayesCode")
