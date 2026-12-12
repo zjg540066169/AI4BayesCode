@@ -52,7 +52,8 @@ essentially free after the chains finish.
      the catches for immediate failures, non-finite values, predict_at
      state mutation, and freeze->predict_at history misalignment (a
      frozen block that stalls its history breaks posterior-predictive
-     over the joint draws).
+     over the joint draws). Under the Python backend R1 runs, in full,
+     the two blocks headed "R1 script code (Python)".
    - **R2. 2-chain R-hat / ESS** (4000 burnin + 4000 keep per chain,
      `keep_history = TRUE`) --
      does the sampler converge to some stationary distribution?
@@ -1308,6 +1309,13 @@ is out of reach when |lp| is large, e.g. ~1e6). It deletes the verify file befor
 production `.cpp` is delivered unchanged -- no `#ifdef`, no autodiff
 code, no Eigen, no verification artifacts. User never sees verification code.
 
+#12 is never skipped, and never replaced by a hand derivation or by R2 / R3:
+a wrong gradient leaves the NUTS target unchanged (the trajectory weights use
+the log-density), so a passing R2 / R3 does not show the gradient is right.
+The verify file compiles with the recipe in `codegen_cpp.md` "The validator
+runs it", which gives the include line for each backend; under the Python
+backend it needs no R.
+
 **Joint blocks (`joint_nuts_block`):** the
 verify function compares the FULL concatenated gradient vector
 (`grad[0..N+J-1]` for a `[theta(N); b(J)]` joint) hand-written-vs-AD
@@ -1328,8 +1336,9 @@ templated lp, compute `gradient()` on the whole vector) is in
 2. The validator's report records `max_grad` and `max_dlp` per block.
 3. No verify file is in the delivered folder.
 
-**What the user sees:** nothing. They `Rcpp::sourceCpp("<ClassName>.cpp")`
-and get the hand-written sampler at full speed.
+**What the user sees:** nothing. They source `<ClassName>.cpp`
+(`ai4bayescode_source` in R, `AI4BayesCode.source` in Python) and get the
+hand-written sampler at full speed.
 
 **Failure routing at generation:**
 - log-density-difference mismatch -> the production log-density
@@ -2491,7 +2500,14 @@ Run by the validator only after its L2 table is complete with no FAIL row
 R1 runs on a fresh model before any chain. R2 and R3 share a single pair
 of chains, run with `keep_history = TRUE` so R can pull per-draw
 parameters out of `model$get_history()`. Execute the sub-steps in order
--- R1 -> R2 -> R3.
+-- R1 -> R2 -> R3. The R code of R2, R2.f, R2-VI and R3 below is the form
+for the R and C++-only backends. Under the Python backend R1 is the Python
+R1 script below (both blocks headed "R1 script code (Python)", run in
+full), and R2 (with R2.L, R2.f, R2.s, R2-VI) and R3 run as the
+Python runner `run_<ClassName>.py` (`codegen_python_runner.md` "Python runner
+template"), which computes the same statistics with the same gates in Python
+(R-hat / ESS with `AI4BayesCode.rhat` / `ess_bulk` / `ess_tail`, PSIS-LOO
+with arviz); no step calls R. For "Both" the validator runs both forms.
 Failure at an earlier step means don't bother with the next one.
 
 **Never compare against a frequentist fit during validation** (`survival::survreg`,
@@ -3053,6 +3069,469 @@ predict_dag_smoke <- function(model, sample_newdata = list()) {
 # fixture should supply at least ONE non-empty newdata combination per
 # distinct data_input, sized to differ from training N where applicable.
 predict_dag_smoke(model, sample_newdata = SMOKE_NEWDATA)
+```
+
+**Which script runs.** The R block above is the R1 script for the R backend
+and the C++-only backend; the Python block below is the R1 script for the
+Python backend; for "Both" the validator runs both, and R1 passes only if both
+pass. Under the Python backend the fresh model is `<Class>(<DATA and STRUCTURE
+arguments by name>, rng_seed=<seed>, keep_history=True)` (plus
+`keep_tree=True` as above), the `@example:python` block runs as written, the
+method table of the conformance sweep is the public names of `dir(<Class>)`,
+the constructor list is `_parse_constructor(<.cpp source>, "<Class>")` after
+`from AI4BayesCode.doc import _parse_constructor` (the package attribute
+`AI4BayesCode.doc` is the `doc()` function; `default` is `None` for a required argument), and the R snippets
+of this section, #23 (c) and #26 are the functions of the second Python block
+below, written with the Python helpers of the same names.
+
+**R1 script code (Python) (the validator writes it in its scratch directory):**
+```python
+# Python form of the R1 script (Python backend). Same checks, same pass/fail
+# meaning as the R block above; a failed check raises AssertionError.
+# Helpers used by every R1 snippet in this file (#23 (c), #26, the checks above),
+# under the same names as the R helpers.
+import ctypes, os, sys, tempfile, textwrap, warnings
+import numpy as np
+from AI4BayesCode.doc import _parse_example
+
+def by_name(x):                                    # name-sorted dict
+    return dict(sorted(x.items()))
+
+def identical(a, b):                               # R identical() on two by_name() dicts
+    if list(a) != list(b):
+        return False
+    for k in a:
+        x, y = np.asarray(a[k]), np.asarray(b[k])
+        if x.shape != y.shape:
+            return False
+        try:
+            if not np.array_equal(x, y, equal_nan=True):
+                return False
+        except TypeError:                          # non-numeric entry
+            if not np.array_equal(x, y):
+                return False
+    return True
+
+def hist_rows(m):
+    return {k: np.shape(v)[0] for k, v in by_name(m.get_history()).items()}
+
+try:                                               # C stdio flush before fd 2 is moved
+    _fflush = ctypes.CDLL(None).fflush
+except Exception:                                  # Windows: stderr is unbuffered
+    _fflush = lambda _: 0
+
+def with_warnings(fn):
+    """(value, warnings) of fn(): one entry per 'warning: <msg>' line that the
+    C++ layer writes to stderr (ai4b::warning under pybind) and per Python
+    warning (freeze / unfreeze). An exception raised by fn() propagates."""
+    sys.stderr.flush(); _fflush(None)
+    saved = os.dup(2)
+    with tempfile.TemporaryFile() as tmp, warnings.catch_warnings(record=True) as pyw:
+        warnings.simplefilter("always")
+        os.dup2(tmp.fileno(), 2)
+        try:
+            value = fn()
+        finally:
+            sys.stderr.flush(); _fflush(None)
+            os.dup2(saved, 2); os.close(saved)
+            tmp.seek(0)
+            lines = tmp.read().decode("utf-8", "replace").splitlines()
+            other = [ln for ln in lines if not ln.startswith("warning: ")]
+            if other:                              # other stderr output is passed through
+                sys.stderr.write("\n".join(other) + "\n")
+        w = [ln[len("warning: "):] for ln in lines if ln.startswith("warning: ")]
+        w += [str(r.message) for r in pyw]
+    return value, w
+
+def warnings_of(fn):                               # the warnings fn() emits; fn runs to its end
+    return with_warnings(fn)[1]
+
+def single_draw(model, nd):
+    # last_draw_only = True. A wrapper with no history path binds one arity;
+    # there the one-argument call IS the single-draw path.
+    try:
+        return model.predict_at(nd, True)
+    except TypeError as e:
+        if "incompatible function arguments" not in str(e):
+            raise
+        return model.predict_at(nd)
+
+def r1_examples(cpp):
+    # The .cpp's @example:python block runs as written, with the output folder
+    # as the working directory and MPLBACKEND=Agg; an exception is an R1 FAIL.
+    lines = _parse_example(open(cpp, encoding="utf-8-sig").read(), "python")
+    assert lines, "[R1] no @example:python block in " + cpp
+    exec(compile(textwrap.dedent("\n".join(lines)), "@example:python", "exec"),
+         {"__name__": "__main__"})
+
+def r1_checks(model, FREEZABLE_BLOCK, PREDICTABLE, FULL_NEWDATA, SMOKE_NEWDATA):
+    model.step(10)
+    d = model.get_current()
+    assert all(np.all(np.isfinite(np.asarray(v, dtype=float))) for v in d.values()), \
+        "[R1] get_current() has a non-finite value after step(10)"
+
+    # predict_at must not mutate live state (Semantic #10)
+    s_before = by_name(model.get_current())
+    try:
+        model.predict_at({})
+    except Exception:
+        pass
+    assert identical(s_before, by_name(model.get_current())), "[R1] predict_at({}) changed get_current()"
+
+    # freeze -> predict_at regression (kernel-control x predict_at), as in the R
+    # block. FREEZABLE_BLOCK: the name of a NON-blacklisted child, or None for a
+    # model whose only child is blacklisted (then this part is skipped).
+    if FREEZABLE_BLOCK is not None:
+        model.freeze([FREEZABLE_BLOCK])
+        model.step(5)                              # frozen child held; siblings advance
+        s_before = by_name(model.get_current())
+        try:
+            model.predict_at({}); pf = None
+        except Exception as e:
+            pf = e
+        s_after = by_name(model.get_current())
+        model.unfreeze([FREEZABLE_BLOCK])
+        assert pf is None, "[R1] predict_at({}) raised with %r frozen: %s" % (FREEZABLE_BLOCK, pf)
+        assert identical(s_before, s_after), "[R1] predict_at({}) changed get_current() with a frozen child"
+
+    # --- Predictable-variable check (Semantic #6) ---
+    # PREDICTABLE, FULL_NEWDATA: as in the R block; FULL_NEWDATA supplies every
+    # data input D at model.get_current(include_data=True)[D].
+    miss = sorted(set(PREDICTABLE) - set(FULL_NEWDATA) - set(single_draw(model, FULL_NEWDATA)))
+    assert not miss, "[R1] predict_at does not return predictable variable(s): " + ", ".join(miss)
+
+    predict_dag_smoke(model, SMOKE_NEWDATA)
+
+def predict_dag_smoke(model, sample_newdata=({},)):
+    # The R predict_dag_smoke, rule for rule.
+    dag    = model.get_dag()
+    edges  = {k: list(v) for k, v in dict(dag["predict_edges"]).items()}   # src -> list of dst
+    di     = list(dag["data_inputs"])
+    groups = [list(g) for g in dag["data_input_groups"]]                   # co-indexed groups
+    labels = list(dag["data_input_labels"])
+    dsts   = {x for v in edges.values() for x in v}
+    targets  = dsts - set(di)                                              # computed nodes
+    declared = set(edges) | dsts | set(di)
+    def descendants(keys):                         # transitive closure over predict_edges
+        seen, frontier = set(), set(keys)
+        while frontier:
+            nxt = {x for k in frontier if k in edges for x in edges[k]} - seen
+            seen |= nxt; frontier = nxt
+        return seen
+    paths = {"single_draw": lambda nd: single_draw(model, nd),
+             "history":     lambda nd: model.predict_at(nd)}
+    # (b) a key that is not a declared data input is ignored with ONE warning
+    # that names it, on both paths; the other keys are used; never an error
+    for path, f in paths.items():
+        try:
+            res, w = with_warnings(lambda: f({"no_such_key_xyz": np.ones(1)}))
+            ok = (len(w) == 1 and "no_such_key_xyz" in w[0] and set(res) == set(f({})))
+        except Exception:
+            ok = False
+        assert ok, ("[R1] predict_at [%s]: the undeclared key 'no_such_key_xyz' must be ignored "
+                    "with one warning that names it, the call returning the keys of "
+                    "predict_at({})" % path)
+    for nd in sample_newdata:
+        nd_keys = set(nd)
+        # the withheld cone: unsupplied members of any group that has a
+        # replaced member, and everything downstream of them
+        withheld = set()
+        for g in groups:
+            if set(g) - set(labels) & nd_keys:
+                withheld |= set(g) - nd_keys
+        cone = withheld | descendants(withheld)
+        expected = targets - cone - nd_keys        # supplied inputs are never returned
+        for path, f in paths.items():
+            try:
+                pp = f(nd)
+            except Exception as e:
+                # (3) only a call with nothing reachable may throw, naming the input
+                if not expected and withheld and any(k in str(e) for k in withheld):
+                    continue
+                raise AssertionError("[R1] predict_at(%s) [%s] threw an error: %s"
+                                     % (",".join(sorted(nd_keys)), path, e))
+            missing_expected = expected - set(pp)
+            extra            = (set(pp) & declared) - expected
+            undeclared       = set(pp) - declared
+            assert not (missing_expected or extra or undeclared), (
+                "[R1] predict_at(%s) [%s]: computed node(s) missing [%s]; withheld or "
+                "non-computed key(s) returned [%s]; key(s) the predict DAG does not declare "
+                "[%s]. predict_at must return exactly the computed nodes of the declared graph "
+                "outside the withheld cone (Semantic #6): complete the declaration or the "
+                "output, never fill a withheld input from training."
+                % (",".join(sorted(nd_keys)), path, ",".join(sorted(missing_expected)),
+                   ",".join(sorted(extra)), ",".join(sorted(undeclared))))
+
+# Run: r1_examples(<.cpp path>); model = <Class>(<DATA and STRUCTURE by name>,
+# rng_seed=<seed>, keep_history=True[, keep_tree=True]);
+# r1_checks(model, FREEZABLE_BLOCK, PREDICTABLE, FULL_NEWDATA, SMOKE_NEWDATA)
+```
+
+**R1 script code (Python), continued (the same script):**
+```python
+# Python form of the R1 checks that the R side states as snippets in this
+# section (constructor-default, named-constructor, last_draw_only,
+# partial-newdata (4), set_current) and of the R1 parts of #23 (c) and #26,
+# check for check. Uses the helpers of the block above; a failed check raises
+# AssertionError. make_model: a zero-argument function that returns a fresh
+# <Class>(<DATA and STRUCTURE arguments by name>, rng_seed=<seed>,
+# keep_history=True[, keep_tree=True]).
+import re
+from AI4BayesCode.doc import _parse_constructor
+
+def as_numeric(x):                                 # R as.numeric(): column-major, flat
+    return np.ravel(np.asarray(x, dtype=float), order="F")
+
+def all_equal(a, b):                               # R isTRUE(all.equal(a, b)) on two as_numeric() vectors
+    return a.shape == b.shape and np.allclose(a, b, rtol=1.5e-8, atol=1e-12)
+
+_NUM   = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?[fFuUlL]*"
+_EMPTY = r"arma::(vec|colvec|rowvec|uvec|ivec|mat|umat|imat)\(\)"
+
+def _is_literal(d):                                # the defaults R reconstructs
+    d = d.strip()
+    return (d in ("true", "false") or re.fullmatch(_EMPTY, d) is not None
+            or re.fullmatch(_NUM, d) is not None or re.fullmatch(r"\{\s*" + _NUM + r"\s*\}", d) is not None)
+
+def _py_value(d):                                  # Python value of such a literal
+    d = d.strip().strip("{}").strip()
+    if d in ("true", "false"):
+        return d == "true"
+    m = re.fullmatch(_EMPTY, d)
+    if m:
+        return np.zeros((0, 0)) if m.group(1).endswith("mat") else np.zeros(0)
+    d = d.rstrip("fFuUlL")
+    return float(d) if re.search(r"[.eE]", d) else int(d)
+
+def r1_constructor_checks(Class, cpp, MINIMAL_KW, DATA_ARGS, STRUCTURE_ARGS,
+                          PROBE=("rng_seed", 11, 12)):
+    # Constructor-default (1)-(4) and named-constructor (1)-(4).
+    # MINIMAL_KW: {name: value} of every DATA and STRUCTURE argument; DATA_ARGS,
+    # STRUCTURE_ARGS: the classification (stateful_interface.md Sec.1.1); every
+    # other argument is SETTINGS. PROBE: (argument, value, other value) of
+    # named-constructor (4); rng_seed unless the seed does not reach the sampled
+    # components through the constructor (then another argument, as in the text).
+    src  = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", open(cpp, encoding="utf-8-sig").read()), flags=re.S)
+    ctor = _parse_constructor(src, Class.__name__)
+    assert ctor, "[R1] the constructor declaration of %s could not be parsed" % Class.__name__
+    names   = [a["name"] for a in ctor]
+    default = {a["name"]: a["default"] for a in ctor}
+    settings = [n for n in names if n not in set(DATA_ARGS) | set(STRUCTURE_ARGS)]
+    # constructor-default (1): only DATA and STRUCTURE may be required; a SETTINGS default is a literal
+    bad = [n for n in settings if default[n] is None or not _is_literal(default[n])]
+    assert not bad, "[R1] SETTINGS argument(s) without a literal default in the C++ signature: " + ", ".join(bad)
+    bad = [n for n in DATA_ARGS if default.get(n) is not None]
+    assert not bad, "[R1] DATA argument(s) with a default: " + ", ".join(bad)
+    # constructor-default (2) = named-constructor (2): the minimal call by name constructs
+    kw = dict(MINIMAL_KW) or {"rng_seed": 1}
+    Class(**kw)
+    # constructor-default (3): a pybind11::arg("x") = v needs x = v in the C++ signature
+    i = re.search(r"\.def\(\s*(?:pybind11|py)::init<", src)
+    assert i, "[R1] no pybind11::init<...> constructor binding"
+    j = min(k for k in (src.find(".def(", i.end()), src.find(";", i.end()), len(src)) if k >= 0)
+    py_def  = set(re.findall(r'(?:pybind11|py)::arg\("(\w+)"\)\s*=', src[i.start():j]))
+    cpp_def = {n for n in names if default[n] is not None}
+    assert py_def == cpp_def, ("[R1] default in one place only -- binding only: [%s]; C++ signature only: [%s]"
+                               % (", ".join(sorted(py_def - cpp_def)), ", ".join(sorted(cpp_def - py_def))))
+    # constructor-default (4): no argument name is a prefix of "Class"
+    bad = [n for n in names if "Class".startswith(n)]
+    assert not bad, "[R1] argument name(s) that are a prefix of 'Class': " + ", ".join(bad)
+    # named-constructor (1): every argument by name, in an order different from the declaration
+    full = {n: kw[n] if n in kw else _py_value(default[n]) for n in reversed(names)}
+    Class(**full)
+    # named-constructor (3): a wrong name is an error that names it and lists the valid ones
+    try:
+        Class(**kw, no_such_arg_xyz=1); err = None
+    except Exception as e:
+        err = str(e)
+    assert err is not None and "no_such_arg_xyz" in err and all(n in err for n in names), \
+        "[R1] the unknown argument 'no_such_arg_xyz' must raise an error that names it and lists the valid names"
+    # named-constructor (4): the named value lands; construct -> step -> record, one model at a time
+    arg, v1, v2 = PROBE
+    def run(v):
+        m = Class(**{**kw, arg: v}); m.step(10)
+        return {k: x for k, x in by_name(m.get_current()).items() if np.size(x) == 1}
+    a, b, c = run(v1), run(v1), run(v2)
+    assert identical(a, b), "[R1] equal %s gave different get_current() scalars" % arg
+    assert not identical(a, c), "[R1] a different %s gave equal get_current() scalars" % arg
+
+def r1_set_current_checks(model, NEW_DATA, NEW_DATA2, STRUCTURE_KEYS):
+    # set_current (1)-(5). NEW_DATA: {<key>: <v>} for EVERY DATA argument (<v> as
+    # in (2)); NEW_DATA2: {<key>: <v2>} for one DATA key; STRUCTURE_KEYS: the
+    # STRUCTURE argument names.
+    for key, v in NEW_DATA.items():                # (1)-(3)
+        assert key in model.get_current(include_data=True), \
+            "[R1] get_current(include_data=True) does not report DATA key %r" % key
+        h0 = hist_rows(model)
+        w  = warnings_of(lambda: model.set_current({key: v}))
+        assert not w, "[R1] set_current({%r: ...}) warned: %s" % (key, w)
+        assert all_equal(as_numeric(model.get_current(include_data=True)[key]), as_numeric(v)), \
+            "[R1] set_current: the value of %r does not land" % key
+        assert h0 == hist_rows(model), "[R1] set_current appended a history row"
+        model.step(1)
+        assert all_equal(as_numeric(model.get_current(include_data=True)[key]), as_numeric(v)), \
+            "[R1] set_current: the value of %r does not survive step()" % key
+    for k in ["no_such_key_xyz"] + list(STRUCTURE_KEYS):   # (4)
+        s0 = by_name(model.get_current(include_data=True))
+        w  = warnings_of(lambda: model.set_current({k: np.ones(1)}))
+        assert len(w) == 1 and k in w[0] and identical(s0, by_name(model.get_current(include_data=True))), \
+            "[R1] set_current({%r: ...}) must change nothing and give one warning that names it" % k
+    (key, v2), = NEW_DATA2.items()
+    w = warnings_of(lambda: model.set_current({"no_such_key_xyz": np.ones(1), key: v2}))
+    assert len(w) == 1 and all_equal(as_numeric(model.get_current(include_data=True)[key]), as_numeric(v2)), \
+        "[R1] set_current: an unknown key next to %r must give one warning, %r applied" % (key, key)
+    s0 = by_name(model.get_current()); h0 = hist_rows(model)   # (5)
+    w  = warnings_of(lambda: model.set_current(model.get_current()))
+    assert not w and identical(s0, by_name(model.get_current())) and h0 == hist_rows(model), \
+        "[R1] set_current(get_current()) must emit no warning and change nothing"
+
+def r1_last_draw_only_checks(model, cpp, ND):
+    # last_draw_only (1)-(4); run when predict_at has a history branch
+    # (keep_history_ inside it). ND: a newdata dict, e.g. {}.
+    n = set(hist_rows(model).values())
+    assert len(n) == 1, "[R1] get_history() row counts differ: %s" % hist_rows(model)
+    n = n.pop()
+    s0 = by_name(model.get_current()); h0 = hist_rows(model)
+    one = model.predict_at(ND)
+    tr  = model.predict_at(ND, True)
+    trk = model.predict_at(ND, last_draw_only=True)    # (4) keyword form
+    fa  = model.predict_at(ND, False)
+    assert set(one) == set(tr) == set(trk) == set(fa), "[R1] predict_at keys differ between the forms"
+    for k, v in one.items():
+        rows = np.shape(v)[0] if np.ndim(v) else 1
+        cols = np.size(v) // max(rows, 1)
+        assert rows == n, "[R1] predict_at(new_data)[%r] has %d rows, not one per retained draw (%d)" % (k, rows, n)  # (1)
+        assert np.size(tr[k]) == cols and np.size(trk[k]) == cols, \
+            "[R1] predict_at(new_data, True)[%r] is not one draw of %d columns" % (k, cols)                     # (2)
+        assert np.shape(fa[k]) == np.shape(v), "[R1] predict_at(new_data, False)[%r] differs in shape" % k
+    assert identical(s0, by_name(model.get_current())) and h0 == hist_rows(model), \
+        "[R1] predict_at changed get_current() or get_history()"                                                # (3)
+    src = open(cpp, encoding="utf-8-sig").read()                                                               # (4) R frontend
+    assert len(re.findall(r'\.method\(\s*"predict_at"', src)) >= 2, \
+        "[R1] the RCPP_MODULE binds only one arity of predict_at"
+
+def r1_newdata_size(model, SMOKE_NEWDATA, OBS_INPUTS, N_TRAIN):
+    # Partial-newdata (4): a key downstream of a replaced observation-indexed
+    # input has N_new times its per-observation width; any other key keeps its
+    # own width. OBS_INPUTS: the observation-indexed data inputs; N_TRAIN: the
+    # training N; an entry that replaces one of them uses N_new != N_TRAIN.
+    # N_new = entries supplied / entries per observation of the training input
+    # (a flattened design matrix counts its rows, not its entries).
+    gc = model.get_current(include_data=True)
+    width = {k: np.size(gc[k]) // N_TRAIN for k in OBS_INPUTS}
+    edges = {k: list(v) for k, v in dict(model.get_dag()["predict_edges"]).items()}
+    def descendants(keys):
+        seen, frontier = set(), set(keys)
+        while frontier:
+            nxt = {x for k in frontier if k in edges for x in edges[k]} - seen
+            seen |= nxt; frontier = nxt
+        return seen
+    base = single_draw(model, {})
+    for nd in SMOKE_NEWDATA:
+        rep = [k for k in nd if k in OBS_INPUTS]
+        n_new = {np.size(nd[k]) // width[k] for k in rep}
+        if not rep or n_new == {N_TRAIN}:
+            continue
+        assert len(n_new) == 1, "[R1] SMOKE_NEWDATA entry with unequal N_new: %s" % sorted(nd)
+        n_new = n_new.pop()
+        pp = single_draw(model, nd)
+        for k in descendants(rep) & set(pp) & set(base):
+            s0 = np.size(base[k])
+            want = s0 // N_TRAIN * n_new if s0 % N_TRAIN == 0 else s0
+            assert np.size(pp[k]) == want, ("[R1] predict_at(%s)[%r] has %d entries, not %d (N_new = %d)"
+                                            % (",".join(sorted(nd)), k, np.size(pp[k]), want, n_new))
+
+def r1_readapt(make_model):
+    # #23 (c): readapt_NUTS leaves the chain state and the history bitwise unchanged
+    m = make_model()
+    for _ in range(10):
+        m.step(1)
+    s_before = by_name(m.get_current()); h_before = hist_rows(m)
+    m.readapt_NUTS(500, False, -1)
+    assert identical(s_before, by_name(m.get_current())) and h_before == hist_rows(m), \
+        "[R1] readapt_NUTS changed get_current() or get_history()"
+
+def _raises(fn):
+    try:
+        fn()
+    except Exception as e:
+        return e
+    return None
+
+def r1_kernel_control(make_model, WHITELIST_BLOCK, WHITELIST_KEYS, BLACKLIST_BLOCK=None,
+                      JOINT=None, ADAPTED_METRIC=False, RJ=None, NESTED_LEAF=None,
+                      ROUNDTRIP_TARGETS=(), DERIVED_UPSTREAM=None):
+    # #26 (b)-(d). WHITELIST_KEYS: the get_current() keys of WHITELIST_BLOCK;
+    # JOINT: (<joint_name>, <slot_name>, <value>); RJ: (<rj_name>, <gamma_key>,
+    # <beta_key>); NESTED_LEAF: "inner.<inner_leaf>"; ROUNDTRIP_TARGETS: the
+    # forms of the round-trip test; DERIVED_UPSTREAM: the block of (d). None /
+    # () skips the part, as the R text does.
+    m = make_model()
+    assert _raises(lambda: m.freeze(["this_block_does_not_exist"])), "[R1] freeze of an unknown name must raise"
+    assert _raises(lambda: m.freeze([])), "[R1] freeze([]) must raise"
+    assert _raises(lambda: m.freeze()), "[R1] freeze() must raise"
+    if BLACKLIST_BLOCK is not None:
+        e = _raises(lambda: m.freeze([BLACKLIST_BLOCK]))
+        assert e and "not supported" in str(e), "[R1] freeze of blacklisted %r must raise 'not supported'" % BLACKLIST_BLOCK
+    m.freeze([WHITELIST_BLOCK])                    # (c)
+    w = warnings_of(lambda: m.freeze([WHITELIST_BLOCK]))
+    assert any("already frozen" in x for x in w), "[R1] a redundant refreeze must warn 'already frozen'"
+    cur = m.get_current()
+    assert all(k in cur for k in WHITELIST_KEYS), "[R1] WHITELIST_KEYS not in get_current()"
+    before = by_name({k: cur[k] for k in WHITELIST_KEYS})
+    m.step(1)
+    assert identical(before, by_name({k: m.get_current()[k] for k in WHITELIST_KEYS})), \
+        "[R1] frozen %r changed in step()" % WHITELIST_BLOCK
+    m.unfreeze()
+    assert len(m.get_frozen()) == 0, "[R1] unfreeze() did not clear get_frozen()"
+    if JOINT is not None:
+        jn, sn, val = JOINT
+        m.set_current({sn: val}); m.freeze([sn])
+        assert list(m.get_frozen()) == [jn + "." + sn], "[R1] get_frozen() is %s, not [%s.%s]" % (m.get_frozen(), jn, sn)
+        before = {sn: m.get_current()[sn]}; m.step(1)
+        assert identical(before, {sn: m.get_current()[sn]}), "[R1] frozen slot %r changed in step()" % sn
+        m.unfreeze()
+        if ADAPTED_METRIC:                         # pilot guard: fresh model, frozen before the first step()
+            m2 = make_model(); m2.set_current({sn: val}); m2.freeze([sn])
+            before = {sn: m2.get_current()[sn]}; m2.step(50)
+            assert identical(before, {sn: m2.get_current()[sn]}), "[R1] frozen slot %r changed in the pilot" % sn
+            m2.unfreeze()
+    if RJ is not None:
+        rn, gk, bk = RJ
+        m.freeze([rn + "." + gk, rn + "." + bk])
+        assert {rn + "." + gk, rn + "." + bk} <= set(m.get_frozen()), "[R1] rjmcmc sub-keys not in get_frozen()"
+        before = by_name({k: m.get_current()[k] for k in (gk, bk)}); m.step(10)
+        assert identical(before, by_name({k: m.get_current()[k] for k in (gk, bk)})), "[R1] frozen rjmcmc keys changed"
+        m.unfreeze()
+    if NESTED_LEAF is not None:
+        m.freeze([NESTED_LEAF])
+        assert NESTED_LEAF in m.get_frozen(), "[R1] dot path %r not in get_frozen()" % NESTED_LEAF
+        m.step(1); m.unfreeze()
+    m.freeze([WHITELIST_BLOCK])                    # quiet = True
+    w = warnings_of(lambda: m.freeze([WHITELIST_BLOCK], quiet=True))
+    assert not w, "[R1] quiet=True must suppress the refreeze warning"
+    assert _raises(lambda: m.freeze(["this_block_does_not_exist"], quiet=True)), \
+        "[R1] freeze of an unknown name must raise with quiet=True"
+    m.unfreeze()
+    if ROUNDTRIP_TARGETS:                          # checkpoint round trip
+        m.freeze(list(ROUNDTRIP_TARGETS)); saved = list(m.get_frozen())
+        assert set(saved) == set(ROUNDTRIP_TARGETS), "[R1] get_frozen() is %s" % saved
+        m.unfreeze(); assert len(m.get_frozen()) == 0
+        w = warnings_of(lambda: m.freeze(saved, quiet=True))
+        assert not w and set(m.get_frozen()) == set(saved), "[R1] the freeze round trip is not closed and warning-free"
+        m.unfreeze()
+    if DERIVED_UPSTREAM is not None:               # (d)
+        w = warnings_of(lambda: m.freeze([DERIVED_UPSTREAM]))
+        assert any("derived key" in x for x in w), "[R1] freeze of %r must warn on the derived key" % DERIVED_UPSTREAM
+        m.unfreeze()
+
+# Run, after r1_checks(...) of the block above:
+# r1_constructor_checks(<Class>, <.cpp path>, MINIMAL_KW, DATA_ARGS, STRUCTURE_ARGS)
+# r1_last_draw_only_checks(model, <.cpp path>, {})      # when predict_at has a history branch
+# r1_newdata_size(model, SMOKE_NEWDATA, OBS_INPUTS, N_TRAIN)
+# r1_set_current_checks(model, NEW_DATA, NEW_DATA2, STRUCTURE_KEYS)
+# r1_readapt(make_model)                                # when a NUTS-family child exists
+# r1_kernel_control(make_model, WHITELIST_BLOCK, WHITELIST_KEYS, ...)
 ```
 
 The wrapper-specific `SMOKE_NEWDATA` is a list of newdata candidates that

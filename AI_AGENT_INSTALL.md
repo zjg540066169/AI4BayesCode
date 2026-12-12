@@ -22,11 +22,11 @@ If git is missing, ask the user to install it. Windows: Git for Windows, for exa
 `winget install --id Git.Git -e --source winget`, then open a new terminal. macOS:
 `xcode-select --install`. Linux: the distribution's package manager.
 
-The GENERATED samplers are compiled through the R or the Python package and validated in R
-for every backend, so R with the AI4BayesCode R package is needed before the first sampler
-can be validated, not for the install:
+The GENERATED samplers are compiled and validated through the R or the Python package of
+their backend ("Both": both), so that backend is needed before the first sampler can be
+validated, not for the install:
 
-- **R (every backend):** R with `Rcpp`, `RcppArmadillo` and the AI4BayesCode R package,
+- **R backend:** R with `Rcpp`, `RcppArmadillo` and the AI4BayesCode R package,
   installed from an R session with
   `remotes::install_github("zjg540066169/AI4BayesCode", subdir = "r-pkg")` (this requires the
   `remotes` package). On Windows also Rtools for the installed
@@ -35,7 +35,7 @@ can be validated, not for the install:
   `C:\Program Files\R\R-<version>\bin\Rscript.exe` (a per-user install is under
   `%LOCALAPPDATA%\Programs\R\`). In PowerShell, run a quoted path with `&`, for example
   `& "C:\Program Files\R\R-<version>\bin\Rscript.exe" --version`.
-- **Python backend (in addition):** Python 3.11 or newer with the AI4BayesCode package, a C++17 compiler and
+- **Python backend:** Python 3.11 or newer with the AI4BayesCode package, a C++17 compiler and
   the Armadillo headers. macOS: `brew install armadillo`. Debian/Ubuntu:
   `apt-get install libarmadillo-dev`. Windows: Rtools44 or newer (the Rtools of R 4.4 or later)
   already holds everything. Otherwise install MSYS2 (https://www.msys2.org, default folder `C:\msys64`),
@@ -125,6 +125,6 @@ Report:
 - Installed target(s):
 - Skill entry path(s):     (e.g. $HOME/.claude/skills/AI4BayesCode/SKILL.md)
 - Library path for codegen: (the installed skill root; its include/ holds the built-in blocks)
-- R / Python backends available (R with the AI4BayesCode R package, needed for validation; on Windows, Rtools or MSYS2 UCRT64 present):
+- R / Python backends available (R with the AI4BayesCode R package, or Python with the AI4BayesCode package, each needed to validate its backend; on Windows, Rtools or MSYS2 UCRT64 present):
 - Restart needed:          (yes, then /AI4BayesCode in Claude Code or $Ai4bayescode in Codex)
 ```

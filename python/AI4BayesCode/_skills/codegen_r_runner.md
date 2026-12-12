@@ -845,6 +845,8 @@ tryCatch({
                 lo$estimates["elpd_loo", "Estimate"],
                 lo$estimates["elpd_loo", "SE"],
                 pct_k_lo, pct_k_hi))
+    cat(sprintf("  Pareto-k range: [%.2f, %.2f]\n",
+                min(lo$diagnostics$pareto_k), max(lo$diagnostics$pareto_k)))
     if (pct_k_lo < 50 || pct_k_hi >= 10) {
         warning(sprintf(
             "[R3.b] PSIS-LOO Pareto-k DIAGNOSTIC ONLY (NOT a failure): %.1f%% k<0.5, %.1f%% k>=0.7. Pareto-k indicates LOO importance-weight reliability, NOT sampler correctness; GP and hierarchical-latent models routinely fail this diagnostic with correctly sampled posteriors. See Vehtari et al. (JMLR 2024).",

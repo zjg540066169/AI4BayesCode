@@ -598,6 +598,7 @@ mod = AI4BayesCode.source("<ClassName>.cpp")
 # (Synthetic data block -- copied from the .cpp `@example:python` DGP,
 # Sec.9 item 2.)
 # ... <data setup> ...
+y_obs = <the response vector of the data setup>   # R3.a and R3.b are computed from y_obs
 #
 # HIERARCHICAL / random-effects / weight-variance models -- draw the scale or
 # variance hyperparameter FROM ITS PRIOR, then draw the effects at that scale;
@@ -926,16 +927,22 @@ try:
     ll1 = pointwise_loglik(c1["hist"], y_obs)   # (n_keep, N)
     ll2 = pointwise_loglik(c2["hist"], y_obs)   # (n_keep, N)
     ll = np.stack([ll1, ll2], axis=0)           # (chain=2, draw, obs)
-    idata_loo = az.from_dict(
-        posterior={"_": np.zeros(ll.shape[:2])},
-        log_likelihood={"y": ll})
+    _groups = {"posterior": {"_": np.zeros(ll.shape[:2])},
+               "log_likelihood": {"y": ll}}
+    if int(az.__version__.split(".")[0]) >= 1:  # arviz >= 1.0: from_dict(<dict of groups>)
+        idata_loo = az.from_dict(_groups)
+    else:                                       # arviz < 1.0: one keyword per group
+        idata_loo = az.from_dict(**_groups)
     loo_res = az.loo(idata_loo, pointwise=True)
     khat = np.asarray(loo_res.pareto_k)
     pct_k_lo = float(np.mean(khat < 0.5) * 100)
     pct_k_hi = float(np.mean(khat >= 0.7) * 100)
-    print(f"  LOO elpd={float(loo_res.elpd_loo):.1f} "
+    _elpd = getattr(loo_res, "elpd_loo", None)  # arviz >= 1.0 names it elpd
+    _elpd = loo_res.elpd if _elpd is None else _elpd
+    print(f"  LOO elpd={float(_elpd):.1f} "
           f"(se={float(loo_res.se):.1f})  "
           f"pct_k<0.5={pct_k_lo:.1f}%  pct_k>=0.7={pct_k_hi:.1f}%")
+    print(f"  Pareto-k range: [{float(khat.min()):.2f}, {float(khat.max()):.2f}]")
     if pct_k_lo < 50 or pct_k_hi >= 10:
         import warnings
         warnings.warn(

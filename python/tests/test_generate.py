@@ -577,6 +577,7 @@ def test_claude_p_call_wraps_stdout(monkeypatch):
     class _Proc:
         stdout = "```cpp\n// path: C.cpp\nclass C{};\n```"
         stderr = ""
+        returncode = 0
 
     captured = {}
 

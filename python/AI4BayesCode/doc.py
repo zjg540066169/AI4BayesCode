@@ -116,6 +116,9 @@ def _args_after(src: str, open_idx: int):
 def _parse_constructor(src: str, class_name: str):
     if not class_name:
         return None
+    # Comments are removed first: a `//` comment inside the signature is
+    # otherwise split into extra arguments (OrderMCMCBN: "n x p").
+    src = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", src), flags=re.S)
     m = re.search(r"(?m)^[ \t]*" + re.escape(class_name) + r"[ \t]*\(", src)
     if not m:
         return None

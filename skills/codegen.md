@@ -234,7 +234,7 @@ later, at Sec.2 and Sec.3. **Once the model is confirmed**, ask the upfront ques
    > language would you like the ready-to-run example written in?
    > - R (default) -- a short .R script that runs the sampler and shows diagnostics.
    > - Python -- the same as a .py script (needs Python >= 3.11 and pybind11 >= 2.13,
-   >   and R with the AI4BayesCode R package for the checks; on Windows also Rtools
+   >   and no R: its checks run in Python; on Windows also Rtools
    >   or MSYS2 for the compiler).
    > - Both R and Python -- an example in each.
    > - C++ only -- just the .cpp file and its built-in demo; no R or Python script.
@@ -410,18 +410,15 @@ full spec with priors, at Sec.3.)
 ### Decision flow per parameter
 
 1. **User specified a prior with hyperparameters** (e.g. `sigma ~ HalfNormal(0, 10)`)
-   -> Use it directly. Hardcode the hyperparameter values in the log-density.
+   -> Use it directly. Each hyperparameter is a SETTINGS constructor argument
+   whose literal default in the C++ signature is the given value (`start.md`,
+   DEFAULT EVERYTHING BUT DATA; `stateful_interface.md` Sec.1).
 
 2. **User specified a prior family but no hyperparameters** (e.g. `sigma ~ HalfNormal`)
-   -> Offer three choices via AskUserQuestion:
+   -> Offer two choices via AskUserQuestion:
    - **(a) Default hyperparameters** -- use the defaults from the table below,
-     hardcoded in the `.cpp`.
-   - **(b) Expose as constructor arguments** -- pass the hyperparameters
-     into the class constructor so the user can tune them from R without
-     recompiling. Each exposed hyperparameter carries a LITERAL default in
-     the C++ signature (the value pre-generation validation settled on), so
-     only data is required (validator.md, Constructor-default checks).
-   - **(c) Literature-informed hyperparameters** -- search the literature
+     as the literal defaults of the hyperparameters' constructor arguments.
+   - **(b) Literature-informed hyperparameters** -- search the literature
      for domain-relevant effect sizes (or use LLM training knowledge if
      web search is unavailable) and translate them into informative
      hyperparameter values. See "Literature-informed prior elicitation"
@@ -433,7 +430,7 @@ full spec with priors, at Sec.3.)
      literal default in the C++ signature unless it is a modelling choice
      with no canonical default. Do NOT create a block for it.
    - **(b) Default weakly informative prior** -- pick from the table
-     below, hardcoded.
+     below, its hyperparameters as constructor arguments with literal defaults.
    - **(c) Literature-informed prior** -- search the literature for
      domain-relevant effect sizes and translate them into informative
      priors (see Literature-informed prior elicitation in
@@ -562,8 +559,8 @@ validation results"):
   diagnostic, R-hat/ESS, posterior-predictive checks -- is throwaway and
   is DELETED on PASS (same rule as the smoke test). It is never copied
   into the delivered example.
-- **Yes:** ship the full `run_<ClassName>.R` Layer-3 runner
-  (the `codegen_r_runner.md` template) as today (not for the C++-only backend).
+- **Yes:** ship the full `run_<ClassName>.R` / `.py` Layer-3 runner
+  (the `codegen_r_runner.md` / `codegen_python_runner.md` template) as today (not for the C++-only backend).
 
 **RUNNER DIAGNOSIS GATE (hard -- applies to BOTH deliverables).**
 Codegen LLMs reliably write their OWN `run_chain` (a `clear_history()` /
@@ -727,13 +724,13 @@ List all parameters, data, and fixed constants:
 |------|------|--------------|-----------|-------------|
 | y | data | observed | -- | -- |
 | X | data | observed | -- | -- |
-| mu | param | Normal(0, 100) | joint_nuts_block (real component) | hardcoded |
-| sigma | param | HalfNormal(0, sd) | joint_nuts_block (positive component) | `sd` exposed |
+| mu | param | Normal(0, 100) | joint_nuts_block (real component) | `mu_mean`, `mu_sd` (defaults 0, 100) |
+| sigma | param | HalfNormal(0, sd) | joint_nuts_block (positive component) | `sd` (literal default) |
 | nu | fixed | 3 | -- | -- |
 
-The Hyperparams column clarifies whether prior hyperparameters are
-`hardcoded` to specific values or `exposed` as constructor arguments
-the user can tune from R.
+The Hyperparams column names the constructor argument of each prior
+hyperparameter; each carries a literal default, so the user can tune it
+from R or Python without recompiling.
 
 Under the table, add ONE plain-language line per distinct block choice
 explaining why in words a non-programmer can read, e.g.:
@@ -1175,7 +1172,7 @@ fixes and a new validator runs again from L1 (`validator.md` Sec.0.5):
 ### Step 1: Compile check
 
 The validator compiles the file with `ai4bayescode_source("<file>.cpp", ...)`
-(L1). A compile error ends the run with an L1 FAIL; the generator fixes
+(R) or `AI4BayesCode.source("<file>.cpp")` (Python) (L1). A compile error ends the run with an L1 FAIL; the generator fixes
 the code and dispatches a new validator.
 
 ### Step 2: Validator checklist (L2 semantic -- run BEFORE the runtime checks)
@@ -1242,7 +1239,8 @@ exceptions.
 
 The validator runs 2 chains from different initial values to check for
 non-identifiability and basic convergence -- the Layer 3 R2 section of
-the runner template in `codegen_r_runner.md`. Use a small synthetic
+the runner template in `codegen_r_runner.md` (Python backend:
+`codegen_python_runner.md`). Use a small synthetic
 dataset (e.g. N=50-100) but long chains (4000 burnin + 4000 keep) to
 avoid false positives from short runs.
 
@@ -1252,10 +1250,10 @@ What is *conditional* is whether it is **shipped**: per the
 "Ship the runtime validation code?" question above,
 - **default (No):** the Layer-3 runner (R2/R3 incl. this Step-4
   diagnostic) is a **throwaway** -- it gates generation, then on PASS
-  it is DELETED and only `example_<ClassName>.R` (the usage example
-  defined in `codegen_r_runner.md`) is delivered. Same throwaway rule
+  it is DELETED and only `example_<ClassName>.R` / `.py` (the usage example
+  defined in `codegen_r_runner.md` / `codegen_python_runner.md`) is delivered. Same throwaway rule
   as the Step-3 smoke test.
-- **opt-in (Yes):** the full `run_<ClassName>.R` is delivered with
+- **opt-in (Yes):** the full `run_<ClassName>.R` / `.py` is delivered with
   the Step-4 diagnostic retained.
 (This supersedes the earlier "part of the runner, NOT throwaway"
 wording -- R2/R3 are never skipped, but by default they are not

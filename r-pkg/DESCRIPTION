@@ -1,6 +1,6 @@
 Package: AI4BayesCode
 Title: Stateful Modular Bayesian Sampler Building Blocks with AI-Friendly Skill Chain
-Version: 1.1.5
+Version: 1.1.6
 Date: 2026-12-02
 Authors@R: c(
     person("Jungang", "Zou",

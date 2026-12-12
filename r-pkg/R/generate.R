@@ -1361,7 +1361,17 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
     }, "")
     prompt_text <- paste0(system, "\n\n", paste(rendered, collapse = "\n\n"))
     args <- c("-p", if (!is.null(model) && !is.na(model)) c("--model", model))
-    out <- system2("claude", args, input = prompt_text, stdout = TRUE, stderr = TRUE)
+    out <- suppressWarnings(system2("claude", args, input = prompt_text,
+                                    stdout = TRUE, stderr = TRUE))
+    st <- attr(out, "status")
+    if (!is.null(st) && !identical(as.integer(st), 0L)) {
+        # A failed CLI call (e.g. an expired login) is not a model reply: stop
+        # with its message instead of re-asking for code.
+        msg <- trimws(paste(out, collapse = "\n"))
+        stop(sprintf("`claude -p` exited with status %s: %s", st,
+                     if (nzchar(msg)) substr(msg, 1L, 2000L) else "(no output)"),
+             call. = FALSE)
+    }
     list(stop_reason = "end_turn",
          content = list(list(type = "text", text = paste(out, collapse = "\n"))))
 }

@@ -1255,6 +1255,16 @@ pointwise_loglik <- function(hist, y) {
     LL
 }
 ```
+Pointwise log-lik (Python):
+```python
+def pointwise_loglik(hist, y):
+    # hist: get_history() dict of (iter x k) arrays; mu as in the R form
+    y       = np.asarray(y, dtype=float).ravel()
+    sigma_d = np.asarray(hist["sigma"], dtype=float).reshape(-1)              # (iter,)
+    mu_d    = np.asarray(hist["mu"], dtype=float).reshape(len(sigma_d), -1)   # (iter x 1) or (iter x N)
+    z = (y[None, :] - mu_d) / sigma_d[:, None]
+    return -0.5 * np.log(2 * np.pi) - np.log(sigma_d)[:, None] - 0.5 * z**2   # (iter x N), dnorm(log = TRUE)
+```
 
 #### Bernoulli: `y_i ~ Bern(p)`
 
@@ -1276,6 +1286,14 @@ pointwise_loglik <- function(hist, y) {
     for (d in seq_len(S)) LL[d, ] <- dbinom(y, 1, p_d[d], log = TRUE)
     LL
 }
+```
+Pointwise log-lik (Python):
+```python
+def pointwise_loglik(hist, y):
+    y   = np.asarray(y, dtype=float).ravel()
+    p_d = np.asarray(hist["p"], dtype=float).reshape(-1)                      # (iter,)
+    with np.errstate(divide="ignore"):                                        # p = 0 or 1 gives -Inf, as dbinom
+        return np.where(y[None, :] == 1, np.log(p_d)[:, None], np.log1p(-p_d)[:, None])   # (iter x N)
 ```
 
 #### Poisson: `y_i ~ Poisson(f_i)`, f_i = exp(log_f_i)
@@ -1301,6 +1319,14 @@ pointwise_loglik <- function(hist, y) {
     LL
 }
 ```
+Pointwise log-lik (Python):
+```python
+from scipy.special import gammaln
+def pointwise_loglik(hist, y):
+    y    = np.asarray(y, dtype=float).ravel()
+    lf_d = np.asarray(hist["log_f"], dtype=float).reshape(-1, y.size)         # (iter x N)
+    return y[None, :] * lf_d - np.exp(lf_d) - gammaln(y + 1)[None, :]         # dpois(y, exp(lf), log = TRUE)
+```
 
 #### Multinomial counts: `y ~ Multinomial(N_tot, theta)`
 
@@ -1316,7 +1342,9 @@ return counts;
 ```
 Pointwise log-lik (R): use category-level log-multinomial,
 `dmultinom(y, size = sum(y), prob = theta, log = TRUE)`, broadcast per
-draw. Note: LOO is per-observation; for Multinomial the "observation
+draw. Python, with `from scipy.special import gammaln, xlogy` and
+`th = theta_d / theta_d.sum(axis=1, keepdims=True)` (`theta_d`: iter x K):
+`gammaln(y.sum() + 1) - gammaln(y + 1).sum() + xlogy(y[None, :], th).sum(axis=1, keepdims=True)`. Note: LOO is per-observation; for Multinomial the "observation
 unit" is the count vector, so LL has shape `iter x 1`.
 
 #### BART-noise: `y_i ~ N(f_bart_i, sigma^2)`
@@ -1333,6 +1361,15 @@ pointwise_loglik <- function(hist, y) {
     for (d in seq_len(S)) LL[d, ] <- dnorm(y, F_mat[d, ], sig_d[d], log = TRUE)
     LL
 }
+```
+Pointwise log-lik (Python):
+```python
+def pointwise_loglik(hist, y):
+    y     = np.asarray(y, dtype=float).ravel()
+    F_mat = np.asarray(hist["f_bart"], dtype=float).reshape(-1, y.size)       # (iter x N)
+    sig_d = np.asarray(hist["sigma"], dtype=float).reshape(-1)                # (iter,)
+    z = (y[None, :] - F_mat) / sig_d[:, None]
+    return -0.5 * np.log(2 * np.pi) - np.log(sig_d)[:, None] - 0.5 * z**2     # dnorm(log = TRUE)
 ```
 
 ### Hard rules
@@ -1676,8 +1713,9 @@ verification code.
 #endif
 // This file is self-contained -- no Rcpp, no pybind -- so it includes
 // Armadillo directly. The compile recipe below must therefore put
-// RcppArmadillo's include directory on the path: the repo vendors no
-// armadillo of its own, it only exists inside RcppArmadillo/include.
+// RcppArmadillo's include directory (R backend) or the Armadillo directory
+// that AI4BayesCode.source() uses (Python backend) on the path: the repo
+// vendors no armadillo of its own.
 #include <armadillo>
 
 #include "AI4BayesCode/block_sampler.hpp"
@@ -1939,8 +1977,14 @@ Compile and run it directly -- no R, no Python, no package install:
 ```bash
 # ARMA_INC: the repo vendors no armadillo of its own -- the headers live
 # inside RcppArmadillo, so ask R where they are. On a machine with the system
-# libarmadillo-dev package instead, leave ARMA_INC empty.
+# libarmadillo-dev package instead, leave ARMA_INC empty. Use ONE of the two
+# ARMA_INC lines. R backend:
 ARMA_INC=$(Rscript -e 'cat(system.file("include", package="RcppArmadillo"))')
+# Python backend (R not required): the Armadillo directory that
+# AI4BayesCode.source() compiles against, and <include> is the directory that
+# python3 -c 'import AI4BayesCode; print(AI4BayesCode.vendored_include_path())'
+# prints.
+ARMA_INC=$(python3 -c 'from AI4BayesCode.source import _find_armadillo; print(_find_armadillo() or "")')
 SCRATCH=<the validator's own scratch directory>
 
 c++ -std=c++17 -O2 -I<include> -I<include>/mcmclib \

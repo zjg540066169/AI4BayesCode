@@ -476,11 +476,11 @@ runtime -- it decides the compile call AND whether to even ask for a library pat
 - R:      `requireNamespace("AI4BayesCode", quietly = TRUE)`
 - Python: `importlib.util.find_spec("AI4BayesCode") is not None`
 
-Validation (L3 R1) runs in R for every backend: R with `Rcpp`, `RcppArmadillo` and the
-AI4BayesCode R package is required before the first sampler can be validated, also for
-the Python backend (`AI_AGENT_INSTALL.md` Sec.1). If the R check is FALSE, tell the user
-this before the upfront questions: the R checkout mode below compiles without the package,
-but validation requires it.
+Validation (L3 R1) runs in the backend's language: R for the R backend (R with `Rcpp`,
+`RcppArmadillo` and the AI4BayesCode R package), Python for the Python backend (the
+AI4BayesCode Python package), both for "Both" (`AI_AGENT_INSTALL.md` Sec.1). If the check
+for a chosen backend is FALSE, tell the user this before the upfront questions: the R
+checkout mode below compiles without the package, but validation requires it.
 
 **On Windows** (Claude Code runs shell commands in Git Bash or PowerShell, Codex in
 PowerShell):

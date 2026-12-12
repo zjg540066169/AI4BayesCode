@@ -1016,7 +1016,7 @@ usage recipe.
 
 ## Literature-informed prior elicitation
 
-When the user picks option (c) in the prior decision flow (see
+When the user picks the literature-informed option in the prior decision flow (see
 `codegen.md Sec.2`), use WebSearch and/or PubMed tools to find
 domain-relevant studies that report effect sizes, parameter ranges, or
 meta-analyses. Follow this workflow (inspired by

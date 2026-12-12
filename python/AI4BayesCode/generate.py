@@ -1213,6 +1213,12 @@ def _claude_p_call(system, msgs, model):
     args = [exe, "-p"] + (["--model", model] if model else [])
     proc = subprocess.run(args, input=prompt_text, capture_output=True,
                           encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        # A failed CLI call (e.g. an expired login) is not a model reply: raise
+        # with its message instead of re-asking for code.
+        msg = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        raise RuntimeError(f"`claude -p` exited with status {proc.returncode}: "
+                           f"{msg[:2000] or '(no output)'}")
     return {"stop_reason": "end_turn",
             "content": [{"type": "text", "text": (proc.stdout or "") + (proc.stderr or "")}]}
 
