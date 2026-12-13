@@ -843,6 +843,19 @@ ai4bayescode_key_status <- function() {
     if (!nzchar(ans) && !is.null(default)) default else ans
 }
 
+# Answer to the model's ask_user call in a non-interactive run: no console read
+# (menu() stops outside an interactive session, and readline() returns "").
+.ai4b_noninteractive_answer <- paste(
+    "No user is available (non-interactive run): settle this question with the",
+    "default the skills document (their recommended option where they give one),",
+    "list the decision at the top of your final message, and continue without",
+    "asking again.")
+
+#' @keywords internal
+#' @noRd
+.ai4b_noninteractive_ask <- function(prompt, options = NULL, default = NULL)
+    .ai4b_noninteractive_answer
+
 # The ask_user tool the model calls to elicit priors / clarify in the console.
 #' @keywords internal
 #' @noRd
@@ -1622,7 +1635,9 @@ ai4bayescode_generate <- function(model_description = NULL,
                               verify_stream = TRUE,
                               ...) {
     dots   <- list(...)
-    ask    <- if (!is.null(dots$.ask)) dots$.ask else .ai4b_console_ask
+    ask    <- if (!is.null(dots$.ask)) dots$.ask
+              else if (isTRUE(interactive)) .ai4b_console_ask
+              else .ai4b_noninteractive_ask
     responder <- dots$.responder    # injectable transport for offline testing
     # Environment to load the validated model into on success, so the promised
     # `ai4bayescode_doc(<Class>)` / `new(<Class>, ...)` actually resolve in the

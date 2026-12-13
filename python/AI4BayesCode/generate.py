@@ -804,6 +804,20 @@ def _console_ask(prompt_text: str, options: list | None = None, default: str | N
     return default if (not ans and default is not None) else ans
 
 
+# Answer to the model's ask_user call in a non-interactive run: no console read
+# (input() raises EOFError without a terminal and waits for an answer with one).
+_NONINTERACTIVE_ANSWER = (
+    "No user is available (non-interactive run): settle this question with the "
+    "default the skills document (their recommended option where they give one), "
+    "list the decision at the top of your final message, and continue without "
+    "asking again.")
+
+
+def _noninteractive_ask(prompt_text: str, options: list | None = None,
+                        default: str | None = None) -> str:
+    return _NONINTERACTIVE_ANSWER
+
+
 def _ask_user_tool() -> list[dict]:
     return [{
         "name": "ask_user",
@@ -1460,7 +1474,7 @@ def generate(model_description: str | None = None, *, classname: str | None = No
                 interactive = get_ipython() is not None
             except Exception:
                 pass
-    ask = _ask or _console_ask
+    ask = _ask or (_console_ask if interactive else _noninteractive_ask)
     llm = _resolve_llm(LLM or "claude-opus-4-8")
 
     # interactive-if-missing: ONLY ask for a runtime setting the caller did NOT pass.
