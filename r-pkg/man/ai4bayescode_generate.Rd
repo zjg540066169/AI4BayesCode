@@ -52,8 +52,9 @@ asked interactively, else offline prompt emit.}
 arguments and elicit priors in the console.}
 
 \item{use_cli}{If `TRUE`, drive generation through the local `claude` CLI
-(`claude -p`) instead of the Messages API. Default `FALSE`; the CLI is also
-used automatically when no API key is available but `claude` is on the PATH.}
+(`claude -p`) instead of the Messages API. Default `FALSE`; the CLI is used
+only when requested. It has no ask_user round trip, so design questions take
+the documented defaults, which the reply lists.}
 
 \item{max_attempts}{Max validate -> repair iterations before an honest failure
 (default 5L). Lower it (e.g. 2L) to cap a costly run.}

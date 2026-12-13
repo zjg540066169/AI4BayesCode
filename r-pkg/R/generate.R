@@ -1352,28 +1352,97 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 # tool round-trip, so the returned response is always a terminal end_turn.
 #' @keywords internal
 #' @noRd
-.ai4b_claude_p_call <- function(system, msgs, model) {
+# Built-in tools of the `claude -p` transport: read-only file access, the CLI
+# counterpart of the read_file / grep / glob tools of the API transport.
+.ai4b_cli_tools <- "Read,Grep,Glob"
+# Tools removed on an older CLI that lacks --tools (it then keeps its default set).
+.ai4b_cli_deny <- "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
+
+# Directories the `claude -p` session may read besides its working directory
+# (which holds blocks_local/): the package root (examples/, skills/, include/)
+# and the user-global block store, if it exists.
+#' @keywords internal
+#' @noRd
+.ai4b_cli_dirs <- function() {
+    root  <- .ai4b_pkg_root()
+    store <- .ai4b_blocks_dir()
+    c(if (!is.na(root)) root,
+      if (dir.exists(store)) normalizePath(store, mustWork = FALSE))
+}
+
+# Prompt text for the `claude -p` transport: the absolute location of each
+# package-relative path, and how the API transport's tools and design questions
+# map onto the CLI.
+#' @keywords internal
+#' @noRd
+.ai4b_cli_preface <- function() {
+    root <- .ai4b_pkg_root()
+    tops <- c("examples", "skills", "include", "blocks_local", "blocks_download")
+    rows <- vapply(tops, function(top)
+        sprintf("  %-17s -> %s/", paste0(top, "/"),
+                file.path(.ai4b_tool_base(top, root), top)), "")
+    paste0(
+        "CLI TRANSPORT. This request runs through the `claude` CLI, which has no ",
+        "`read_file`, `grep`, `glob` or `ask_user` tool. Use the built-in Read, Grep and ",
+        "Glob tools instead. A package-relative path maps to an absolute path as ",
+        "follows:\n", paste(rows, collapse = "\n"), "\n",
+        "For example, skills/codegen.md is ", file.path(root, "skills", "codegen.md"),
+        ". Read the skills and the reference example that start.md points to BEFORE ",
+        "writing code; do not guess an API that the headers or examples show.\n",
+        "No user answers questions on this transport: settle every design question with ",
+        "the default the skills document (their recommended option where they give one), ",
+        "list these decisions at the top of your final message, and do not stop to ask.\n",
+        "Files cannot be written and commands cannot be run on this transport. Put every ",
+        "deliverable in your FINAL message as fenced code blocks labelled ",
+        "`// path: <out>/<file>`; the caller writes and validates them.\n")
+}
+
+.ai4b_claude_p_call <- function(system, msgs, model, effort = NULL, timeout = 0) {
     rendered <- vapply(msgs, function(m) {
         ct <- m$content
         if (!is.character(ct)) ct <- paste(vapply(ct, function(b)
             if (is.list(b) && !is.null(b$text)) b$text else "", ""), collapse = "\n")
         paste0(m$role, ": ", ct)
     }, "")
-    prompt_text <- paste0(system, "\n\n", paste(rendered, collapse = "\n\n"))
-    args <- c("-p", if (!is.null(model) && !is.na(model)) c("--model", model))
-    out <- suppressWarnings(system2("claude", args, input = prompt_text,
-                                    stdout = TRUE, stderr = TRUE))
-    st <- attr(out, "status")
-    if (!is.null(st) && !identical(as.integer(st), 0L)) {
+    prompt_text <- paste0(system, "\n\n", .ai4b_cli_preface(), "\n\n",
+                          paste(rendered, collapse = "\n\n"))
+    has_model <- !is.null(model) && length(model) == 1L && !is.na(model) && nzchar(model)
+    if (has_model && !grepl("^[A-Za-z0-9._:\\[\\]-]+$", model, perl = TRUE))
+        stop("unexpected characters in the model name '", model, "'", call. = FALSE)
+    has_effort <- !is.null(effort) && length(effort) == 1L && !is.na(effort) &&
+        nzchar(effort)
+    if (has_effort && !grepl("^[a-z]+$", effort))
+        stop("unexpected effort level '", effort, "'", call. = FALSE)
+    head <- c("-p", if (has_model) c("--model", shQuote(model)))
+    dirs <- unlist(lapply(.ai4b_cli_dirs(), function(d) c("--add-dir", shQuote(d))))
+    run <- function(args) {
+        out <- suppressWarnings(system2("claude", args, input = prompt_text,
+                                        stdout = TRUE, stderr = TRUE, timeout = timeout))
+        st <- attr(out, "status")
+        list(out = out, status = if (is.null(st)) 0L else as.integer(st))
+    }
+    r <- run(c(head, "--safe-mode", "--tools", .ai4b_cli_tools,
+               "--allowedTools", .ai4b_cli_tools,
+               if (has_effort) c("--effort", effort), dirs))
+    if (r$status != 0L && any(grepl("unknown option", r$out, ignore.case = TRUE)))
+        # An older CLI without --safe-mode / --tools / --effort: the same read-only
+        # access through the long-standing allow and deny lists.
+        r <- run(c(head, "--allowedTools", .ai4b_cli_tools,
+                   "--disallowedTools", .ai4b_cli_deny, dirs))
+    if (r$status != 0L) {
+        if (r$status == 124L && timeout > 0)
+            stop(sprintf(paste("`claude -p` did not finish within %d s (raise `timeout`",
+                               "to allow a longer CLI call)."), as.integer(timeout)),
+                 call. = FALSE)
         # A failed CLI call (e.g. an expired login) is not a model reply: stop
         # with its message instead of re-asking for code.
-        msg <- trimws(paste(out, collapse = "\n"))
-        stop(sprintf("`claude -p` exited with status %s: %s", st,
+        msg <- trimws(paste(r$out, collapse = "\n"))
+        stop(sprintf("`claude -p` exited with status %s: %s", r$status,
                      if (nzchar(msg)) substr(msg, 1L, 2000L) else "(no output)"),
              call. = FALSE)
     }
     list(stop_reason = "end_turn",
-         content = list(list(type = "text", text = paste(out, collapse = "\n"))))
+         content = list(list(type = "text", text = paste(r$out, collapse = "\n"))))
 }
 
 # One agentic turn: drive the ask_user sub-loop from `msgs` until the model emits
@@ -1493,8 +1562,9 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 #' @param interactive If `TRUE` (default = [interactive()]), ask for missing
 #'   arguments and elicit priors in the console.
 #' @param use_cli If `TRUE`, drive generation through the local `claude` CLI
-#'   (`claude -p`) instead of the Messages API. Default `FALSE`; the CLI is also
-#'   used automatically when no API key is available but `claude` is on the PATH.
+#'   (`claude -p`) instead of the Messages API. Default `FALSE`; the CLI is used
+#'   only when requested. It has no ask_user round trip, so design questions take
+#'   the documented defaults, which the reply lists.
 #' @param max_attempts Max validate -> repair iterations before an honest failure
 #'   (default 5L). Lower it (e.g. 2L) to cap a costly run.
 #' @param priors `NULL` (default -> `"interactive"` when interactive, else
@@ -1681,7 +1751,9 @@ ai4bayescode_generate <- function(model_description = NULL,
     if (!is.null(responder)) {
         call <- responder
     } else if (use_cli_transport) {
-        call <- function(messages) .ai4b_claude_p_call(prompt$system, messages, llm$model)
+        call <- function(messages)
+            .ai4b_claude_p_call(prompt$system, messages, llm$model, effort = effort,
+                                timeout = max(as.numeric(timeout), 1800))
     } else {
         if (!requireNamespace("httr2", quietly = TRUE)) {
             warning("'httr2' not installed; emitting the prompt offline instead.",
@@ -1708,8 +1780,11 @@ ai4bayescode_generate <- function(model_description = NULL,
             "via your Claude subscription (OAuth token; no per-token charge)"
         else "billed pay-per-token (API key)"
         message("Generating via ", llm$model, " (effort=",
-                if (is.na(effort)) "n/a" else effort, ") -- ", bill,
-                ". Priors are elicited interactively.")
+                if (is.na(effort)) "n/a" else effort, ") -- ", bill, ". ",
+                if (use_cli_transport)
+                    paste("Design questions take the documented defaults (the CLI has",
+                          "no ask_user round trip); the reply lists them.")
+                else "Priors are elicited interactively.")
     }
 
     # ---- streaming pre-flight: fail fast if the live stream is broken --------

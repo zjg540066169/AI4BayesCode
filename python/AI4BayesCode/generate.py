@@ -1189,13 +1189,70 @@ def _openai_request(system, messages, model, effort, tools, api_key, max_tokens,
     return _from_openai_response(parsed)
 
 
-def _claude_p_call(system, msgs, model):
+# Built-in tools of the `claude -p` transport: read-only file access, the CLI
+# counterpart of the read_file / grep / glob tools of the API transport.
+_CLI_TOOLS = "Read,Grep,Glob"
+# Tools removed on an older CLI that lacks --tools (it then keeps its default set).
+_CLI_DENY = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
+
+
+def _cli_dirs() -> list[str]:
+    # Directories the `claude -p` session may read besides its working directory
+    # (which holds blocks_local/): the package root (examples/, skills/, include/)
+    # and the user-global block store, if it exists.
+    from .install_block import _blocks_dir
+    dirs = [_pkg_root()]
+    store = _blocks_dir()
+    if os.path.isdir(store):
+        dirs.append(os.path.realpath(store))
+    return dirs
+
+
+def _cli_preface() -> str:
+    """Prompt text for the `claude -p` transport: the absolute location of each
+    package-relative path, and how the API transport's tools and design questions
+    map onto the CLI."""
+    rows = []
+    for top in _PKG_DIRMAP:
+        r = _resolve_logical(top)
+        if r is not None:
+            rows.append(f"  {top + '/':<17} -> {os.path.join(*r)}{os.sep}")
+    example = os.path.join(*_resolve_logical("skills/codegen.md"))
+    return (
+        "CLI TRANSPORT. This request runs through the `claude` CLI, which has no "
+        "`read_file`, `grep`, `glob` or `ask_user` tool. Use the built-in Read, Grep and "
+        "Glob tools instead. A package-relative path maps to an absolute path as "
+        "follows:\n" + "\n".join(rows) + "\n"
+        f"For example, skills/codegen.md is {example}. Read the skills and the reference "
+        "example that start.md points to BEFORE writing code; do not guess an API that "
+        "the headers or examples show.\n"
+        "No user answers questions on this transport: settle every design question with "
+        "the default the skills document (their recommended option where they give one), "
+        "list these decisions at the top of your final message, and do not stop to ask.\n"
+        "Files cannot be written and commands cannot be run on this transport. Put every "
+        "deliverable in your FINAL message as fenced code blocks labelled "
+        "`// path: <out>/<file>`; the caller writes and validates them.\n")
+
+
+def _run_claude_cli(args, prompt_text, timeout):
+    try:
+        return subprocess.run(args, input=prompt_text, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"`claude -p` did not finish within {timeout:.0f} s "
+                           "(raise `timeout` to allow a longer CLI call).") from None
+
+
+def _claude_p_call(system, msgs, model, effort=None, timeout=None):
     """`claude -p` CLI transport: render system + conversation as a single prompt,
     shell out to the `claude` CLI, wrap stdout as a parsed Messages-shaped response.
 
-    Used when no API key is available but the CLI is on PATH (or when the caller
-    forces it via ``use_cli=True``). The CLI does not support the ask_user tool
-    round-trip, so the returned response is always a terminal end_turn.
+    Used when the caller forces it via ``use_cli=True``. The session gets the
+    built-in Read / Grep / Glob tools over the installed package (the CLI
+    counterpart of the API transport's read_file / grep / glob) and no tool that
+    writes files or runs commands; ``--safe-mode`` keeps the user's CLAUDE.md,
+    skills, plugins, hooks and MCP servers out of the session. The CLI has no
+    ask_user round trip, so the returned response is always a terminal end_turn.
     """
     rendered = []
     for m in msgs:
@@ -1204,24 +1261,34 @@ def _claude_p_call(system, msgs, model):
             ct = "\n".join(b.get("text", "") if isinstance(b, dict) else ""
                            for b in ct)
         rendered.append(f"{m['role']}: {ct}")
-    prompt_text = system + "\n\n" + "\n\n".join(rendered)
+    prompt_text = system + "\n\n" + _cli_preface() + "\n\n" + "\n\n".join(rendered)
     # shutil.which honours PATHEXT, so this finds claude.exe or the npm claude.cmd
     # shim on Windows, which CreateProcess would not find from a bare name.
     exe = shutil.which("claude") or "claude"
     if model and not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", model):
         raise ValueError(f"unexpected characters in the model name {model!r}")
-    args = [exe, "-p"] + (["--model", model] if model else [])
-    proc = subprocess.run(args, input=prompt_text, capture_output=True,
-                          encoding="utf-8", errors="replace")
+    if effort and not re.fullmatch(r"[a-z]+", str(effort)):
+        raise ValueError(f"unexpected effort level {effort!r}")
+    head = [exe, "-p"] + (["--model", model] if model else [])
+    dirs = [a for d in _cli_dirs() for a in ("--add-dir", d)]
+    proc = _run_claude_cli(
+        head + ["--safe-mode", "--tools", _CLI_TOOLS, "--allowedTools", _CLI_TOOLS]
+        + (["--effort", str(effort)] if effort else []) + dirs, prompt_text, timeout)
+    msg = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    if proc.returncode != 0 and re.search(r"unknown option", msg, re.IGNORECASE):
+        # An older CLI without --safe-mode / --tools / --effort: the same read-only
+        # access through the long-standing allow and deny lists.
+        proc = _run_claude_cli(
+            head + ["--allowedTools", _CLI_TOOLS, "--disallowedTools", _CLI_DENY] + dirs,
+            prompt_text, timeout)
+        msg = ((proc.stdout or "") + (proc.stderr or "")).strip()
     if proc.returncode != 0:
         # A failed CLI call (e.g. an expired login) is not a model reply: raise
         # with its message instead of re-asking for code.
-        msg = ((proc.stdout or "") + (proc.stderr or "")).strip()
         raise RuntimeError(f"`claude -p` exited with status {proc.returncode}: "
                            f"{msg[:2000] or '(no output)'}")
     return {"stop_reason": "end_turn",
             "content": [{"type": "text", "text": (proc.stdout or "") + (proc.stderr or "")}]}
-
 
 def _anthropic_turn(system, msgs, *, call, ask, verbose=False, max_subturns=30):
     """One agentic turn: drive the ask_user sub-loop from ``msgs`` until the model
@@ -1503,7 +1570,9 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     if _responder is not None:
         call = _responder
     elif use_cli_transport:
-        call = lambda messages: _claude_p_call(p["system"], messages, llm["model"])  # noqa: E731
+        cli_timeout = max(float(timeout or 0), 1800.0)
+        call = lambda messages: _claude_p_call(  # noqa: E731
+            p["system"], messages, llm["model"], effort=effort, timeout=cli_timeout)
     elif llm["provider"] == "openai":
         tools = _agent_tools()
         call = lambda messages: _openai_request(  # noqa: E731
@@ -1526,8 +1595,10 @@ def generate(model_description: str | None = None, *, classname: str | None = No
                 "billed pay-per-token (OpenAI API key)" if llm["provider"] == "openai" else
                 "via your Claude subscription (OAuth token; no per-token charge)"
                 if API_key.startswith("sk-ant-oat") else "billed pay-per-token (API key)")
-        print(f"Generating via {llm['model']} (effort={effort or 'n/a'}) -- {bill}. "
-              "Priors are elicited interactively.")
+        how = ("Design questions take the documented defaults (the CLI has no ask_user "
+               "round trip); the reply lists them." if use_cli_transport
+               else "Priors are elicited interactively.")
+        print(f"Generating via {llm['model']} (effort={effort or 'n/a'}) -- {bill}. {how}")
 
     # ---- streaming pre-flight: fail fast if the live stream is broken --------
     if (verify_stream and llm["provider"] == "anthropic"
