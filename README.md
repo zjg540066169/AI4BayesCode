@@ -67,8 +67,8 @@ and OpenBLAS. Without it, use MSYS2 instead, as `python/README.md` describes.
 library(AI4BayesCode)
 
 # 0. Set your LLM provider key once per session (never written to disk).
-#    Without it, step 1 writes ./generated/PROMPT.txt for a coding agent
-#    instead of generating, and step 2 has no file to compile.
+#    Without it, step 1 runs through the local `claude` CLI (Claude Code,
+#    logged in), and stops with an error if that is not installed either.
 ai4bayescode_set_key("sk-ant-api03-...", "anthropic")
 
 # 1. Generate a sampler from a plain-language model description.

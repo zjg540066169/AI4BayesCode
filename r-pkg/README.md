@@ -93,7 +93,7 @@ res$validated; res$cpp_path
 ```
 
 Or **interactive** — run with no arguments and answer the prompts (menus for
-the model + thinking level, then backend, output folder, class name, key, and a
+the model + thinking level, then backend, output folder, class name, and a
 prior for each parameter):
 
 ```r
@@ -102,7 +102,8 @@ ai4bayescode_generate()
 
 `ai4bayescode_models()` lists the selectable models and each model's valid
 thinking levels. Requires `httr2` + `jsonlite`; with no key set, `generate()`
-just writes the assembled prompt to `PROMPT.txt`.
+runs Claude models through the local `claude` CLI (Claude Code, logged in), and
+stops with an error if that is not installed either.
 
 Prefer not to pass the key every call? Set it **once per session** (session-only,
 never written to disk):

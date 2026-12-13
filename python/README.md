@@ -123,7 +123,7 @@ print(res["validated"], res["cpp_path"])
 ```
 
 Or **interactive** (menus for the model + thinking level, then prompts for
-backend, output folder, class name, key, and a prior per parameter):
+backend, output folder, class name, and a prior per parameter):
 
 ```python
 AI4BayesCode.generate(interactive=True)
@@ -132,7 +132,8 @@ AI4BayesCode.generate(interactive=True)
 `AI4BayesCode.models()` lists the selectable models and their valid thinking
 levels. The OpenAI path uses stdlib `urllib` (no extra SDK); the Anthropic path
 uses the `anthropic` SDK, which is a core dependency (installed automatically).
-With no key set, it writes the prompt to `PROMPT.txt`.
+With no key set, Claude models run through the local `claude` CLI (Claude Code,
+logged in); with neither, it raises an error.
 
 Prefer not to pass the key every call? Set it **once per session** (session-only,
 never written to disk):

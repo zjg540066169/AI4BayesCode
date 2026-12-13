@@ -45,20 +45,19 @@ test_that("ai4bayescode_models + LLM resolution", {
     expect_false(gg$implemented)
 })
 
-test_that("ai4bayescode_generate offline (no key, no CLI) writes PROMPT.txt", {
+test_that("ai4bayescode_generate with no key and no claude CLI stops with an error", {
     td <- file.path(tempdir(), "ai4b_gen_off")
     unlink(td, recursive = TRUE)
-    # The offline branch fires only when there is no key AND no `claude` CLI on the
-    # PATH. A CLI may exist on this machine, so temporarily blank PATH to hide it.
+    # A CLI may exist on this machine, so temporarily blank PATH to hide it.
     old_path <- Sys.getenv("PATH", unset = NA)
     on.exit(if (is.na(old_path)) Sys.unsetenv("PATH") else Sys.setenv(PATH = old_path),
             add = TRUE)
     Sys.setenv(PATH = "")
-    res <- ai4bayescode_generate("Gaussian location-scale.", classname = "GLS",
-                             output_path = td, backend = "R", interactive = FALSE,
-                             API_key = "", verbose = FALSE)
-    expect_false(res$called_api)
-    expect_true(file.exists(file.path(td, "PROMPT.txt")))
+    expect_error(ai4bayescode_generate("Gaussian location-scale.", classname = "GLS",
+                                       output_path = td, backend = "R", interactive = FALSE,
+                                       API_key = "", verbose = FALSE),
+                 "No Anthropic API key is set and the `claude` CLI")
+    expect_false(dir.exists(td))                    # nothing was written
 })
 
 test_that("agentic ask_user loop: model asks a prior, host answers, code extracted", {
@@ -368,7 +367,7 @@ test_that("effort invalid for the model errors non-interactively", {
 })
 
 # ---------------------------------------------------------------------------
-# ai4bayescode_set_key / key_status + blank key -> offline (NOT the claude CLI)
+# ai4bayescode_set_key / key_status (transport choice: test-generate-cli.R)
 # ---------------------------------------------------------------------------
 test_that("ai4bayescode_set_key sets the session env var; never prints the full key", {
     old <- Sys.getenv("OPENAI_API_KEY", unset = NA)
@@ -399,20 +398,6 @@ test_that("ai4bayescode_key_status masks keys and returns a presence vector", {
     msg <- testthat::capture_messages(suppressWarnings(ai4bayescode_key_status()))  # reporter-safe (see above)
     expect_true(any(grepl("sk-ant", msg)))             # masked prefix IS shown (was vacuous before)
     expect_false(any(grepl("XYZ987654321", msg)))      # full key NOT echoed
-})
-
-test_that("blank key with use_cli = FALSE -> offline PROMPT.txt, not the claude CLI", {
-    a <- Sys.getenv("ANTHROPIC_API_KEY", unset = NA); t <- Sys.getenv("ANTHROPIC_AUTH_TOKEN", unset = NA)
-    Sys.unsetenv("ANTHROPIC_API_KEY"); Sys.unsetenv("ANTHROPIC_AUTH_TOKEN")
-    on.exit({
-        if (!is.na(a)) Sys.setenv(ANTHROPIC_API_KEY = a)
-        if (!is.na(t)) Sys.setenv(ANTHROPIC_AUTH_TOKEN = t)
-    })
-    td <- file.path(tempdir(), "ai4b_offline"); unlink(td, recursive = TRUE)
-    res <- ai4bayescode_generate("Linear regression.", classname = "LR", API_key = "",
-                             output_path = td, backend = "R", interactive = FALSE, verbose = FALSE)
-    expect_false(res$called_api)                            # no API/CLI call was made
-    expect_true(file.exists(file.path(td, "PROMPT.txt")))   # predictable offline emit
 })
 
 # ---------------------------------------------------------------------------

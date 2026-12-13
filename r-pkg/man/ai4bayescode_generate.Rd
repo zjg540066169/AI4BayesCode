@@ -45,16 +45,18 @@ you are asked to pick from that model's levels (interactive) or it errors.}
 ask interactively, defaulting to `"both"`; non-interactively it resolves
 straight to `"both"`.}
 
-\item{API_key}{Provider API key. `NULL` (default) -> provider env var, then
-asked interactively, else offline prompt emit.}
+\item{API_key}{Provider API key. `NULL` (default) -> the provider env var /
+[ai4bayescode_set_key()]. With no key, see `use_cli`.}
 
 \item{interactive}{If `TRUE` (default = [interactive()]), ask for missing
 arguments and elicit priors in the console.}
 
-\item{use_cli}{If `TRUE`, drive generation through the local `claude` CLI
-(`claude -p`) instead of the Messages API. Default `FALSE`; the CLI is used
-only when requested. It has no ask_user round trip, so design questions take
-the documented defaults, which the reply lists.}
+\item{use_cli}{`FALSE` (default): the provider's API when a key is set,
+otherwise the local `claude` CLI (`claude -p`; usage counts against the
+account it is logged in with, e.g. a Claude subscription); with neither, an
+error. `TRUE` selects the CLI even when a key is set. The CLI has no ask_user
+round trip, so on it unspecified priors are non-informative and the model is
+not confirmed before coding; the reply lists the design decisions.}
 
 \item{max_attempts}{Max validate -> repair iterations before an honest failure
 (default 5L). Lower it (e.g. 2L) to cap a costly run.}
@@ -89,34 +91,31 @@ injectable `function(cpp_path, runner_path, classname, verbose)` returning
 offline without real compilation).}
 }
 \value{
-Invisibly, an `ai4bayescode_generate` list. Check `called_api` first: it
-  tells you which of two shapes you have.
-
-  `called_api = TRUE` (a model was called): `cpp_path`, `files`, `prompt`,
-  `called_api`, `transcript`, `validated` (did the final attempt pass),
-  `attempts` (number used), and `validation` (the final
+Invisibly, an `ai4bayescode_generate` list: `cpp_path`, `files`, `prompt`,
+  `called_api` (always `TRUE`), `transcript`, `validated` (did the final
+  attempt pass), `attempts` (number used), and `validation` (the final
   `list(ok, stage, detail)`).
-
-  `called_api = FALSE` (no API key, so the prompt was written out instead of
-  generating): `prompt_path`, `readme_path`, `prompt`, `called_api`. There is
-  no `cpp_path` in this case -- nothing was generated.
 }
 \description{
 LLM-agnostic NL -> code front door. With `interactive = TRUE` (default in an
 interactive session), any NULL/empty argument is asked in the console, and the
 PRIOR for each model parameter is elicited interactively (the LLM asks via an
-`ask_user` tool). With a provider API key it drives the LLM (Claude today),
+`ask_user` tool). It drives the LLM through the provider's API when a key is
+set and through the local `claude` CLI otherwise (see `use_cli`),
 writes the `.cpp` (+ runner) to `output_path`, then runs a MANDATORY
 validate -> repair-to-convergence loop: each attempt is compiled via
 [ai4bayescode_source()] and its runner executed; the runner must print
 `AI4BAYES_VALIDATE: PASS` (max rank-normalized R-hat < 1.01). On any failure the
 compile / run output is fed back to the model for repair, up to `max_attempts`
-times. With no key it writes the prompt to `PROMPT.txt`.
+times. With neither a key nor the CLI it stops with an error that says how to
+set up either.
 }
 \section{Billing & security}{
 
 A key bills pay-per-token; it is read from the provider env var (e.g.
 `ANTHROPIC_API_KEY`), sent only to the provider over TLS, and never logged.
+Without a key, the `claude` CLI bills the account it is logged in with (e.g. a
+Claude subscription).
 }
 
 \examples{

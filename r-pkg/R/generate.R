@@ -442,29 +442,8 @@ ai4bayescode_prompt <- function(model_description,
 }
 
 # ---------------------------------------------------------------------------
-# Offline emit + code extraction
+# Result printing + code extraction
 # ---------------------------------------------------------------------------
-#' @keywords internal
-#' @noRd
-.ai4b_offline_emit <- function(prompt, output_path, verbose) {
-    dir.create(output_path, showWarnings = FALSE, recursive = TRUE)
-    pf <- file.path(output_path, "PROMPT.txt")
-    writeLines(c("===== SYSTEM =====", prompt$system, "",
-                 "===== USER =====", prompt$user), pf)
-    rf <- file.path(output_path, "README_generate.txt")
-    writeLines(c(
-        "No API key was available, so ai4bayescode_generate() emitted the prompt.",
-        "  (A) Claude Code: \"Read AI4BayesCode/start.md first, then <model description>.\"",
-        "  (B) Online: set a key once with ai4bayescode_set_key(\"sk-ant-...\", \"anthropic\")",
-        "      (or pass API_key= / LLM=), then re-run ai4bayescode_generate(...).",
-        sprintf("Target class: %s   backend: %s", prompt$classname, prompt$backend)
-    ), rf)
-    if (verbose) message("No API key -- wrote prompt to:\n  ", pf, "\n  ", rf)
-    invisible(structure(
-        list(prompt_path = pf, readme_path = rf, prompt = prompt, called_api = FALSE),
-        class = c("ai4bayescode_generate", "list")))
-}
-
 #' Compact print for an ai4bayescode_generate result
 #'
 #' Shows only the verdict + written file paths. Printing the raw list would dump
@@ -478,14 +457,10 @@ ai4bayescode_prompt <- function(model_description,
 #' @exportS3Method base::print
 print.ai4bayescode_generate <- function(x, ...) {
     files <- if (is.null(x$files)) character(0) else x$files
-    if (isFALSE(x$called_api) && !is.null(x$prompt_path)) {
-        head <- sprintf("offline -- prompt written to %s", x$prompt_path)
-    } else {
-        stage <- x$validation$stage %||% NA_character_
-        head  <- if (isTRUE(x$validated)) "validated"
-                 else sprintf("NOT validated (stage=%s)", stage)
-        head  <- sprintf("%s, attempts=%s", head, x$attempts %||% NA)
-    }
+    stage <- x$validation$stage %||% NA_character_
+    head  <- if (isTRUE(x$validated)) "validated"
+             else sprintf("NOT validated (stage=%s)", stage)
+    head  <- sprintf("%s, attempts=%s", head, x$attempts %||% NA)
     cat(sprintf("<ai4bayescode_generate: %s; %d file(s)>\n", head, length(files)))
     for (f in files) cat("    ", f, "\n", sep = "")
     cat("    (transcript / prompt / code omitted here -- read x$transcript, ",
@@ -1450,12 +1425,62 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
         # A failed CLI call (e.g. an expired login) is not a model reply: stop
         # with its message instead of re-asking for code.
         msg <- trimws(paste(r$out, collapse = "\n"))
-        stop(sprintf("`claude -p` exited with status %s: %s", r$status,
-                     if (nzchar(msg)) substr(msg, 1L, 2000L) else "(no output)"),
+        stop(sprintf("`claude -p` exited with status %s: %s%s", r$status,
+                     if (nzchar(msg)) substr(msg, 1L, 2000L) else "(no output)",
+                     .ai4b_cli_login_hint),
              call. = FALSE)
     }
     list(stop_reason = "end_turn",
          content = list(list(type = "text", text = paste(r$out, collapse = "\n"))))
+}
+
+.ai4b_cli_login_hint <- paste0("\nIf `claude` is not logged in, run `claude` and then ",
+                               "/login, or set an API key to use the API instead.")
+
+#' @keywords internal
+#' @noRd
+.ai4b_no_transport_msg <- function(llm) {
+    if (identical(llm$provider, "openai"))
+        return(paste0("No OpenAI API key is set for ", llm$model, ". Set one with ",
+                      "ai4bayescode_set_key(\"sk-...\", \"openai\") or the OPENAI_API_KEY ",
+                      "environment variable (or pass API_key =). The `claude` CLI runs ",
+                      "Claude models only."))
+    paste0("No Anthropic API key is set and the `claude` CLI is not on the PATH. Either ",
+           "set a key with ai4bayescode_set_key(\"sk-ant-...\", \"anthropic\") or the ",
+           "ANTHROPIC_API_KEY environment variable (or pass API_key =), or install Claude ",
+           "Code and log in (run `claude`, then /login); with no key set, ",
+           "ai4bayescode_generate() then uses the CLI.")
+}
+
+# Choose the transport: TRUE -> the local `claude` CLI, FALSE -> the provider's API
+# (or the injected `responder`). A key selects the API. With no key, Claude models
+# run through the CLI if it is on the PATH; otherwise this stops (there is no
+# offline fallback). use_cli = TRUE selects the CLI even when a key is set.
+#' @keywords internal
+#' @noRd
+.ai4b_pick_transport <- function(llm, API_key, use_cli, responder) {
+    if (!is.null(responder)) return(FALSE)
+    have_claude <- nzchar(Sys.which("claude"))
+    if (isTRUE(use_cli)) {
+        if (!identical(llm$provider, "anthropic"))
+            stop("use_cli = TRUE runs Claude models only; ", llm$model, " is a ",
+                 llm$provider, " model.", call. = FALSE)
+        if (!have_claude)
+            stop("use_cli = TRUE but the `claude` CLI is not on the PATH. Install Claude ",
+                 "Code and log in (run `claude`, then /login), or set an API key and drop ",
+                 "use_cli = TRUE.", call. = FALSE)
+        return(TRUE)
+    }
+    has_key <- is.character(API_key) && length(API_key) == 1L && !is.na(API_key) &&
+        nzchar(API_key)
+    if (has_key) {
+        if (!requireNamespace("httr2", quietly = TRUE))
+            stop("The API transport needs the 'httr2' package: install.packages(\"httr2\").",
+                 call. = FALSE)
+        return(FALSE)
+    }
+    if (identical(llm$provider, "anthropic") && have_claude) return(TRUE)
+    stop(.ai4b_no_transport_msg(llm), call. = FALSE)
 }
 
 # One agentic turn: drive the ask_user sub-loop from `msgs` until the model emits
@@ -1543,18 +1568,22 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 #' LLM-agnostic NL -> code front door. With `interactive = TRUE` (default in an
 #' interactive session), any NULL/empty argument is asked in the console, and the
 #' PRIOR for each model parameter is elicited interactively (the LLM asks via an
-#' `ask_user` tool). With a provider API key it drives the LLM (Claude today),
+#' `ask_user` tool). It drives the LLM through the provider's API when a key is
+#' set and through the local `claude` CLI otherwise (see `use_cli`),
 #' writes the `.cpp` (+ runner) to `output_path`, then runs a MANDATORY
 #' validate -> repair-to-convergence loop: each attempt is compiled via
 #' [ai4bayescode_source()] and its runner executed; the runner must print
 #' `AI4BAYES_VALIDATE: PASS` (max rank-normalized R-hat < 1.05). On any failure the
 #' compile / run output is fed back to the model for repair, up to `max_attempts`
 #' times. After a PASS, one further turn requests the usage example
-#' (`example_<Class>.R` / `.py`). With no key it writes the prompt to `PROMPT.txt`.
+#' (`example_<Class>.R` / `.py`). With neither a key nor the CLI it stops with an
+#' error that says how to set up either.
 #'
 #' @section Billing & security:
 #' A key bills pay-per-token; it is read from the provider env var (e.g.
 #' `ANTHROPIC_API_KEY`), sent only to the provider over TLS, and never logged.
+#' Without a key, the `claude` CLI bills the account it is logged in with (e.g. a
+#' Claude subscription).
 #'
 #' @param model_description Model description (string or `.txt`/`.md` path). `NULL`
 #'   (default) -> asked interactively.
@@ -1570,14 +1599,16 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 #' @param backend `"R"`, `"Python"`, or `"both"`. `NULL` (the default) means
 #'   ask interactively, defaulting to `"both"`; non-interactively it resolves
 #'   straight to `"both"`.
-#' @param API_key Provider API key. `NULL` (default) -> provider env var, then
-#'   asked interactively, else offline prompt emit.
+#' @param API_key Provider API key. `NULL` (default) -> the provider env var /
+#'   [ai4bayescode_set_key()]. With no key, see `use_cli`.
 #' @param interactive If `TRUE` (default = [interactive()]), ask for missing
 #'   arguments and elicit priors in the console.
-#' @param use_cli If `TRUE`, drive generation through the local `claude` CLI
-#'   (`claude -p`) instead of the Messages API. Default `FALSE`; the CLI is used
-#'   only when requested. It has no ask_user round trip, so design questions take
-#'   the documented defaults, which the reply lists.
+#' @param use_cli `FALSE` (default): the provider's API when a key is set,
+#'   otherwise the local `claude` CLI (`claude -p`; usage counts against the
+#'   account it is logged in with, e.g. a Claude subscription); with neither, an
+#'   error. `TRUE` selects the CLI even when a key is set. The CLI has no ask_user
+#'   round trip, so on it unspecified priors are non-informative and the model is
+#'   not confirmed before coding; the reply lists the design decisions.
 #' @param max_attempts Max validate -> repair iterations before an honest failure
 #'   (default 5L). Lower it (e.g. 2L) to cap a costly run.
 #' @param priors `NULL` (default -> `"interactive"` when interactive, else
@@ -1663,6 +1694,23 @@ ai4bayescode_generate <- function(model_description = NULL,
             LLM <- ask("LLM model?", options = .choices, default = .choices[1])
         }
         llm <- .ai4b_resolve_llm(LLM %||% "claude-opus-4-8")
+    } else if (is.null(model_description) || !nzchar(model_description)) {
+        stop("`model_description` is required when interactive = FALSE.", call. = FALSE)
+    }
+
+    # ---- transport: chosen as soon as the model is known, so that a missing key /
+    # CLI stops here, before the remaining questions. No offline fallback. ----
+    if (!llm$provider %in% c("anthropic", "openai")) {
+        stop("LLM provider '", llm$provider, "' is not yet implemented. Anthropic (Claude) ",
+             "and OpenAI are implemented; see ai4bayescode_models(). The design is ",
+             "LLM-agnostic -- add a provider by implementing its request function.",
+             call. = FALSE)
+    }
+    if (is.null(API_key)) API_key <- .ai4b_provider_key(llm$provider)
+    use_cli_transport <- .ai4b_pick_transport(llm, API_key, use_cli, responder)
+
+    # ---- interactive-if-missing fill (continued) ----
+    if (interactive) {
         lv  <- .ai4b_model_effort_levels(llm$model)
         if (is.null(effort) && length(lv))         # ask effort ONLY if not provided
             effort <- ask("Thinking / effort level?", options = lv,
@@ -1680,8 +1728,6 @@ ai4bayescode_generate <- function(model_description = NULL,
             max_attempts <- ask("Max generate->validate attempts?",
                                 options = c("5", "10", "20"), default = "5")
     } else {
-        if (is.null(model_description) || !nzchar(model_description))
-            stop("`model_description` is required when interactive = FALSE.", call. = FALSE)
         if (is.null(backend)) backend <- "both"   # ONE .cpp usable from BOTH R and Python
         if (is.null(output_path)) output_path <- "./generated"
         if (is.null(classname)) classname <- .ai4b_derive_class_name(model_description)
@@ -1694,8 +1740,21 @@ ai4bayescode_generate <- function(model_description = NULL,
     if (length(max_attempts) != 1L || is.na(max_attempts) || max_attempts < 1L)
         max_attempts <- 5L
     backend <- match.arg(.ai4b_norm_backend(backend), c("R", "Python", "both"))
-    if (is.null(priors)) priors <- if (interactive) "interactive" else "noninformative"
-    if (is.null(confirm_model)) confirm_model <- isTRUE(interactive)
+    if (use_cli_transport) {
+        # The CLI has no ask_user round trip, so its prompt takes the non-interactive
+        # settings (the configuration the CLI transport is tested with).
+        if (identical(priors, "interactive") || isTRUE(confirm_model))
+            warning("The `claude` CLI transport has no ask_user round trip, so ",
+                    "priors = \"interactive\" and confirm_model = TRUE are not available ",
+                    "on it: unspecified priors are non-informative and the model is not ",
+                    "confirmed before coding. Set an API key for the interactive flow.",
+                    call. = FALSE)
+        if (is.null(priors) || identical(priors, "interactive")) priors <- "noninformative"
+        confirm_model <- FALSE
+    } else {
+        if (is.null(priors)) priors <- if (interactive) "interactive" else "noninformative"
+        if (is.null(confirm_model)) confirm_model <- isTRUE(interactive)
+    }
 
     # ---- effort: match the chosen model's valid levels; ask if no match ----
     lv <- .ai4b_model_effort_levels(llm$model)
@@ -1718,51 +1777,21 @@ ai4bayescode_generate <- function(model_description = NULL,
         }
     }
 
-    # ---- API key resolution ----
-    if (is.null(API_key)) API_key <- .ai4b_provider_key(llm$provider)
-    if (!nzchar(API_key) && interactive && is.null(responder)) {
-        API_key <- ask(sprintf(paste0("%s API key (Enter to skip -> writes offline PROMPT.txt; ",
-                                       "or set once via ai4bayescode_set_key(); input is echoed)"),
-                               llm$provider), default = "")
-    }
-    # CLI (claude -p) is OPT-IN only, via use_cli = TRUE. A blank key no longer
-    # silently routes to the local CLI -- it lands on the predictable offline
-    # PROMPT.txt path. Use ai4bayescode_set_key() or API_key = to generate online.
-    cli_available <- isTRUE(use_cli) && nzchar(Sys.which("claude"))
-    if (isTRUE(use_cli) && !nzchar(Sys.which("claude")))
-        warning("use_cli = TRUE but `claude` is not on the PATH; ",
-                "using the API key / offline path instead.", call. = FALSE)
-    online <- nzchar(API_key) || !is.null(responder) || cli_available
-
-    # ---- build prompt; online path inlines ONLY start.md (lazy load) ----
+    # ---- build prompt; it inlines ONLY start.md (lazy load) ----
     # start.md is the canonical entry point + phase-by-phase load schedule; it
     # EXPLICITLY says "Do NOT pre-load all of skills/*.md". The model reads each
     # other skill (codegen.md -> codegen_priors -> codegen_cpp -> runner ->
-    # validator) ON DEMAND via the read_file/grep tools, so the system prompt is
-    # ~6.5k tokens instead of ~150k. (Offline / no-tools falls back to inlining
-    # the full subset so a single-shot completion still has everything.)
+    # validator) ON DEMAND (read_file / grep on the API, the CLI's Read / Grep), so
+    # the system prompt is ~6.5k tokens instead of ~150k.
     prompt <- ai4bayescode_prompt(model_description, backend = backend,
                               output_path = output_path, classname = classname,
                               priors = priors, max_attempts = max_attempts,
-                              include_skills = online,
-                              skills = if (online) "start.md" else NULL,
+                              include_skills = TRUE, skills = "start.md",
                               confirm_model = confirm_model)
-
-    if (!online) return(.ai4b_offline_emit(prompt, output_path, verbose))
-
-    # ---- provider dispatch (LLM-agnostic: anthropic + openai implemented) ----
-    if (!llm$provider %in% c("anthropic", "openai")) {
-        stop("LLM provider '", llm$provider, "' is not yet implemented. Anthropic (Claude) ",
-             "and OpenAI are implemented; see ai4bayescode_models(). The design is ",
-             "LLM-agnostic -- add a provider by implementing its request function.",
-             call. = FALSE)
-    }
 
     # ---- transport `call`: function(messages) -> parsed (Anthropic-shaped) ----
     # `.responder` overrides the transport for BOTH providers (offline testing).
     # The CLI transport is Anthropic-only (Claude CLI); OpenAI uses the API only.
-    use_cli_transport <- is.null(responder) && cli_available &&
-                         identical(llm$provider, "anthropic")
     if (!is.null(responder)) {
         call <- responder
     } else if (use_cli_transport) {
@@ -1770,11 +1799,6 @@ ai4bayescode_generate <- function(model_description = NULL,
             .ai4b_claude_p_call(prompt$system, messages, llm$model, effort = effort,
                                 timeout = max(as.numeric(timeout), 1800))
     } else {
-        if (!requireNamespace("httr2", quietly = TRUE)) {
-            warning("'httr2' not installed; emitting the prompt offline instead.",
-                    call. = FALSE)
-            return(.ai4b_offline_emit(prompt, output_path, verbose))
-        }
         tools <- .ai4b_agent_tools()
         if (identical(llm$provider, "openai")) {
             call <- function(messages)
@@ -1789,7 +1813,11 @@ ai4bayescode_generate <- function(model_description = NULL,
     validate_fn <- dots$.validate %||% .ai4b_validate
 
     if (verbose) {
-        bill <- if (use_cli_transport) "via the local `claude` CLI"
+        bill <- if (use_cli_transport)
+            paste0("via the local `claude` CLI",
+                   if (!isTRUE(use_cli)) ", since no API key is set",
+                   " (usage counts against the account `claude` is logged in with, ",
+                   "e.g. your Claude subscription)")
         else if (identical(llm$provider, "openai")) "billed pay-per-token (OpenAI API key)"
         else if (grepl("^sk-ant-oat", API_key))
             "via your Claude subscription (OAuth token; no per-token charge)"

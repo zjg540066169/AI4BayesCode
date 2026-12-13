@@ -26,8 +26,9 @@ def _fake_claude(tmp_path, monkeypatch):
 
 def test_claude_p_call_raises_on_nonzero_exit(tmp_path, monkeypatch):
     _fake_claude(tmp_path, monkeypatch)
-    with pytest.raises(RuntimeError, match="status 1: Failed to authenticate"):
+    with pytest.raises(RuntimeError, match="status 1: Failed to authenticate") as ei:
         gen._claude_p_call("system", [{"role": "user", "content": "hi"}], "claude-opus-4-7")
+    assert "run `claude` and then /login" in str(ei.value)
 
 
 def test_generate_stops_at_the_first_failed_cli_call(tmp_path, monkeypatch):

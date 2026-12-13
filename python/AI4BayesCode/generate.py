@@ -9,9 +9,9 @@ resolves through models() to a (provider, model id); Claude/Anthropic is the
 implemented illustration, others are an extension point. `effort` is a separate
 knob (default "high"; low -> low-quality samplers). Interactive-if-missing: any
 None/empty argument is asked in the console; PRIORS are elicited interactively by
-the model via an `ask_user` tool. The online API path uses the ``anthropic``
-SDK (a core dependency, installed automatically); with no key the prompt
-is written to ``output_path/PROMPT.txt``.
+the model via an `ask_user` tool. The API path uses the ``anthropic``
+SDK (a core dependency, installed automatically); with no key, Claude models
+run through the local ``claude`` CLI, and with neither generate() raises.
 
 Validation is MANDATORY and runs a validate -> repair-to-convergence loop: each
 generation attempt is compiled (``AI4BayesCode.source``) and its emitted Python
@@ -263,25 +263,8 @@ def prompt(model_description: str, *, backend: str = "both", output_path: str = 
 
 
 # ---------------------------------------------------------------------------
-# Offline emit + code extraction
+# Code extraction
 # ---------------------------------------------------------------------------
-def _offline_emit(p: dict, output_path: str, verbose: bool) -> dict:
-    out = Path(output_path); out.mkdir(parents=True, exist_ok=True)
-    pf = out / "PROMPT.txt"
-    pf.write_text("===== SYSTEM =====\n" + p["system"] + "\n\n===== USER =====\n" + p["user"], encoding="utf-8")
-    rf = out / "README_generate.txt"
-    rf.write_text(
-        "No API key was available, so generate() emitted the prompt.\n"
-        "  (A) Claude Code: \"Read AI4BayesCode/start.md first, then <model description>.\"\n"
-        "  (B) Online: set a key once with AI4BayesCode.set_key(\"sk-ant-...\", \"anthropic\")\n"
-        "      (or pass API_key= / LLM=), then re-run AI4BayesCode.generate(...).\n"
-        "      (The Messages API path uses the 'anthropic' SDK, a core dependency.)\n"
-        f"Target class: {p['classname']}   backend: {p['backend']}\n", encoding="utf-8")
-    if verbose:
-        print(f"No API key -- wrote prompt to:\n  {pf}\n  {rf}")
-    return {"prompt_path": str(pf), "readme_path": str(rf), "prompt": p, "called_api": False}
-
-
 def _extract_code(text: str) -> list[dict]:
     out = []
     for m in re.finditer(r"```[A-Za-z]*\n(.*?)```", text, re.DOTALL):
@@ -1261,7 +1244,8 @@ def _claude_p_call(system, msgs, model, effort=None, timeout=None):
     """`claude -p` CLI transport: render system + conversation as a single prompt,
     shell out to the `claude` CLI, wrap stdout as a parsed Messages-shaped response.
 
-    Used when the caller forces it via ``use_cli=True``. The session gets the
+    Used when no API key is set, or when the caller forces it via ``use_cli=True``
+    (see :func:`_pick_transport`). The session gets the
     built-in Read / Grep / Glob tools over the installed package (the CLI
     counterpart of the API transport's read_file / grep / glob) and no tool that
     writes files or runs commands; ``--safe-mode`` keeps the user's CLAUDE.md,
@@ -1300,9 +1284,59 @@ def _claude_p_call(system, msgs, model, effort=None, timeout=None):
         # A failed CLI call (e.g. an expired login) is not a model reply: raise
         # with its message instead of re-asking for code.
         raise RuntimeError(f"`claude -p` exited with status {proc.returncode}: "
-                           f"{msg[:2000] or '(no output)'}")
+                           f"{msg[:2000] or '(no output)'}{_CLI_LOGIN_HINT}")
     return {"stop_reason": "end_turn",
             "content": [{"type": "text", "text": (proc.stdout or "") + (proc.stderr or "")}]}
+
+
+_CLI_LOGIN_HINT = ("\nIf `claude` is not logged in, run `claude` and then /login, or set "
+                   "an API key to use the API instead.")
+
+
+def _no_transport_msg(llm) -> str:
+    if llm["provider"] == "openai":
+        return (f"No OpenAI API key is set for {llm['model']}. Set one with "
+                "AI4BayesCode.set_key(\"sk-...\", \"openai\") or the OPENAI_API_KEY "
+                "environment variable (or pass API_key=). The `claude` CLI runs Claude "
+                "models only.")
+    return ("No Anthropic API key is set and the `claude` CLI is not on the PATH. "
+            "Either set a key with AI4BayesCode.set_key(\"sk-ant-...\", \"anthropic\") "
+            "or the ANTHROPIC_API_KEY environment variable (or pass API_key=), or "
+            "install Claude Code and log in (run `claude`, then /login); with no key "
+            "set, generate() then uses the CLI.")
+
+
+def _pick_transport(llm, API_key, use_cli, responder) -> bool:
+    """Choose the transport: ``True`` -> the local `claude` CLI, ``False`` -> the
+    provider's API (or the injected ``responder``).
+
+    A key selects the API. With no key, Claude models run through the CLI if it is
+    on the PATH; otherwise this raises (there is no offline fallback).
+    ``use_cli=True`` selects the CLI even when a key is set.
+    """
+    if responder is not None:
+        return False
+    have_claude = shutil.which("claude") is not None
+    if use_cli:
+        if llm["provider"] != "anthropic":
+            raise ValueError(f"use_cli=True runs Claude models only; {llm['model']} is "
+                             f"a {llm['provider']} model.")
+        if not have_claude:
+            raise RuntimeError("use_cli=True but the `claude` CLI is not on the PATH. "
+                               "Install Claude Code and log in (run `claude`, then "
+                               "/login), or set an API key and drop use_cli=True.")
+        return True
+    if API_key:
+        if llm["provider"] == "anthropic":
+            try:
+                import anthropic  # noqa: F401
+            except ImportError as e:
+                raise ImportError("The Anthropic API transport needs the 'anthropic' "
+                                  "package: pip install anthropic") from e
+        return False
+    if llm["provider"] == "anthropic" and have_claude:
+        return True
+    raise RuntimeError(_no_transport_msg(llm))
 
 def _anthropic_turn(system, msgs, *, call, ask, verbose=False, max_subturns=30):
     """One agentic turn: drive the ask_user sub-loop from ``msgs`` until the model
@@ -1398,13 +1432,10 @@ class GenerateResult(dict):
 
     def __repr__(self):
         files = self.get("files") or []
-        if self.get("called_api") is False and "prompt_path" in self:   # offline emit
-            head = f"offline -- prompt written to {self.get('prompt_path')}"
-        else:
-            val = self.get("validation") or {}
-            head = ("validated" if self.get("validated")
-                    else f"NOT validated (stage={val.get('stage')})")
-            head += f", attempts={self.get('attempts')}"
+        val = self.get("validation") or {}
+        head = ("validated" if self.get("validated")
+                else f"NOT validated (stage={val.get('stage')})")
+        head += f", attempts={self.get('attempts')}"
         lines = [f"<AI4BayesCode.generate: {head}; {len(files)} file(s)>"]
         lines += [f"    {f}" for f in files]
         lines.append("    (transcript / prompt / code omitted here -- read "
@@ -1429,8 +1460,13 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     """Console-interactive, LLM-agnostic NL -> validated sampler code.
 
     Missing (None/empty) arguments are asked in the console when interactive;
-    PRIORS are elicited interactively by the model via an ask_user tool. With a
-    provider key it drives the LLM (Claude today); with none it writes PROMPT.txt.
+    PRIORS are elicited interactively by the model via an ask_user tool.
+    Transport: with a provider key, the provider's API; with no key, Claude models
+    run through the local ``claude`` CLI (``claude -p``; usage counts against the
+    account the CLI is logged in with, e.g. a Claude subscription); with neither,
+    an error. ``use_cli=True`` selects the CLI even when a key is set. The CLI has
+    no ask_user round trip, so on it unspecified priors are non-informative and the
+    model is not confirmed before coding; the reply lists the design decisions.
     ``confirm_model`` (``None`` -> follows ``interactive``): when ``True`` the model
     must state its understanding (likelihood, parameters, priors) via ``ask_user``
     and get your approval BEFORE it writes any code; ``False`` goes straight to code.
@@ -1454,14 +1490,8 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     ``function(cpp_path, runner_path, classname, verbose)`` returning
     ``{ok, stage, detail}``) exercise the loop offline.
 
-    Returns a dict in one of two shapes; ``called_api`` says which.
-
-    ``called_api=True`` (a model was called): ``{cpp_path, files, prompt,
-    called_api, transcript, validated, attempts, validation}``.
-
-    ``called_api=False`` (no API key, so the prompt was written out instead of
-    generating): ``{prompt_path, readme_path, prompt, called_api}``. There is no
-    ``cpp_path`` in this case -- nothing was generated.
+    Returns a dict ``{cpp_path, files, prompt, called_api, transcript, validated,
+    attempts, validation}``; ``called_api`` is always ``True``.
     """
     if interactive is None:
         # Match R's interactive(): ask questions in a REPL. sys.stdin.isatty() is
@@ -1495,6 +1525,21 @@ def generate(model_description: str | None = None, *, classname: str | None = No
             _choices = [m["name"] for m in (_m or models())]
             LLM = ask("LLM model?", options=_choices, default=_choices[0])
         llm = _resolve_llm(LLM)
+    elif not model_description:
+        raise ValueError("model_description is required when interactive=False")
+
+    # Transport, chosen as soon as the model is known so that a missing key / CLI
+    # stops here, before the remaining questions. There is no offline fallback.
+    if llm["provider"] not in ("anthropic", "openai"):
+        raise NotImplementedError(
+            f"LLM provider '{llm['provider']}' is not yet implemented. Anthropic (Claude) "
+            "and OpenAI are implemented; see AI4BayesCode.models(). The design is "
+            "LLM-agnostic -- add a provider by implementing its request function.")
+    if API_key is None:
+        API_key = _provider_key(llm["provider"])
+    use_cli_transport = _pick_transport(llm, API_key, use_cli, _responder)
+
+    if interactive:
         lv = _model_effort_levels(llm["model"])
         if effort is None and lv:             # ask effort ONLY if not provided
             dflt = "high" if "high" in lv else lv[-1]
@@ -1510,8 +1555,6 @@ def generate(model_description: str | None = None, *, classname: str | None = No
             max_attempts = ask("Max generate->validate attempts?",
                                options=["5", "10", "20"], default="5")
     else:
-        if not model_description:
-            raise ValueError("model_description is required when interactive=False")
         backend = backend or "both"   # default: ONE .cpp usable from BOTH R and Python
         output_path = output_path or "./generated"
         classname = classname or _derive_class_name(model_description)
@@ -1519,10 +1562,23 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     backend = {"r": "R", "python": "Python", "both": "both"}.get(str(backend).strip().lower(), backend)
     if backend not in ("R", "Python", "both"):
         raise ValueError("backend must be 'R', 'Python', or 'both'")
-    if priors is None:
-        priors = "interactive" if interactive else "noninformative"
-    if confirm_model is None:
-        confirm_model = bool(interactive)
+    if use_cli_transport:
+        # The CLI has no ask_user round trip, so its prompt takes the non-interactive
+        # settings (the configuration the CLI transport is tested with).
+        if priors == "interactive" or confirm_model:
+            warnings.warn(
+                "The `claude` CLI transport has no ask_user round trip, so "
+                "priors='interactive' and confirm_model=True are not available on it: "
+                "unspecified priors are non-informative and the model is not confirmed "
+                "before coding. Set an API key for the interactive flow.", stacklevel=2)
+        if priors is None or priors == "interactive":
+            priors = "noninformative"
+        confirm_model = False
+    else:
+        if priors is None:
+            priors = "interactive" if interactive else "noninformative"
+        if confirm_model is None:
+            confirm_model = bool(interactive)
 
     # effort: match the chosen model's valid levels; ask if no match.
     lv = _model_effort_levels(llm["model"])
@@ -1542,45 +1598,17 @@ def generate(model_description: str | None = None, *, classname: str | None = No
         else:                                  # not provided -> default to the model's 'high'
             effort = "high" if "high" in lv else lv[-1]
 
-    if API_key is None:
-        API_key = _provider_key(llm["provider"])
-    if not API_key and interactive and _responder is None:
-        API_key = ask(f"{llm['provider']} API key (Enter to skip -> writes offline PROMPT.txt; "
-                      f"or set once via AI4BayesCode.set_key(); input is echoed)", default="")
-    # The CLI (claude -p) is OPT-IN only, via use_cli=True. A blank key no longer
-    # silently routes to the local CLI -- it lands on the predictable offline
-    # PROMPT.txt path. Use set_key() or API_key= to generate online.
-    import warnings
-    cli_available = bool(use_cli) and shutil.which("claude") is not None
-    if use_cli and shutil.which("claude") is None:
-        warnings.warn("use_cli=True but `claude` is not on the PATH; "
-                      "using the API key / offline path instead.", stacklevel=2)
-    online = bool(API_key) or _responder is not None or cli_available
-
-    # Online path inlines ONLY start.md (lazy load): start.md is the entry point +
+    # The prompt inlines ONLY start.md (lazy load): start.md is the entry point +
     # phase-by-phase load schedule and EXPLICITLY says "Do NOT pre-load all skills".
-    # The model reads each other skill on demand via the read_file/grep tools, so the
-    # system prompt is ~6.5k tokens instead of ~150k. Offline falls back to the full set.
+    # The model reads each other skill on demand (read_file / grep on the API, the
+    # CLI's Read / Grep), so the system prompt is ~6.5k tokens instead of ~150k.
     p = prompt(model_description, backend=backend, output_path=output_path,
-               classname=classname, priors=priors, include_skills=online,
-               skills=["start.md"] if online else None,
-               confirm_model=confirm_model)
-
-    if not online:
-        return GenerateResult(_offline_emit(p, output_path, verbose))
-
-    # provider dispatch (LLM-agnostic: anthropic + openai implemented)
-    if llm["provider"] not in ("anthropic", "openai"):
-        raise NotImplementedError(
-            f"LLM provider '{llm['provider']}' is not yet implemented. Anthropic (Claude) "
-            "and OpenAI are implemented; see AI4BayesCode.models(). The design is "
-            "LLM-agnostic -- add a provider by implementing its request function.")
+               classname=classname, priors=priors, include_skills=True,
+               skills=["start.md"], confirm_model=confirm_model)
 
     # transport `call`: function(messages) -> parsed response.
     # `_responder` overrides the transport for BOTH providers (offline testing).
     # The CLI transport is Anthropic-only (Claude CLI); OpenAI uses the API only.
-    use_cli_transport = (_responder is None and cli_available
-                         and llm["provider"] == "anthropic")
     if _responder is not None:
         call = _responder
     elif use_cli_transport:
@@ -1592,20 +1620,15 @@ def generate(model_description: str | None = None, *, classname: str | None = No
         call = lambda messages: _openai_request(  # noqa: E731
             p["system"], messages, llm["model"], effort, tools, API_key, max_tokens, timeout)
     else:
-        try:
-            import anthropic  # noqa: F401
-        except ImportError:
-            if verbose:
-                print("'anthropic' SDK not importable (pip install anthropic); "
-                      "emitting prompt offline instead.")
-            return GenerateResult(_offline_emit(p, output_path, verbose))
         tools = _agent_tools()
         call = lambda messages: _anthropic_request(  # noqa: E731
             p["system"], messages, llm["model"], effort, tools, API_key, max_tokens, timeout)
     validate_fn = _validate or _DEFAULT_VALIDATE
 
     if verbose:
-        bill = ("via the local `claude` CLI" if use_cli_transport else
+        bill = (("via the local `claude` CLI" + ("" if use_cli else ", since no API key is set")
+                 + " (usage counts against the account `claude` is logged in with, e.g. "
+                 "your Claude subscription)") if use_cli_transport else
                 "billed pay-per-token (OpenAI API key)" if llm["provider"] == "openai" else
                 "via your Claude subscription (OAuth token; no per-token charge)"
                 if API_key.startswith("sk-ant-oat") else "billed pay-per-token (API key)")

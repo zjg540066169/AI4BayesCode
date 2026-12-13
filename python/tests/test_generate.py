@@ -270,18 +270,17 @@ def test_default_llm_is_bare_model_id():
 
 
 # ---------------------------------------------------------------------------
-# generate() — offline emit (no key, no CLI)
+# generate() — no key and no `claude` CLI -> error (there is no offline fallback)
 # ---------------------------------------------------------------------------
-def test_generate_offline_writes_prompt_txt(tmp_path, monkeypatch):
-    # The offline branch fires only when there is no key AND no `claude` CLI on the
-    # PATH. Blank PATH so a real CLI on this machine cannot be discovered.
+def test_generate_without_key_or_cli_errors(tmp_path, monkeypatch):
+    # Blank PATH so a real CLI on this machine cannot be discovered.
     monkeypatch.setenv("PATH", "")
     td = tmp_path / "off"
-    res = gen.generate("Gaussian location-scale.", classname="GLS",
-                       output_path=str(td), backend="Python", interactive=False,
-                       API_key="", verbose=False)
-    assert res["called_api"] is False
-    assert (td / "PROMPT.txt").is_file()
+    with pytest.raises(RuntimeError, match="No Anthropic API key is set and the `claude` CLI"):
+        gen.generate("Gaussian location-scale.", classname="GLS",
+                     output_path=str(td), backend="Python", interactive=False,
+                     API_key="", verbose=False)
+    assert not td.exists()                        # nothing was written
 
 
 # ---------------------------------------------------------------------------
@@ -888,39 +887,114 @@ def test_key_status_returns_presence_dict_and_masks(monkeypatch, capsys):
 
 
 # ---------------------------------------------------------------------------
-# CLI auto-fallback is now OPT-IN: a blank key with use_cli=False -> offline path
-# (even if a real `claude` happens to be on PATH).
+# Transport: a key -> the API; no key -> the `claude` CLI; neither -> error.
+# Every test fakes both transports, so no real CLI or API is reached.
 # ---------------------------------------------------------------------------
-def test_blank_key_no_cli_lands_offline(tmp_path, monkeypatch):
-    # No key env vars, use_cli defaults to False -> must hit the offline PROMPT.txt
-    # path and NOT shell out to any `claude` CLI that may be installed locally.
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    # guard: if generate() ever tried the CLI transport, this would blow up.
-    monkeypatch.setattr(gen, "_claude_p_call",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            AssertionError("CLI must not be used when use_cli=False")))
-    td = tmp_path / "offline_optin"
-    res = gen.generate("Linear regression.", classname="LR", API_key="",
-                       output_path=str(td), backend="Python", interactive=False,
-                       verbose=False)
-    assert res["called_api"] is False
-    assert (td / "PROMPT.txt").is_file()
+_FAIL = {"ok": False, "stage": "compile", "detail": "x"}
 
 
-def test_use_cli_true_without_claude_warns_and_falls_back(tmp_path, monkeypatch):
-    # use_cli=True but no `claude` on PATH -> warn, then offline path (blank key).
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+def _no_keys(monkeypatch):
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _code_reply(out):
+    return {"stop_reason": "end_turn", "content": [{"type": "text", "text":
+            "```cpp\n// path: %s/X.cpp\nint x;\n```" % out}]}
+
+
+def _fake_transports(monkeypatch, out, *, cli_ok, api_ok):
+    """Record the first user message each transport receives; fail on a forbidden one."""
+    seen = {"cli": [], "api": []}
+
+    def cli(system, msgs, model, effort=None, timeout=None):
+        assert cli_ok, "the `claude` CLI must not be used here"
+        seen["cli"].append(msgs[0]["content"])
+        return _code_reply(out)
+
+    def api(system, msgs, *rest):
+        assert api_ok, "the API must not be used here"
+        seen["api"].append(msgs[0]["content"])
+        return _code_reply(out)
+
+    monkeypatch.setattr(gen, "_claude_p_call", cli)
+    monkeypatch.setattr(gen, "_anthropic_request", api)
+    monkeypatch.setattr(gen.shutil, "which", lambda name: "/usr/bin/claude")
+    return seen
+
+
+def test_no_key_uses_the_claude_cli(tmp_path, monkeypatch, capsys):
+    _no_keys(monkeypatch)
+    out = tmp_path / "out"
+    seen = _fake_transports(monkeypatch, out, cli_ok=True, api_ok=False)
+    gen.generate("y ~ Normal(mu, 1); mu ~ Normal(0, 1)", classname="X",
+                 LLM="claude-opus-4-7", backend="Python", output_path=str(out),
+                 interactive=False, max_attempts=1, _validate=lambda *a, **k: _FAIL)
+    assert len(seen["cli"]) == 1
+    assert "since no API key is set" in capsys.readouterr().out
+
+
+def test_key_set_uses_the_api_even_with_claude_on_path(tmp_path, monkeypatch):
+    _no_keys(monkeypatch)
+    out = tmp_path / "out"
+    seen = _fake_transports(monkeypatch, out, cli_ok=False, api_ok=True)
+    gen.generate("y ~ Normal(mu, 1); mu ~ Normal(0, 1)", classname="X",
+                 LLM="claude-opus-4-7", backend="Python", output_path=str(out),
+                 API_key="sk-ant-api03-test", interactive=False, verbose=False,
+                 verify_stream=False, max_attempts=1, _validate=lambda *a, **k: _FAIL)
+    assert len(seen["api"]) == 1
+
+
+def test_use_cli_true_without_claude_errors(tmp_path, monkeypatch):
+    _no_keys(monkeypatch)
     monkeypatch.setattr(gen.shutil, "which", lambda _name: None)
-    td = tmp_path / "cli_warn"
-    with pytest.warns(UserWarning, match="not on the PATH"):
-        res = gen.generate("Linear regression.", classname="LR", API_key="",
-                           output_path=str(td), backend="Python", interactive=False,
-                           use_cli=True, verbose=False)
-    assert res["called_api"] is False
-    assert (td / "PROMPT.txt").is_file()
+    td = tmp_path / "cli_missing"
+    with pytest.raises(RuntimeError, match="use_cli=True but the `claude` CLI is not"):
+        gen.generate("Linear regression.", classname="LR", API_key="sk-ant-api03-test",
+                     output_path=str(td), backend="Python", interactive=False,
+                     use_cli=True, verbose=False)
+    assert not td.exists()
+
+
+def test_openai_model_without_key_errors_even_with_claude(tmp_path, monkeypatch):
+    _no_keys(monkeypatch)
+    _fake_transports(monkeypatch, tmp_path / "out", cli_ok=False, api_ok=False)
+    with pytest.raises(RuntimeError, match="No OpenAI API key is set"):
+        gen.generate("Linear regression.", classname="LR", LLM="gpt-5.5",
+                     output_path=str(tmp_path / "out"), backend="Python",
+                     interactive=False, verbose=False)
+
+
+def test_interactive_cli_run_asks_no_key_and_sends_the_noninteractive_prompt(
+        tmp_path, monkeypatch):
+    # The CLI has no ask_user round trip: an interactive session must not ask for a
+    # key, and the prompt must not request prior elicitation or a model confirmation.
+    _no_keys(monkeypatch)
+    out = tmp_path / "out"
+    seen = _fake_transports(monkeypatch, out, cli_ok=True, api_ok=False)
+    asked = []
+    gen.generate("y ~ Normal(mu, 1); mu ~ Normal(0, 1)", classname="X",
+                 LLM="claude-opus-4-7", effort="high", backend="Python",
+                 output_path=str(out), max_attempts=1, interactive=True, verbose=False,
+                 _ask=lambda *a, **k: asked.append(a) or "",
+                 _validate=lambda *a, **k: _FAIL)
+    assert asked == []
+    (user,) = seen["cli"]
+    assert "Non-interactive: SKIP the model-confirmation pause" in user
+    assert "Apply them SILENTLY" in user and "ELICIT" not in user
+
+
+def test_cli_transport_warns_when_interactive_priors_are_requested(tmp_path, monkeypatch):
+    _no_keys(monkeypatch)
+    out = tmp_path / "out"
+    seen = _fake_transports(monkeypatch, out, cli_ok=True, api_ok=False)
+    with pytest.warns(UserWarning, match="no ask_user round trip"):
+        gen.generate("y ~ Normal(mu, 1); mu ~ Normal(0, 1)", classname="X",
+                     LLM="claude-opus-4-7", backend="Python", output_path=str(out),
+                     priors="interactive", confirm_model=True, interactive=False,
+                     verbose=False, max_attempts=1, _validate=lambda *a, **k: _FAIL)
+    (user,) = seen["cli"]
+    assert "ELICIT" not in user and "Non-interactive: SKIP" in user
 
 
 
