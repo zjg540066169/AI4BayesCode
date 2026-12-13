@@ -1,3 +1,78 @@
+# AI4BayesCode 1.1.7
+
+* `generate()` / `ai4bayescode_generate()` transport: with a provider
+  API key, the call uses the provider's API; without a key, Claude
+  models run through the local `claude` CLI (usage counts against the
+  logged-in account); without either, the call stops with an error
+  listing both options. `use_cli = TRUE` selects the CLI even when a
+  key is set.
+* On the CLI path, the session has read-only access to the installed
+  package docs and runs with `--safe-mode`. The effort setting is
+  passed through; a call stops after 30 minutes. A failed call
+  includes instructions for logging in.
+* On the CLI, priors not given default to non-informative, the model
+  is not confirmed before coding, and the reply lists the design
+  decisions. Requesting interactive priors or confirmation on the CLI
+  produces a warning.
+* `interactive = FALSE`: an `ask_user` call is answered with the
+  documented default, and the reply lists the decision. Before, Python
+  raised `EOFError` without a terminal and R failed in `menu()`.
+* Removed the offline `PROMPT.txt` output and the interactive
+  API-key prompt.
+
+# AI4BayesCode 1.1.6
+
+* Validation of generated code runs in the language of the chosen
+  backend; the Python backend no longer requires R. The compile check
+  (validator check #12) is never skipped.
+* Python runner: compatible with arviz >= 1.0. Both runners print the
+  Pareto-k range. The generator's guide gives the Python form of the
+  pointwise log-likelihood for LOO.
+* Generated code takes prior hyperparameters as constructor arguments
+  with literal defaults. The Python `doc` module removes comments in
+  a constructor signature before parsing.
+* `generate()` (R and Python): a failed `claude -p` call stops with
+  the CLI's error message instead of retrying.
+
+# AI4BayesCode 1.1.5
+
+* `ai4bayescode_diagnose()` (R) and `diagnose()` (Python) accept a
+  model, one chain's history, a run from `run_chains`, or a list of
+  histories. With several chains, R-hat is computed across chains.
+* Keys with different numbers of draws produce an error (R recycled
+  the shorter key). A 3-D key works with `n_burn`. A one-column key
+  keeps its name. Keys with no columns are skipped; a history with
+  no usable key produces a clear error.
+* Label switching is checked only on the keys named in
+  `exchangeable`. `order_components` accepts a list of keys in both
+  `diagnose` and `rhat_summary`.
+* Diagnostic plot: R-hat and bulk ESS in each panel title, ACF as
+  bars, one colour per chain, no legend, at most `max_plot` (12)
+  parameters or those named in `pars`.
+* Codex: the skill is invoked as `$Ai4bayescode`.
+
+# AI4BayesCode 1.1.4
+
+* New contract for generated model classes
+  (`skills/stateful_interface.md`): constructor arguments,
+  `get_current(TRUE)`, `set_current` (one warning for an ignored
+  key), `predict_at` keys as in the constructor, `readapt_NUTS` only
+  when a child block supports `readapt`. The generator, validator,
+  and all 43 examples follow it.
+* After generation, the reply includes the validation results table.
+  `ai4bayescode_doc()` joins adjacent string literals. Package
+  descriptions say "Bayesian sampler" instead of "MCMC sampler".
+* `joint_nuts_block::set_current` preserves the unconstrained
+  coordinates of a slot whose value did not change, so a frozen slot
+  keeps its value exactly.
+* BART: fixed the empty-leaf draw in `heterdrawnodemu`. `set_tree`
+  of `bart_model`, `genbart_model`, and `softbart_model` rejects a
+  malformed snapshot instead of crashing.
+* Updated examples: `GBartHeteroscedastic` has `set_phi`;
+  `HSGPRegression` samples `Intercept_c = Intercept + mean(f)`;
+  `ARDLasso` uses `psi2_j ~ Gamma(1/2, rate 1/2)` instead of the
+  Jeffreys prior.
+
 # AI4BayesCode 1.1.3
 
 ## The models of a run
