@@ -263,9 +263,20 @@ ai4bayescode_source <- function(code,
     # Rcpp::sourceCpp() by name, so the error of a failed build reports the
     # call `Rcpp::sourceCpp(build_file, ...)`, not the deparsed function.
     fp_dir <- paste0("ai4b-", .ai4b_build_fingerprint(cppflags, libs, align_hdr))
+    # Rcpp::sourceCpp() unloads the DLL of the previous build of a file when
+    # it builds the file again (new text of the file or of its local headers,
+    # or rebuild = TRUE); an object created from that DLL then crashes R when
+    # it is finalized, at the latest when R exits. Each text of the file and
+    # its local headers is therefore built in its own subfolder of fp_dir,
+    # and each forced rebuild in a new one, so no DLL is unloaded.
+    src_dir <- .ai4b_source_key(build_file)
+    if (isTRUE(rebuild)) {
+        .ai4b_rebuild_seq$n <- .ai4b_rebuild_seq$n + 1L
+        src_dir <- paste0(src_dir, "-r", .ai4b_rebuild_seq$n)
+    }
     source_cpp <- function(..., cacheDir = getOption("rcpp.cache.dir", tempdir()))
         Rcpp::sourceCpp(build_file, rebuild = rebuild, verbose = verbose, env = env,
-                        cacheDir = file.path(cacheDir, fp_dir), ...)
+                        cacheDir = file.path(cacheDir, fp_dir, src_dir), ...)
     # On Windows Rcpp normalizes "<file's folder>/../inst/include" whether or not
     # it exists, which warns "The system cannot find the path specified" on
     # every call for a file outside a package source tree. That one is noise.
@@ -298,6 +309,10 @@ ai4bayescode_source <- function(code,
 #' @noRd
 .ai4b_block_fp_cache <- new.env(parent = emptyenv())
 
+# Number of forced rebuilds in this session; each builds in a new cache
+# subfolder (see ai4bayescode_source()).
+.ai4b_rebuild_seq <- local({ e <- new.env(parent = emptyenv()); e$n <- 0L; e })
+
 # ---------------------------------------------------------------------------
 # Internal: the first 12 hex digits of an MD5 over the compiler flags, the
 # linker flags, the MD5 of the force-included header and the AI4BayesCode
@@ -315,6 +330,37 @@ ai4bayescode_source <- function(code,
                  "\x1e", version),
                f, useBytes = TRUE)
     substr(unname(tools::md5sum(f)), 1L, 12L)
+}
+
+# ---------------------------------------------------------------------------
+# Internal: the first 12 hex digits of an MD5 over the text of `file`, of the
+# local headers it includes (#include "..."), recursively, and of the .cpp
+# file next to each such header, which Rcpp::sourceCpp() compiles with it.
+# ai4bayescode_source() names the cache subfolder of a build after it.
+# ---------------------------------------------------------------------------
+#' @keywords internal
+#' @noRd
+.ai4b_source_key <- function(file) {
+    todo <- normalizePath(file, winslash = "/", mustWork = FALSE)
+    seen <- character()
+    while (length(todo)) {
+        f <- todo[[1L]]
+        todo <- todo[-1L]
+        if (f %in% seen || !file.exists(f)) next
+        seen <- c(seen, f)
+        txt <- tryCatch(readLines(f, warn = FALSE), error = function(e) character())
+        inc <- regmatches(txt, regexpr("^[[:space:]]*#[[:space:]]*include[[:space:]]*\"[^\"]+\"",
+                                       txt, useBytes = TRUE))
+        if (!length(inc)) next
+        hdr <- normalizePath(file.path(dirname(f),
+                                       sub("^[^\"]*\"([^\"]+)\".*$", "\\1", inc, useBytes = TRUE)),
+                             winslash = "/", mustWork = FALSE)
+        todo <- c(todo, hdr, sub("\\.[^./]+$", ".cpp", hdr))
+    }
+    k <- tempfile("ai4b_src_")
+    on.exit(unlink(k), add = TRUE)
+    writeLines(unname(tools::md5sum(seen)), k)
+    substr(unname(tools::md5sum(k)), 1L, 12L)
 }
 
 # ---------------------------------------------------------------------------

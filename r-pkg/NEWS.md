@@ -28,6 +28,11 @@
   deprecated, are removed. The wall time of each chain is in
   the run result (`run$wall` in R; the `"wall"` entry of each
   chain in Python).
+* `ai4bayescode_source()` (and `ai4bayescode_example()`)
+  now places each build of a file in a separate cache
+  subfolder, so no previous build's DLL is unloaded by a
+  rebuild. Previously, objects from an unloaded DLL
+  crashed R on finalization.
 
 # AI4BayesCode 1.1.6
 
