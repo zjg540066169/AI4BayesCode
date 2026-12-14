@@ -74,6 +74,9 @@
   is registered before the file is written, and a reply file
   that was read but not unpacked is deleted at the next call
   or when the run is closed.
+* Minimum R version raised from 4.0 to 4.1. The current
+  CRAN releases of httr2 and ggplot2 (both in Imports)
+  declare R (>= 4.1). No code changes.
 
 # AI4BayesCode 1.1.6
 

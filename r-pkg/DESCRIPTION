@@ -20,7 +20,7 @@ Description: Header-only C++ library for stateful, modular Bayesian samplers
 License: GPL (>= 3)
 URL: https://github.com/zjg540066169/AI4BayesCode
 BugReports: https://github.com/zjg540066169/AI4BayesCode/issues
-Depends: R (>= 4.0)
+Depends: R (>= 4.1)
 Imports:
     Rcpp (>= 1.0.10),
     RcppArmadillo,
