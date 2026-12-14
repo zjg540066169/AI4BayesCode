@@ -124,7 +124,20 @@
 #' @keywords internal
 #' @noRd
 .ai4b_build_user <- function(description, backend, output_path, classname,
-                             priors, max_attempts, confirm_model = FALSE) {
+                             priors, max_attempts, confirm_model = FALSE,
+                             classname_fixed = FALSE) {
+    # A class name set by the user is used as is; a derived one may be replaced.
+    class_line <- if (isTRUE(classname_fixed)) sprintf(paste0(
+"  - Class name:      %s (set by the user; valid C++ identifier). Use EXACTLY this\n",
+"    name -- do NOT rename it -- in the class declaration, the module(s)\n",
+"    (RCPP_MODULE / PYBIND11_MODULE), and the `// path:` file names.\n"),
+        classname)
+    else sprintf(paste0(
+"  - Class name:      %s (valid C++ identifier). Use this name; but if it is generic\n",
+"    (e.g. GeneratedModel) or does not describe the model, REPLACE it with a short,\n",
+"    descriptive PascalCase name (e.g. BayesianLinearRegression, PoissonGLMM). Use the\n",
+"    SAME name in the class declaration, the RCPP_MODULE, and the `// path:` file names.\n"),
+        classname)
     confirm_block <- if (isTRUE(confirm_model)) paste0(
 "  - Interactive: DO run start.md's pre-generation MODEL CONFIRMATION (codegen.md \u00a73)\n",
 "    before writing any code -- but do NOT render a DAG (the user does not want one);\n",
@@ -154,12 +167,7 @@
 "ALREADY DECIDED (runtime/harness config -- do NOT re-ask these):\n",
 sprintf("  - Runtime backend: %s\n", backend),
 sprintf("  - Output folder:   %s/\n", output_path),
-sprintf(paste0(
-"  - Class name:      %s (valid C++ identifier). Use this name; but if it is generic\n",
-"    (e.g. GeneratedModel) or does not describe the model, REPLACE it with a short,\n",
-"    descriptive PascalCase name (e.g. BayesianLinearRegression, PoissonGLMM). Use the\n",
-"    SAME name in the class declaration, the RCPP_MODULE, and the `// path:` file names.\n"),
-        classname),
+class_line,
 sprintf("  - Up to %d total generate->validate attempts; iterate on failures.\n", max_attempts),
 .ai4b_prior_block(priors), "\n",
 confirm_block,
@@ -330,6 +338,7 @@ if (identical(backend, "both"))
                              "run to its final `cat(\"AI4BAYES_VALIDATE: ...\")`: an earlier crash, a hang, or (if the ",
                              "detail below is EMPTY) the runner subprocess could not start in this environment."),
         convergence = "The runner ran to completion but rank-R-hat was too high (true non-convergence) -- fix the sampler/model.",
+        classname   = "The class name differs from the name the user set (not compiled or run).",
         "The generated sampler did not pass automated validation.")
     paste0(
 "Validation FAILED at stage `", result$stage, "`. ", hint, "\n",
@@ -338,7 +347,9 @@ if (identical(backend, "both"))
 "Please FIX the problem and RE-EMIT the FULL corrected files (do NOT send a diff\n",
 "or only the changed lines). Emit the complete `.cpp` sampler AND the complete\n",
 "R runner, each as a fenced code block whose first line is\n",
-"`// path: <out>/<file>` (the same paths as before). The runner MUST still print\n",
+"`// path: <out>/<file>` (",
+if (identical(result$stage, "classname")) "the file names given above"
+else "the same paths as before", "). The runner MUST still print\n",
 "`AI4BAYES_VALIDATE: PASS` (or `AI4BAYES_VALIDATE: FAIL maxRhat=<v>`) as its very\n",
 "last line so the generator can re-check convergence.\n")
 }
@@ -359,6 +370,30 @@ if (identical(backend, "both"))
 "each as a fenced code block whose first line is `// path: <out>/<file>`. Emit only the\n",
 "example file(s): the validated .cpp and runner are final, and no other block of this\n",
 "reply is written.\n")
+}
+
+# Check the emitted sampler against a class name the user set: the .cpp must be
+# `<classname>.cpp`, and any class exposed with class_<...>("Name") must include
+# `classname`. Returns NULL when the names match (or no .cpp was written; the
+# validator reports that), else a failed result list(ok, stage, detail).
+#' @keywords internal
+#' @noRd
+.ai4b_check_classname <- function(cpp_path, classname, backend) {
+    if (is.na(cpp_path) || !file.exists(cpp_path)) return(NULL)
+    got     <- sub("[.]cpp$", "", basename(cpp_path))
+    exposed <- .ai4b_exposed_class_names(
+        paste(readLines(cpp_path, warn = FALSE), collapse = "\n"))
+    if (identical(got, classname) && (!length(exposed) || classname %in% exposed))
+        return(NULL)
+    runners <- c(if (backend %in% c("R", "both")) sprintf("run_%s.R", classname),
+                 if (backend %in% c("Python", "both")) sprintf("run_%s.py", classname))
+    list(ok = FALSE, stage = "classname", detail = paste0(
+        "The user set the class name `", classname, "`, but the emitted sampler is `",
+        basename(cpp_path), "`",
+        if (length(exposed)) paste0(" and exposes `", paste(exposed, collapse = "`, `"), "`"),
+        ". Use `", classname, "` EXACTLY: in the class declaration, in the module(s) ",
+        "(RCPP_MODULE / PYBIND11_MODULE), and in the file names `", classname, ".cpp` and `",
+        paste(runners, collapse = "` / `"), "`."))
 }
 
 # ---------------------------------------------------------------------------
@@ -382,6 +417,8 @@ if (identical(backend, "both"))
 #' @param skills Optional skill file names to inline (overrides the default subset).
 #' @param confirm_model If `TRUE`, instruct the model to confirm its understanding of
 #'   the model (likelihood, parameters, priors) via `ask_user` before writing any code.
+#' @param classname_fixed `TRUE`: `classname` is used exactly; `FALSE`: the model may
+#'   replace a generic name. `NULL` (default) -> `TRUE` when `classname` is given.
 #' @return A list with `system`, `user`, `classname`, `backend`, `skills`.
 #' @noRd
 .ai4b_prompt <- function(model_description,
@@ -392,7 +429,9 @@ if (identical(backend, "both"))
                             max_attempts   = 5L,
                             include_skills = FALSE,
                             skills         = NULL,
-                            confirm_model  = FALSE) {
+                            confirm_model  = FALSE,
+                            classname_fixed = NULL) {
+    if (is.null(classname_fixed)) classname_fixed <- !is.null(classname)
     backend <- .ai4b_norm_backend(backend)
     backend <- match.arg(backend)
     if (is.character(model_description) && length(model_description) == 1L &&
@@ -436,7 +475,7 @@ if (identical(backend, "both"))
     }
     list(system = system,
          user = .ai4b_build_user(model_description, backend, output_path, classname,
-                                 priors, max_attempts, confirm_model),
+                                 priors, max_attempts, confirm_model, classname_fixed),
          classname = classname, backend = backend, skills = used)
 }
 
@@ -1586,7 +1625,9 @@ ai4bayescode_key_status <- function() {
 #'
 #' @param model_description Model description (string or `.txt`/`.md` path). `NULL`
 #'   (default) -> asked interactively.
-#' @param classname C++ class name. `NULL` (default) -> derived / asked.
+#' @param classname C++ class name, used exactly as given. `NULL` (default) -> derived
+#'   from the description or asked; the LLM may replace a generic derived name
+#'   with a descriptive one.
 #' @param LLM Friendly model name resolved via [ai4bayescode_models()] (default
 #'   `"claude-opus-4-8"`). LLM-agnostic; Claude is the implemented provider.
 #' @param effort Reasoning/effort level (default `"high"`; low yields lower-quality
@@ -1708,6 +1749,10 @@ ai4bayescode_generate <- function(model_description = NULL,
     if (is.null(API_key)) API_key <- .ai4b_provider_key(llm$provider)
     use_cli_transport <- .ai4b_pick_transport(llm, API_key, use_cli, responder)
 
+    # A class name passed here or typed at the prompt is used exactly; a derived
+    # name (or the accepted default) may be replaced by a descriptive one.
+    classname_fixed <- !is.null(classname) && nzchar(classname)
+
     # ---- interactive-if-missing fill (continued) ----
     if (interactive) {
         lv  <- .ai4b_model_effort_levels(llm$model)
@@ -1722,6 +1767,7 @@ ai4bayescode_generate <- function(model_description = NULL,
         if (is.null(classname) || !nzchar(classname)) {
             dflt <- .ai4b_derive_class_name(model_description %||% "GeneratedModel")
             classname <- ask("Class name", default = dflt)
+            classname_fixed <- nzchar(classname %||% "") && !identical(classname, dflt)
         }
         if (is.null(max_attempts))                 # ask the retry budget ONLY if not provided
             max_attempts <- ask("Max generate->validate attempts?",
@@ -1786,7 +1832,8 @@ ai4bayescode_generate <- function(model_description = NULL,
                               output_path = output_path, classname = classname,
                               priors = priors, max_attempts = max_attempts,
                               include_skills = TRUE, skills = "start.md",
-                              confirm_model = confirm_model)
+                              confirm_model = confirm_model,
+                              classname_fixed = classname_fixed)
 
     # ---- transport `call`: function(messages) -> parsed (Anthropic-shaped) ----
     # `.responder` overrides the transport for BOTH providers (offline testing).
@@ -1821,12 +1868,17 @@ ai4bayescode_generate <- function(model_description = NULL,
         else if (grepl("^sk-ant-oat", API_key))
             "via your Claude subscription (OAuth token; no per-token charge)"
         else "billed pay-per-token (API key)"
+        how <- if (use_cli_transport)
+                   paste("Design questions take the documented defaults (the CLI has",
+                         "no ask_user round trip); the reply lists them.")
+               else if (!isTRUE(interactive))
+                   paste("Design questions take the documented defaults",
+                         "(interactive = FALSE); the reply lists them.")
+               else if (identical(priors, "interactive")) "Priors are elicited interactively."
+               else ""
         message("Generating via ", llm$model, " (effort=",
-                if (is.na(effort)) "n/a" else effort, ") -- ", bill, ". ",
-                if (use_cli_transport)
-                    paste("Design questions take the documented defaults (the CLI has",
-                          "no ask_user round trip); the reply lists them.")
-                else "Priors are elicited interactively.")
+                if (is.na(effort)) "n/a" else effort, ") -- ", bill, ".",
+                if (nzchar(how)) paste0(" ", how))
     }
 
     # ---- streaming pre-flight: fail fast if the live stream is broken --------
@@ -1856,6 +1908,7 @@ ai4bayescode_generate <- function(model_description = NULL,
     max_code_retries <- 6L
     msgs <- list(list(role = "user", content = prompt$user))
     em <- NULL; txt <- ""; result <- NULL; attempt <- 0L; code_retries <- 0L
+    stale <- character(0)
     repeat {
         turn <- tryCatch(
             .ai4b_anthropic_turn(prompt$system, msgs, llm$model, effort, API_key,
@@ -1868,6 +1921,10 @@ ai4bayescode_generate <- function(model_description = NULL,
         msgs <- turn$msgs
         em   <- .ai4b_write_emitted(txt, output_path, classname)
         writeLines(txt, file.path(output_path, paste0(classname, "_transcript.md")))
+        if (length(em$files) && length(stale)) {
+            unlink(setdiff(stale, em$files))
+            stale <- character(0)
+        }
 
         if (!length(em$files)) {
             # No usable code block -- the model deferred the code or was truncated.
@@ -1896,7 +1953,10 @@ ai4bayescode_generate <- function(model_description = NULL,
         attempt <- attempt + 1L
         if (verbose) message("Attempt ", attempt, ": wrote ", length(em$files),
                              " file(s) to ", output_path, "; validating ...")
-        result <- validate_fn(em$cpp_path, em$runner_path, classname, verbose)
+        result <- if (classname_fixed) .ai4b_check_classname(em$cpp_path, classname, backend)
+        if (is.null(result))
+            result <- validate_fn(em$cpp_path, em$runner_path, classname, verbose)
+        else stale <- em$files     # wrongly named; deleted once the repair is written
         if (isTRUE(result$ok)) {
             if (verbose) message("Attempt ", attempt, ": validation PASSED.")
             # The usage example is written only after the validator PASS
@@ -1917,10 +1977,23 @@ ai4bayescode_generate <- function(model_description = NULL,
                     NULL
                 })
             if (!is.null(ex)) {
-                em$files <- c(em$files, .ai4b_write_emitted(ex$text, output_path, classname,
-                                                            examples = TRUE)$files)
+                ex_files <- .ai4b_write_emitted(ex$text, output_path, classname,
+                                                examples = TRUE)$files
+                em$files <- c(em$files, ex_files)
                 txt <- paste0(txt, "\n\n", ex$text)
                 writeLines(txt, file.path(output_path, paste0(classname, "_transcript.md")))
+                # A usage example is the default deliverable (codegen.md 'Delivered-code
+                # validation harness'), and with it the validation runner is deleted on
+                # PASS. A reply without an example (the user chose to ship the
+                # validation code) keeps the runner.
+                runners <- em$files[grepl("^run_.*[.](R|py)$", basename(em$files))]
+                if (length(ex_files) && length(runners)) {
+                    unlink(runners)
+                    em$files <- setdiff(em$files, runners)
+                    if (verbose) message("Deleted the validation runner ",
+                                         paste(basename(runners), collapse = " and "),
+                                         " (the deliverables are the .cpp and the usage example).")
+                }
             }
             # Load the validated model into the CALLER's environment so the
             # class name is actually defined in their session (validation only

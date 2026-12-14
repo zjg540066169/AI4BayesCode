@@ -28,7 +28,9 @@ ai4bayescode_generate(
 \item{model_description}{Model description (string or `.txt`/`.md` path). `NULL`
 (default) -> asked interactively.}
 
-\item{classname}{C++ class name. `NULL` (default) -> derived / asked.}
+\item{classname}{C++ class name, used exactly as given. `NULL` (default) -> derived
+from the description or asked; the LLM may replace a generic derived name
+with a descriptive one.}
 
 \item{LLM}{Friendly model name resolved via [ai4bayescode_models()] (default
 `"claude-opus-4-8"`). LLM-agnostic; Claude is the implemented provider.}

@@ -135,7 +135,19 @@ def _prior_block(priors) -> str:
 
 
 def _build_user(description, backend, output_path, classname, priors, max_attempts,
-                confirm_model=False):
+                confirm_model=False, classname_fixed=False):
+    # A class name set by the user is used as is; a derived one may be replaced.
+    if classname_fixed:
+        class_line = (
+f"  - Class name:      {classname} (set by the user; valid C++ identifier). Use EXACTLY this\n"
+"    name -- do NOT rename it -- in the class declaration, the module(s)\n"
+"    (RCPP_MODULE / PYBIND11_MODULE), and the `// path:` file names.\n")
+    else:
+        class_line = (
+f"  - Class name:      {classname} (valid C++ identifier). Use this name; but if it is\n"
+"    generic (e.g. GeneratedModel) or does not describe the model, REPLACE it with a\n"
+"    short descriptive PascalCase name (e.g. BayesianLinearRegression, PoissonGLMM). Use\n"
+"    the SAME name in the class, the module (RCPP_MODULE / PYBIND), and the `// path:` files.\n")
     runner = ""
     if backend in ("R", "both"):
         runner += f"  - {output_path}/run_{classname}.R                (R runner / Layer-3 harness)\n"
@@ -177,10 +189,7 @@ def _build_user(description, backend, output_path, classname, priors, max_attemp
 "ALREADY DECIDED (runtime/harness config -- do NOT re-ask these):\n"
 f"  - Runtime backend: {backend}\n"
 f"  - Output folder:   {output_path}/\n"
-f"  - Class name:      {classname} (valid C++ identifier). Use this name; but if it is\n"
-"    generic (e.g. GeneratedModel) or does not describe the model, REPLACE it with a\n"
-"    short descriptive PascalCase name (e.g. BayesianLinearRegression, PoissonGLMM). Use\n"
-"    the SAME name in the class, the module (RCPP_MODULE / PYBIND), and the `// path:` files.\n"
+f"{class_line}"
 f"  - Up to {max_attempts} total generate->validate attempts; iterate on failures.\n"
 f"{_prior_block(priors)}\n"
 f"{confirm_line}"
@@ -219,8 +228,14 @@ def _prompt(model_description: str, *, backend: str = "both", output_path: str =
             classname: str | None = None, priors="noninformative",
             max_attempts: int = 5,
             include_skills: bool = False, skills: Iterable[str] | None = None,
-            confirm_model: bool = False) -> dict:
-    """Assemble the codegen system + user prompt (pure, no network)."""
+            confirm_model: bool = False, classname_fixed: bool | None = None) -> dict:
+    """Assemble the codegen system + user prompt (pure, no network).
+
+    ``classname_fixed``: ``True`` -> ``classname`` is used exactly; ``False`` -> the
+    model may replace a generic name; ``None`` -> ``True`` when ``classname`` is given.
+    """
+    if classname_fixed is None:
+        classname_fixed = classname is not None
     backend = {"r": "R", "python": "Python", "both": "both"}.get(str(backend).strip().lower(), backend)
     if backend not in ("R", "Python", "both"):
         raise ValueError("backend must be 'R', 'Python', or 'both'")
@@ -257,7 +272,7 @@ def _prompt(model_description: str, *, backend: str = "both", output_path: str =
 
     return {"system": system,
             "user": _build_user(model_description, backend, output_path, classname,
-                                priors, max_attempts, confirm_model),
+                                priors, max_attempts, confirm_model, classname_fixed),
             "classname": classname, "backend": backend, "skills": used}
 
 
@@ -444,7 +459,10 @@ def _repair_msg(result: dict) -> str:
             "detail below is EMPTY) the runner subprocess could not start in this "
             "environment."),
         "convergence": "The runner ran to completion but rank-R-hat was too high (true non-convergence) -- fix the sampler/model.",
+        "classname": "The class name differs from the name the user set (not compiled or run).",
     }.get(result.get("stage"), "The generated sampler did not pass automated validation.")
+    paths = ("the file names given above" if result.get("stage") == "classname"
+             else "the same paths as before")
     return (
 f"Validation FAILED at stage `{result.get('stage')}`. {hint}\n"
 "Details below:\n\n"
@@ -452,7 +470,7 @@ f"-----\n{result.get('detail', '')}\n-----\n\n"
 "Please FIX the problem and RE-EMIT the FULL corrected files (do NOT send a diff\n"
 "or only the changed lines). Emit the complete `.cpp` sampler AND the complete\n"
 "Python runner, each as a fenced code block whose first line is\n"
-"`// path: <out>/<file>` (the same paths as before). The runner MUST still print\n"
+f"`// path: <out>/<file>` ({paths}). The runner MUST still print\n"
 "`AI4BAYES_VALIDATE: PASS` (or `AI4BAYES_VALIDATE: FAIL maxRhat=<v>`) as its very\n"
 "last line so the generator can re-check convergence.\n")
 
@@ -475,6 +493,29 @@ f"usage example {' and '.join(ex)} now, following the\n"
 "each as a fenced code block whose first line is `// path: <out>/<file>`. Emit only the\n"
 "example file(s): the validated .cpp and runner are final, and no other block of this\n"
 "reply is written.\n")
+
+
+def _check_classname(cpp_path, classname: str, backend: str):
+    """Check the emitted sampler against a class name the user set (mirror of the R
+    ``.ai4b_check_classname``): the .cpp must be ``<classname>.cpp``, and any class
+    exposed with ``class_<...>("Name")`` must include ``classname``. Returns None when
+    the names match (or no .cpp was written; the validator reports that), else a
+    failed result ``{ok, stage, detail}``."""
+    from .doc import _class_names
+    if not cpp_path or not Path(cpp_path).is_file():
+        return None
+    got = Path(cpp_path).stem
+    exposed = _class_names(Path(cpp_path).read_text(encoding="utf-8", errors="replace"))
+    if got == classname and (not exposed or classname in exposed):
+        return None
+    runners = ([f"run_{classname}.R"] if backend in ("R", "both") else []) + \
+              ([f"run_{classname}.py"] if backend in ("Python", "both") else [])
+    exp = (" and exposes `" + "`, `".join(exposed) + "`") if exposed else ""
+    return {"ok": False, "stage": "classname", "detail": (
+        f"The user set the class name `{classname}`, but the emitted sampler is "
+        f"`{Path(cpp_path).name}`{exp}. Use `{classname}` EXACTLY: in the class "
+        "declaration, in the module(s) (RCPP_MODULE / PYBIND11_MODULE), and in the file "
+        f"names `{classname}.cpp` and `" + "` / `".join(runners) + "`.")}
 
 
 # ---------------------------------------------------------------------------
@@ -1460,6 +1501,8 @@ def generate(model_description: str | None = None, *, classname: str | None = No
 
     Missing (None/empty) arguments are asked in the console when interactive;
     PRIORS are elicited interactively by the model via an ask_user tool.
+    ``classname`` is used exactly as given; ``None`` -> derived from the description
+    or asked, and the LLM may replace a generic derived name with a descriptive one.
     Transport: with a provider key, the provider's API; with no key, Claude models
     run through the local ``claude`` CLI (``claude -p``; usage counts against the
     account the CLI is logged in with, e.g. a Claude subscription); with neither,
@@ -1538,6 +1581,10 @@ def generate(model_description: str | None = None, *, classname: str | None = No
         API_key = _provider_key(llm["provider"])
     use_cli_transport = _pick_transport(llm, API_key, use_cli, _responder)
 
+    # A class name passed here or typed at the prompt is used exactly; a derived
+    # name (or the accepted default) may be replaced by a descriptive one.
+    classname_fixed = bool(classname)
+
     if interactive:
         lv = _model_effort_levels(llm["model"])
         if effort is None and lv:             # ask effort ONLY if not provided
@@ -1549,7 +1596,9 @@ def generate(model_description: str | None = None, *, classname: str | None = No
         if not output_path:
             output_path = ask("Output folder", default="./generated")
         if not classname:
-            classname = ask("Class name", default=_derive_class_name(model_description or "GeneratedModel"))
+            dflt = _derive_class_name(model_description or "GeneratedModel")
+            classname = ask("Class name", default=dflt)
+            classname_fixed = bool(classname) and classname != dflt
         if max_attempts is None:      # ask the retry budget ONLY if not provided
             max_attempts = ask("Max generate->validate attempts?",
                                options=["5", "10", "20"], default="5")
@@ -1603,7 +1652,8 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     # CLI's Read / Grep), so the system prompt is ~6.5k tokens instead of ~150k.
     p = _prompt(model_description, backend=backend, output_path=output_path,
                 classname=classname, priors=priors, include_skills=True,
-                skills=["start.md"], confirm_model=confirm_model)
+                skills=["start.md"], confirm_model=confirm_model,
+                classname_fixed=classname_fixed)
 
     # transport `call`: function(messages) -> parsed response.
     # `_responder` overrides the transport for BOTH providers (offline testing).
@@ -1633,8 +1683,12 @@ def generate(model_description: str | None = None, *, classname: str | None = No
                 if API_key.startswith("sk-ant-oat") else "billed pay-per-token (API key)")
         how = ("Design questions take the documented defaults (the CLI has no ask_user "
                "round trip); the reply lists them." if use_cli_transport
-               else "Priors are elicited interactively.")
-        print(f"Generating via {llm['model']} (effort={effort or 'n/a'}) -- {bill}. {how}")
+               else "Design questions take the documented defaults (interactive=False); "
+               "the reply lists them." if not interactive
+               else "Priors are elicited interactively." if priors == "interactive"
+               else "")
+        print(f"Generating via {llm['model']} (effort={effort or 'n/a'}) -- {bill}."
+              + (f" {how}" if how else ""))
 
     # ---- streaming pre-flight: fail fast if the live stream is broken --------
     if (verify_stream and llm["provider"] == "anthropic"
@@ -1667,6 +1721,7 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     result_v = None
     attempt = 0
     code_retries = 0
+    stale: list[str] = []
     while True:
         try:
             txt, msgs, truncated = _anthropic_turn(p["system"], msgs, call=call, ask=ask,
@@ -1678,6 +1733,10 @@ def generate(model_description: str | None = None, *, classname: str | None = No
             raise
         files, cpp_path, runner_path = _write_emitted(txt, output_path, classname)
         (out / f"{classname}_transcript.md").write_text(txt, encoding="utf-8")
+        if files and stale:
+            for f in set(stale) - set(files):
+                Path(f).unlink(missing_ok=True)
+            stale = []
 
         if not files:
             # No usable code block -- the model deferred the code or was truncated.
@@ -1706,7 +1765,11 @@ def generate(model_description: str | None = None, *, classname: str | None = No
         if verbose:
             print(f"Attempt {attempt}: wrote {len(files)} file(s) to {output_path}; "
                   "validating ...")
-        result_v = validate_fn(cpp_path, runner_path, classname, verbose)
+        result_v = _check_classname(cpp_path, classname, backend) if classname_fixed else None
+        if result_v is None:
+            result_v = validate_fn(cpp_path, runner_path, classname, verbose)
+        else:
+            stale = list(files)    # wrongly named; deleted once the repair is written
         if result_v.get("ok"):
             if verbose:
                 print(f"Attempt {attempt}: validation PASSED.")
@@ -1728,10 +1791,24 @@ def generate(model_description: str | None = None, *, classname: str | None = No
                 if verbose:
                     print(f"  (validated; the usage-example request failed: {e})")
             if ex_txt is not None:
-                files = files + _write_emitted(ex_txt, output_path, classname,
-                                               examples=True)[0]
+                ex_files = _write_emitted(ex_txt, output_path, classname, examples=True)[0]
+                files = files + ex_files
                 txt = txt + "\n\n" + ex_txt
                 (out / f"{classname}_transcript.md").write_text(txt, encoding="utf-8")
+                # A usage example is the default deliverable (codegen.md 'Delivered-code
+                # validation harness'), and with it the validation runner is deleted on
+                # PASS. A reply without an example (the user chose to ship the
+                # validation code) keeps the runner.
+                runners = [f for f in files
+                           if re.match(r"run_.*\.(R|py)$", Path(f).name)]
+                if ex_files and runners:
+                    for f in runners:
+                        Path(f).unlink(missing_ok=True)
+                    files = [f for f in files if f not in runners]
+                    if verbose:
+                        print("Deleted the validation runner "
+                              + " and ".join(Path(f).name for f in runners)
+                              + " (the deliverables are the .cpp and the usage example).")
             break
         if attempt >= max_attempts:
             if verbose:

@@ -1018,3 +1018,94 @@ def test_compile_check_keeps_the_first_compiler_error(tmp_path, monkeypatch):
     msg = str(err.value)
     assert msg.startswith("M.cpp:2:5: error: use of undeclared identifier 'first_cause'")
     assert "later_99_" in msg and "Traceback" not in msg and len(msg) <= 12100
+
+
+def test_prompt_fixed_vs_derived_classname():
+    p_fixed = gen._prompt("Poisson GLM", backend="R", classname="MyModel")
+    assert "Use EXACTLY this" in p_fixed["user"]
+    assert "REPLACE it" not in p_fixed["user"]
+    assert "REPLACE it" in gen._prompt("Poisson GLM", backend="R")["user"]
+    assert "REPLACE it" in gen._prompt("Poisson GLM", backend="R", classname="PoissonGlm",
+                                       classname_fixed=False)["user"]
+
+
+def test_generate_renamed_class_is_repaired_before_validation(tmp_path):
+    state = {"turn": 0, "msgs2": None}
+
+    def responder(messages):
+        state["turn"] += 1
+        if state["turn"] == 2:
+            state["msgs2"] = messages
+        cls = "BayesianLinearRegression" if state["turn"] == 1 else "MyModel"
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": (
+            f"```cpp\n// path: {cls}.cpp\n#include <pybind11/pybind11.h>\nclass {cls} {{}};\n"
+            f"PYBIND11_MODULE(m_mod, m) {{ py::class_<{cls}>(m, \"{cls}\"); }}\n```\n"
+            f"```python\n# path: run_{cls}.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")}]}
+
+    vpaths = []
+
+    def validate_stub(cpp_path, runner_path, classname, verbose=False):
+        vpaths.append(cpp_path)
+        return {"ok": True, "stage": "converged", "detail": "ok"}
+
+    td = tmp_path / "cls"
+    res = gen.generate("Linear regression.", classname="MyModel", output_path=str(td),
+                       backend="Python", interactive=False, verbose=False,
+                       _responder=responder, _ask=lambda *a, **k: "",
+                       _validate=validate_stub)
+    assert res["validated"] is True
+    assert res["attempts"] == 2
+    assert len(vpaths) == 1 and vpaths[0].endswith("MyModel.cpp")
+    assert "Use `MyModel` EXACTLY" in str(state["msgs2"])
+    assert not (td / "BayesianLinearRegression.cpp").exists()
+    assert not (td / "run_BayesianLinearRegression.py").exists()
+    assert (td / "MyModel.cpp").exists()
+
+
+def _runner_then(second_reply):
+    state = {"turn": 0}
+
+    def responder(messages):
+        state["turn"] += 1
+        txt = ("```cpp\n// path: Baz.cpp\n#include <x>\nclass Baz{};\n```\n"
+               "```r\n// path: run_Baz.R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```\n"
+               "```python\n# path: run_Baz.py\nprint('AI4BAYES_VALIDATE: PASS')\n```"
+               if state["turn"] == 1 else second_reply)
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text": txt}]}
+    return responder
+
+
+def test_generate_deletes_runners_when_example_written(tmp_path):
+    td = tmp_path / "del"
+    res = gen.generate("Model with parameter mu.", classname="Baz", output_path=str(td),
+                       backend="both", interactive=False, verbose=False,
+                       _responder=_runner_then("```python\n# path: example_Baz.py\nm = 1\n```"),
+                       _ask=lambda *a, **k: "", _validate=lambda *a, **k: {"ok": True})
+    assert res["validated"] is True
+    assert not (td / "run_Baz.R").exists()
+    assert not (td / "run_Baz.py").exists()
+    assert (td / "example_Baz.py").exists()
+    assert not any("run_Baz" in f for f in res["files"])
+
+
+def test_generate_keeps_runner_without_example(tmp_path):
+    td = tmp_path / "keep"
+    res = gen.generate("Model with parameter mu.", classname="Baz", output_path=str(td),
+                       backend="both", interactive=False, verbose=False,
+                       _responder=_runner_then("The validation code is shipped, as the user chose."),
+                       _ask=lambda *a, **k: "", _validate=lambda *a, **k: {"ok": True})
+    assert res["validated"] is True
+    assert (td / "run_Baz.py").exists()
+
+
+def test_generate_noninteractive_does_not_claim_prior_elicitation(tmp_path, capsys):
+    def responder(messages):
+        return {"stop_reason": "end_turn", "content": [{"type": "text", "text":
+                "```cpp\n// path: Qux.cpp\n#include <x>\nclass Qux{};\n```"}]}
+    gen.generate("Model with parameter mu.", classname="Qux", output_path=str(tmp_path / "msg"),
+                 backend="Python", interactive=False, verbose=True, API_key="sk-ant-test",
+                 _responder=responder, _ask=lambda *a, **k: "",
+                 _validate=lambda *a, **k: {"ok": True})
+    out = capsys.readouterr().out
+    assert "Design questions take the documented defaults (interactive=False)" in out
+    assert "Priors are elicited interactively" not in out

@@ -37,6 +37,23 @@
   versions of `ai4bayescode_diagnose()`,
   `ai4bayescode_rhat_summary()`, and the label-switching
   check. Previously, these were the pre-1.1.5 versions.
+* `classname`: the value passed to `generate()` /
+  `ai4bayescode_generate()`, or typed at the interactive prompt,
+  is used as given in generated code. Before, the prompt
+  allowed replacement of names judged generic, so
+  `classname = "MyModel"` could produce
+  `BayesianLinearRegression`. If the reply uses a different
+  name, `generate()` sends it back for repair (counted as an
+  attempt) and deletes the wrongly named files once the repaired
+  files are written. A class name derived from the description
+  (no `classname`) may still be replaced.
+* After validation passes and the usage example
+  `example_<Class>.R` / `.py` is written, `generate()` deletes
+  the validation runner `run_<Class>.R` / `.py`. Without an
+  example, the runner is kept.
+* `interactive = FALSE`: the start message now states that
+  design questions take the documented defaults. Before, it
+  stated that priors are elicited interactively.
 
 # AI4BayesCode 1.1.6
 

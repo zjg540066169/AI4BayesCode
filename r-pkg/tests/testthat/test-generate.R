@@ -675,3 +675,109 @@ test_that("streaming preserves a redacted_thinking block with its data payload",
     expect_length(rt, 1L)
     expect_identical(rt[[1]]$data, "ENC")
 })
+
+test_that("a class name the user set is fixed in the prompt; a derived one may be replaced", {
+    p_fixed <- .ai4b_prompt("Poisson GLM", backend = "R", classname = "MyModel")
+    expect_match(p_fixed$user, "Use EXACTLY this", fixed = TRUE)
+    expect_false(grepl("REPLACE it", p_fixed$user, fixed = TRUE))
+    expect_match(.ai4b_prompt("Poisson GLM", backend = "R")$user, "REPLACE it", fixed = TRUE)
+    expect_match(.ai4b_prompt("Poisson GLM", backend = "R", classname = "PoissonGlm",
+                              classname_fixed = FALSE)$user, "REPLACE it", fixed = TRUE)
+})
+
+test_that("a renamed class is sent back for repair before validation", {
+    td <- file.path(tempdir(), "ai4b_gen_classname")
+    unlink(td, recursive = TRUE)
+    turn <- 0L; msgs2 <- NULL
+    responder <- function(messages) {
+        turn <<- turn + 1L
+        if (turn == 2L) msgs2 <<- messages
+        cls <- if (turn == 1L) "BayesianLinearRegression" else "MyModel"
+        list(stop_reason = "end_turn", content = list(list(type = "text", text = paste0(
+            "```cpp\n// path: ", cls, ".cpp\n#include <RcppArmadillo.h>\nclass ", cls,
+            " {};\nRCPP_MODULE(m) { Rcpp::class_<", cls, ">(\"", cls, "\"); }\n```\n",
+            "```r\n// path: run_", cls, ".R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```"))))
+    }
+    vpaths <- character(0)
+    validate_stub <- function(cpp_path, runner_path, classname, verbose = FALSE) {
+        vpaths <<- c(vpaths, cpp_path); list(ok = TRUE)
+    }
+    res <- ai4bayescode_generate("Linear regression.", classname = "MyModel",
+                                 output_path = td, backend = "R", interactive = FALSE,
+                                 verbose = FALSE, .responder = responder,
+                                 .ask = function(...) "", .validate = validate_stub)
+    expect_true(res$validated)
+    expect_equal(res$attempts, 2L)
+    expect_length(vpaths, 1L)                    # the renamed reply was not validated
+    expect_match(vpaths, "MyModel\\.cpp$")
+    expect_true(any(grepl("Use `MyModel` EXACTLY", unlist(msgs2), fixed = TRUE)))
+    expect_false(file.exists(file.path(td, "BayesianLinearRegression.cpp")))
+    expect_false(file.exists(file.path(td, "run_BayesianLinearRegression.R")))
+    expect_true(file.exists(file.path(td, "MyModel.cpp")))
+})
+
+test_that("on PASS with a usage example the validation runners are deleted", {
+    td <- file.path(tempdir(), "ai4b_gen_runner_del")
+    unlink(td, recursive = TRUE)
+    turn <- 0L
+    responder <- function(messages) {
+        turn <<- turn + 1L
+        txt <- if (turn == 1L) paste0(
+            "```cpp\n// path: Baz.cpp\n#include <x>\nclass Baz{};\n```\n",
+            "```r\n// path: run_Baz.R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```\n",
+            "```python\n# path: run_Baz.py\nprint('AI4BAYES_VALIDATE: PASS')\n```")
+        else "```r\n// path: example_Baz.R\nm <- 1\n```"
+        list(stop_reason = "end_turn", content = list(list(type = "text", text = txt)))
+    }
+    res <- ai4bayescode_generate("Model with parameter mu.", classname = "Baz",
+                                 output_path = td, backend = "both", interactive = FALSE,
+                                 verbose = FALSE, .responder = responder,
+                                 .ask = function(...) "",
+                                 .validate = function(...) list(ok = TRUE))
+    expect_true(res$validated)
+    expect_false(file.exists(file.path(td, "run_Baz.R")))
+    expect_false(file.exists(file.path(td, "run_Baz.py")))
+    expect_true(file.exists(file.path(td, "example_Baz.R")))
+    expect_false(any(grepl("run_Baz", res$files)))
+})
+
+test_that("with no usage example (validation code shipped) the runner is kept", {
+    td <- file.path(tempdir(), "ai4b_gen_runner_keep")
+    unlink(td, recursive = TRUE)
+    turn <- 0L
+    responder <- function(messages) {
+        turn <<- turn + 1L
+        txt <- if (turn == 1L) paste0(
+            "```cpp\n// path: Baz.cpp\n#include <x>\nclass Baz{};\n```\n",
+            "```r\n// path: run_Baz.R\ncat('AI4BAYES_VALIDATE: PASS\\n')\n```")
+        else "The validation code is shipped, as the user chose."
+        list(stop_reason = "end_turn", content = list(list(type = "text", text = txt)))
+    }
+    res <- ai4bayescode_generate("Model with parameter mu.", classname = "Baz",
+                                 output_path = td, backend = "R", interactive = FALSE,
+                                 verbose = FALSE, .responder = responder,
+                                 .ask = function(...) "",
+                                 .validate = function(...) list(ok = TRUE))
+    expect_true(res$validated)
+    expect_true(file.exists(file.path(td, "run_Baz.R")))
+})
+
+test_that("a non-interactive run does not claim interactive prior elicitation", {
+    td <- file.path(tempdir(), "ai4b_gen_msg")
+    unlink(td, recursive = TRUE)
+    responder <- function(messages) list(stop_reason = "end_turn", content = list(
+        list(type = "text", text = "```cpp\n// path: Qux.cpp\n#include <x>\nclass Qux{};\n```")))
+    msgs <- character(0)
+    withCallingHandlers(
+        ai4bayescode_generate("Model with parameter mu.", classname = "Qux",
+                              output_path = td, backend = "R", interactive = FALSE,
+                              verbose = TRUE, API_key = "sk-ant-test",
+                              .responder = responder, .ask = function(...) "",
+                              .validate = function(...) list(ok = TRUE)),
+        message = function(m) {
+            msgs <<- c(msgs, conditionMessage(m)); invokeRestart("muffleMessage")
+        })
+    expect_true(any(grepl("Design questions take the documented defaults (interactive = FALSE)",
+                          msgs, fixed = TRUE)))
+    expect_false(any(grepl("Priors are elicited interactively", msgs, fixed = TRUE)))
+})
