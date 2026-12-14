@@ -1179,7 +1179,7 @@ ai4bayescode_key_status <- function() {
         eff <- if (!is.null(effort) && !is.na(effort) && nzchar(effort))
                    sprintf(" (effort=%s)", effort) else ""
         cat(sprintf(
-            "\n  [contacting %s%s -- the model is working; this can take a while, please wait ...]\n",
+            "\n  [contacting %s%s -- a reply can take several minutes ...]\n",
             model, eff))
     }
     tryCatch({

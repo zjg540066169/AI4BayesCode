@@ -67,6 +67,13 @@
   tools and parallel are now declared in Imports. Test-only
   packages (testthat, withr, knitr, rmarkdown) stay in
   Suggests.
+* In kept runs of `ai4bayescode_run_chains()`, a long request
+  or reply is passed through a file in `tempdir()`. An interrupt
+  (Ctrl-C) during that transfer could leave the file until R
+  exited. The file is now deleted in every case: its deletion
+  is registered before the file is written, and a reply file
+  that was read but not unpacked is deleted at the next call
+  or when the run is closed.
 
 # AI4BayesCode 1.1.6
 

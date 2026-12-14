@@ -1501,12 +1501,12 @@ print.ai4bayescode_chain_model <- function(x, ...) {
     if (!is.null(body) && length(body) <= 4088L) file <- NULL
     else {
         if (is.null(file)) file <- tempfile("ai4b_rc_", fileext = ".bin")
-        con  <- file(file, "wb")
+        # The deletion is registered before the file is created, so an
+        # interrupt at any point leaves no partial file.
         done <- FALSE
-        on.exit({
-            close(con)
-            if (!done) unlink(file)
-        }, add = TRUE)
+        on.exit(if (!done) unlink(file), add = TRUE)
+        con <- file(file, "wb")
+        on.exit(close(con), add = TRUE, after = FALSE)
         if (is.null(body)) serialize(msg, con, xdr = FALSE) else writeBin(body, con)
         done <- TRUE
         body <- serialize(list(seq = msg$seq, spill = file), NULL, xdr = FALSE)
@@ -2019,7 +2019,8 @@ print.ai4bayescode_chain_model <- function(x, ...) {
             try(close(con), silent = TRUE)
         }
         .ai4b_rc_wait_exit(termed)
-        unlink(unlist(entry$files))
+        unlink(c(unlist(entry$files), entry$received))
+        entry$received <- NULL
         entry$files <- vector("list", length(entry$files))
     })
     invisible(TRUE)
@@ -2120,9 +2121,12 @@ print.ai4bayescode_chain_model <- function(x, ...) {
 # FALSE when the worker was found lost.
 .ai4b_rc_send <- function(entry, w, msg) {
     msg$reply_file <- tempfile("ai4b_rc_", fileext = ".bin")
-    fr   <- .ai4b_rc_frame(msg)
+    # The file of a long request is named, and its deletion registered,
+    # before it is written: an interrupt before sending leaves no file.
+    req  <- tempfile("ai4b_rc_", fileext = ".bin")
     sent <- FALSE
-    on.exit(if (!sent && !is.null(fr$file)) unlink(fr$file), add = TRUE)
+    on.exit(if (!sent) unlink(req), add = TRUE)
+    fr   <- .ai4b_rc_frame(msg, req)
     r <- suspendInterrupts(tryCatch({
         writeBin(fr$bytes, entry$cons[[w]])
         entry$sent[w] <- as.integer(msg$seq)
@@ -2157,6 +2161,9 @@ print.ai4bayescode_chain_model <- function(x, ...) {
         msg <- unserialize(body)
         entry$partial[w] <- FALSE
         entry$recv[w] <- as.integer(msg$seq)
+        # The file of a long message is deleted at the next exchange or at
+        # close when the caller is interrupted before it reads the file.
+        if (!is.null(msg$spill)) entry$received <- c(entry$received, msg$spill)
         msg
     }, error = function(e) e))
     if (inherits(m, "error")) {
@@ -2200,6 +2207,8 @@ print.ai4bayescode_chain_model <- function(x, ...) {
 .ai4b_rc_exchange <- function(pool, nodes, jobs) {
     entry <- .ai4b_rc_pool_entry(pool)
     entry$last_used <- .ai4b_rc_tick()
+    unlink(entry$received)
+    entry$received <- NULL
     for (w in nodes)
         if (is.na(entry$lost[w]) && entry$partial[w])
             .ai4b_rc_lose(entry, w, paste0(

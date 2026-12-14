@@ -1049,8 +1049,7 @@ def _anthropic_request(system, messages, model, effort, tools, api_key, max_toke
         # stream-check (which prints its own banner).
         if progress and not live:
             eff = f" (effort={effort})" if effort else ""
-            print(f"\n  [contacting {model}{eff} -- the model is working; "
-                  f"this can take a while, please wait ...]")
+            print(f"\n  [contacting {model}{eff} -- a reply can take several minutes ...]")
 
         def _flush():
             # Per-block render (live=False): prose / model-confirmations go through
