@@ -33,6 +33,10 @@
   subfolder, so no previous build's DLL is unloaded by a
   rebuild. Previously, objects from an unloaded DLL
   crashed R on finalization.
+* `R/AI4BayesCode_helpers.R` now has the current package
+  versions of `ai4bayescode_diagnose()`,
+  `ai4bayescode_rhat_summary()`, and the label-switching
+  check. Previously, these were the pre-1.1.5 versions.
 
 # AI4BayesCode 1.1.6
 
