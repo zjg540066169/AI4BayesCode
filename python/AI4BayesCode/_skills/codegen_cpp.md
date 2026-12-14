@@ -344,13 +344,10 @@ message(sprintf("[timing] %.1fs across %d sweeps (%.3fs / sweep)",
 times (`c1$wall_sec + c2$wall_sec`) when the chains run in parallel --
 that double-counts.
 
-Do NOT call `ai4bayescode_perf_hint()`: it is deprecated. It asked the caller
-to pass two numbers the run object already carries, and judged them against a
-fixed 0.5s/sweep threshold that ignores the size of the model. If per-sweep
-time looks high and the sampler has tightly-coupled continuous parameters
-(additive linear mean, shift invariance, fixed+random effects sharing a mean),
-the remedy is the same as it always was -- regenerate with `joint_nuts_block`
-over the coupled parameters; see `examples/IRT1PL_joint.cpp`.
+If per-sweep time looks high and the sampler has tightly-coupled continuous
+parameters (additive linear mean, shift invariance, fixed+random effects
+sharing a mean), regenerate with `joint_nuts_block` over the coupled
+parameters; see `examples/IRT1PL_joint.cpp`.
 
 See `codegen_r_runner.md` for the full runner template (the helper is
 emitted into the runner, not part of AI4BayesCode core).

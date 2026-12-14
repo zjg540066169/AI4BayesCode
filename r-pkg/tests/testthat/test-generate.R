@@ -4,9 +4,9 @@
 # The validate->repair loop is exercised with an injected .validate stub so no
 # real compilation / Rscript run happens here.
 
-test_that("ai4bayescode_prompt assembles a start.md-anchored prompt", {
+test_that(".ai4b_prompt assembles a start.md-anchored prompt", {
     skip_if(!nzchar(ai4bayescode_skills_path("start.md")), "skills not bundled")
-    p <- ai4bayescode_prompt("Logistic regression: y ~ Bernoulli(sigmoid(X beta)).",
+    p <- .ai4b_prompt("Logistic regression: y ~ Bernoulli(sigmoid(X beta)).",
                          backend = "R", output_path = "./gen")
     expect_true(grepl("START HERE", p$system))
     expect_true(grepl("NON-INFORMATIVE", p$user))
@@ -15,13 +15,13 @@ test_that("ai4bayescode_prompt assembles a start.md-anchored prompt", {
 })
 
 test_that("prompt mandates the AI4BAYES_VALIDATE sentinel", {
-    p <- ai4bayescode_prompt("Poisson GLM", backend = "R")
+    p <- .ai4b_prompt("Poisson GLM", backend = "R")
     expect_true(grepl("AI4BAYES_VALIDATE: PASS", p$user))
     expect_true(grepl("rank-normalized R-hat|posterior::rhat", p$user))
 })
 
 test_that("priors = 'interactive' instructs ask_user elicitation", {
-    p <- ai4bayescode_prompt("Poisson GLM", priors = "interactive")
+    p <- .ai4b_prompt("Poisson GLM", priors = "interactive")
     expect_true(grepl("ask_user", p$user))
     # interactive mode instructs elicitation of the priors (only the missing /
     # ambiguous ones -- the prior-no-re-ask policy), via the ask_user tool.
@@ -135,7 +135,7 @@ test_that("validates on attempt 1", {
 })
 
 test_that("run_*.R is the runner; the usage example is requested after the PASS", {
-    p <- ai4bayescode_prompt("Poisson GLM", backend = "R", classname = "PG")
+    p <- .ai4b_prompt("Poisson GLM", backend = "R", classname = "PG")
     expect_match(p$user, "run_PG.R", fixed = TRUE)
     expect_match(p$user, "max rank-R-hat < 1.05", fixed = TRUE)
     expect_false(grepl("1.01", p$user, fixed = TRUE))
@@ -461,12 +461,12 @@ test_that("truncated reply (stop_reason=max_tokens) is flagged as truncated no_c
 # confirm_model: state the model + get user approval BEFORE writing code
 # ---------------------------------------------------------------------------
 test_that("confirm_model toggles a pre-code confirmation step in the prompt", {
-    p_yes <- ai4bayescode_prompt("Linear regression.", confirm_model = TRUE)
+    p_yes <- .ai4b_prompt("Linear regression.", confirm_model = TRUE)
     expect_match(p_yes$user, "MODEL CONFIRMATION")
     expect_match(p_yes$user, "ask_user")
     expect_match(p_yes$user, "display-math")            # REQUIRED: full LaTeX formulas
     expect_match(p_yes$user, "parameter summary table") # REQUIRED: parameter table
-    p_no <- ai4bayescode_prompt("Linear regression.", confirm_model = FALSE)
+    p_no <- .ai4b_prompt("Linear regression.", confirm_model = FALSE)
     expect_match(p_no$user, "SKIP the model-confirmation")
 })
 
@@ -585,20 +585,20 @@ test_that("LaTeX console renderer turns display math into readable Unicode", {
 # a multi-parameter elicitation loop, and a full LaTeX model-spec render.
 # ---------------------------------------------------------------------------
 test_that("no-prior description -> prompt carries the strict non-informative defaults", {
-    p <- ai4bayescode_prompt("Linear regression y ~ N(X beta, sigma^2).")   # names NO priors
+    p <- .ai4b_prompt("Linear regression y ~ N(X beta, sigma^2).")   # names NO priors
     expect_match(p$user, "NON-INFORMATIVE")
     expect_match(p$user, "flat improper")            # real coefs -> flat improper
     expect_match(p$user, "Jeffreys")                 # positive scale -> 1/sigma
 })
 
 test_that("full-prior description -> prompt instructs using the stated priors exactly", {
-    p <- ai4bayescode_prompt(
+    p <- .ai4b_prompt(
         "y ~ N(X beta, sigma^2); beta ~ Normal(0,10^2); sigma ~ Half-Normal(0,5).")
     expect_match(p$user, "use it EXACTLY")           # stated priors honored verbatim
 })
 
 test_that("partial priors via a named list pin the given prior, non-informative for the rest", {
-    p <- ai4bayescode_prompt("Linear regression y ~ N(X beta, sigma^2).",
+    p <- .ai4b_prompt("Linear regression y ~ N(X beta, sigma^2).",
                              priors = list(beta = "Normal(0, 10^2)"))
     expect_match(p$user, "use these EXACTLY")
     expect_match(p$user, "beta")

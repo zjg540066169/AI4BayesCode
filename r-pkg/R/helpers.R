@@ -8,7 +8,6 @@
 #   * ai4bayescode_diagnose()          -- model-independent posterior diagnostics + plot
 #                                 (codegen_r_runner.md mandates the runner call
 #                                  the SHIPPED ai4bayescode_diagnose()).
-#   * ai4bayescode_perf_hint() -- post-run per-sweep performance hint.
 #   * ai4bayescode_plot_dag()               -- render the model prediction DAG.
 #   * ai4bayescode_run_chains() -- multi-chain runner for any wrapper class.
 #   * ai4bayescode_predict() / ai4bayescode_close_models() -- prediction from,
@@ -387,75 +386,6 @@ ai4bayescode_plot_dag <- function(model,
     grDevices::dev.off()
     message("Wrote DAG PNG to ", out_path)
     invisible(out_path)
-}
-
-
-#' Post-run performance hint for AI4BayesCode samplers
-#'
-#' @description Emits a friendly per-sweep performance message after a run. When
-#'   the modular-NUTS per-sweep time is high it suggests the `joint_nuts_block`
-#'   escape hatch; when the runner already
-#'   uses joint NUTS it instead prints tuning hints. The generated R runner
-#'   calls this once at the end.
-#' @param wall_sec Total wall-clock time across all chains, in seconds.
-#' @param n_sweeps_total Total number of sweeps across all chains (warmup
-#'   included); used to compute per-sweep time.
-#' @param uses_joint_nuts Logical; `TRUE` when the runner already uses
-#'   `joint_nuts_block`. Suppresses the "switch to joint" hint.
-#' @param thresholds List with `slow_sweep_sec` (default 0.5); hints fire only
-#'   when per-sweep time exceeds it.
-#' @return Invisibly `NULL`. Side effect: prints to stderr via `message()`.
-#' @export
-ai4bayescode_perf_hint <- function(wall_sec,
-                                n_sweeps_total,
-                                uses_joint_nuts = FALSE,
-                                thresholds = list(slow_sweep_sec = 0.5)) {
-    .Deprecated(msg = paste0(
-        "ai4bayescode_perf_hint() is deprecated and will be removed.\n",
-        "  It asks you to compute and pass two numbers that ",
-        "ai4bayescode_run_chains()\n",
-        "  already returns -- `wall` per chain, and the sweep count from ",
-        "n_burn + n_keep --\n",
-        "  and its 0.5s/sweep threshold is a fixed number that ignores the ",
-        "size of the\n",
-        "  model. Read the timing off the run object instead:\n",
-        "      run <- ai4bayescode_run_chains(...)\n",
-        "      sum(run$wall)"))
-    if (n_sweeps_total <= 0) return(invisible(NULL))
-    per_sweep <- wall_sec / n_sweeps_total
-    message(sprintf(
-        "[AI4BayesCode perf] total %.1fs across %d sweeps (%.3fs / sweep)",
-        wall_sec, n_sweeps_total, per_sweep))
-
-    # thresholds = list() is a legal value of a list-typed argument, and
-    # `list()$slow_sweep_sec` is NULL, so the comparison below became
-    # `argument is of length zero` AFTER the timing line had already printed.
-    slow_sweep_sec <- thresholds$slow_sweep_sec
-    if (is.null(slow_sweep_sec)) slow_sweep_sec <- 0.5
-    if (per_sweep <= slow_sweep_sec) {
-        message("[AI4BayesCode perf] per-sweep time looks OK.")
-        return(invisible(NULL))
-    }
-
-    if (uses_joint_nuts) {
-        message(
-            "[AI4BayesCode perf] per-sweep time is high even with joint_nuts_block.\n",
-            "  Possible causes: (a) N * J grad eval is genuinely expensive,\n",
-            "  (b) the sampler is still tuning -> run a longer warmup: raise\n",
-            "      n_burn in ai4bayescode_run_chains(), or call\n",
-            "      m$readapt_NUTS(2000L, FALSE, -1L) before the sampling steps,\n",
-            "  (c) mass-matrix adaptation not yet converged -> longer warmup.")
-        return(invisible(NULL))
-    }
-
-    message(
-        "[AI4BayesCode perf] per-sweep time is high.\n",
-        "  If this sampler has tightly-coupled continuous parameters in the\n",
-        "  likelihood (e.g. additive linear mean, shift invariance,\n",
-        "  fixed+random effects sharing mean), consider regenerating with\n",
-        "  joint_nuts_block over the coupled parameters. For a reference\n",
-        "  model, see ai4bayescode_example(\"IRT1PL_joint\").")
-    invisible(NULL)
 }
 
 

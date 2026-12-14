@@ -1567,8 +1567,7 @@ run, and produce reasonable samples out of the box.
   (0.10, 0.90) -- a statistic has to sit closer to the middle to pass.
 - **Report the run's wall time at the end of the R runner** by reading it
   off the run object -- `ai4bayescode_run_chains()` already returns `wall`
-  per chain. Do NOT call `ai4bayescode_perf_hint()`: it is deprecated, and
-  it only asks the caller to recompute numbers the run object already has.
+  per chain.
 - **Check #12 gradient verification always runs, in the validator's L2.**
   For every NUTS block with a hand-written gradient, the validator
   (`validator.md` Sec.0):

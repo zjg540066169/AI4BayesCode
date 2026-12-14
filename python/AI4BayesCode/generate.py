@@ -1,6 +1,5 @@
 """NL -> validated sampler code (Python front doors), mirroring the R side.
 
-    AI4BayesCode.prompt(model_description, ...)    -- pure prompt builder
     AI4BayesCode.generate(model_description, ...)  -- console-interactive NL->code
     AI4BayesCode.models()                          -- supported LLM registry
 
@@ -34,7 +33,7 @@ from pathlib import Path
 from typing import Iterable
 from ._console import safe_print as print  # noqa: A001 (see _console.py)
 
-__all__ = ["prompt", "generate", "models", "skills_path", "set_key", "key_status"]
+__all__ = ["generate", "models", "skills_path", "set_key", "key_status"]
 
 
 # ---------------------------------------------------------------------------
@@ -214,13 +213,13 @@ f"{runner}"
 
 
 # ---------------------------------------------------------------------------
-# prompt()
+# _prompt(): pure prompt builder (internal)
 # ---------------------------------------------------------------------------
-def prompt(model_description: str, *, backend: str = "both", output_path: str = "./generated",
-           classname: str | None = None, priors="noninformative",
-           max_attempts: int = 5,
-           include_skills: bool = False, skills: Iterable[str] | None = None,
-           confirm_model: bool = False) -> dict:
+def _prompt(model_description: str, *, backend: str = "both", output_path: str = "./generated",
+            classname: str | None = None, priors="noninformative",
+            max_attempts: int = 5,
+            include_skills: bool = False, skills: Iterable[str] | None = None,
+            confirm_model: bool = False) -> dict:
     """Assemble the codegen system + user prompt (pure, no network)."""
     backend = {"r": "R", "python": "Python", "both": "both"}.get(str(backend).strip().lower(), backend)
     if backend not in ("R", "Python", "both"):
@@ -568,8 +567,8 @@ def _mask_key(key: str) -> str:
     return key[:6] + "..." + key[n - 4:]
 
 
-def stream_check(LLM: str = "claude-opus-4-8", API_key: str | None = None,
-                 effort: str | None = None, progress: bool = True) -> dict:
+def _stream_check(LLM: str = "claude-opus-4-8", API_key: str | None = None,
+                  effort: str | None = None, progress: bool = True) -> dict:
     """Quick streaming self-check.
 
     Sends a tiny one-sentence prompt with streaming ON and prints the reply
@@ -580,7 +579,7 @@ def stream_check(LLM: str = "claude-opus-4-8", API_key: str | None = None,
     import time
     llm = _resolve_llm(LLM)
     if llm["provider"] != "anthropic":
-        raise ValueError("stream_check verifies the Anthropic streaming path; "
+        raise ValueError("the streaming check verifies the Anthropic streaming path; "
                          f"'{llm['provider']}' is not supported here.")
     key = API_key if API_key else _provider_key(llm["provider"])
     if not key:
@@ -672,7 +671,7 @@ def set_key(key: str, provider: str = "anthropic", check: bool = True) -> str:
                   "AI4BayesCode); the key IS set for this session.)")
         else:
             try:
-                stream_check(API_key=key, progress=True)
+                _stream_check(API_key=key, progress=True)
             except Exception as e:  # noqa: BLE001
                 print(f"[warning] streaming self-check failed: {e}"
                       + _rate_limit_hint(key, e))
@@ -1602,9 +1601,9 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     # phase-by-phase load schedule and EXPLICITLY says "Do NOT pre-load all skills".
     # The model reads each other skill on demand (read_file / grep on the API, the
     # CLI's Read / Grep), so the system prompt is ~6.5k tokens instead of ~150k.
-    p = prompt(model_description, backend=backend, output_path=output_path,
-               classname=classname, priors=priors, include_skills=True,
-               skills=["start.md"], confirm_model=confirm_model)
+    p = _prompt(model_description, backend=backend, output_path=output_path,
+                classname=classname, priors=priors, include_skills=True,
+                skills=["start.md"], confirm_model=confirm_model)
 
     # transport `call`: function(messages) -> parsed response.
     # `_responder` overrides the transport for BOTH providers (offline testing).
@@ -1641,7 +1640,7 @@ def generate(model_description: str | None = None, *, classname: str | None = No
     if (verify_stream and llm["provider"] == "anthropic"
             and not use_cli_transport and _responder is None):
         try:
-            stream_check(LLM=llm["model"], API_key=API_key, progress=verbose)
+            _stream_check(LLM=llm["model"], API_key=API_key, progress=verbose)
         except Exception as e:  # noqa: BLE001
             # NON-FATAL: the streaming self-check is only a fast-feedback nicety, and the
             # generation ALREADY falls back to non-streaming if the streaming transport is

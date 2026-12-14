@@ -959,8 +959,6 @@ except Exception as _loo_err:               # no loglik, no arviz, arviz API cha
 # total_wall_sec is the true elapsed wall time from _run_two_chains; the two
 # chains run SEQUENTIALLY, so it already reflects total work -- use it directly
 # rather than re-deriving from c1["wall_sec"] + c2["wall_sec"].
-# (AI4BayesCode.perf_hint() is deprecated -- it only asked the caller to
-#  recompute numbers the run object already carries.)
 n_sweeps_total = 2 * (n_burn + n_keep)
 print(f"[timing] {total_wall_sec:.1f}s across {n_sweeps_total} sweeps "
       f"({total_wall_sec / n_sweeps_total:.3f}s / sweep)")

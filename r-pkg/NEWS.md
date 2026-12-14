@@ -19,6 +19,15 @@
   raised `EOFError` without a terminal and R failed in `menu()`.
 * Removed the offline `PROMPT.txt` output and the interactive
   API-key prompt.
+* `ai4bayescode_prompt()` / `prompt()` and
+  `ai4bayescode_stream_check()` / `stream_check()` are no
+  longer exported. `ai4bayescode_set_key()` / `set_key()`
+  (`check = TRUE` by default) and `generate()` with
+  `verify_stream = TRUE` still run the streaming check.
+* `ai4bayescode_perf_hint()` / `perf_hint()`, already
+  deprecated, are removed. The wall time of each chain is in
+  the run result (`run$wall` in R; the `"wall"` entry of each
+  chain in Python).
 
 # AI4BayesCode 1.1.6
 

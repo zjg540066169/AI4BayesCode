@@ -130,5 +130,5 @@ res$cpp_path     # path to the emitted .cpp
 }
 }
 \seealso{
-[ai4bayescode_prompt()], [ai4bayescode_models()], [ai4bayescode_source()].
+[ai4bayescode_models()], [ai4bayescode_source()].
 }

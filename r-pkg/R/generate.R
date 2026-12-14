@@ -1,7 +1,6 @@
 # generate.R
 #
 # NL -> validated sampler code, front doors:
-#   ai4bayescode_prompt(model_description, ...)   -- PURE prompt builder (no network).
 #   ai4bayescode_generate(model_description, ...)  -- drive an LLM (Claude today) to
 #                                                 generate a sampler, console-
 #                                                 interactive for missing params
@@ -363,7 +362,7 @@ if (identical(backend, "both"))
 }
 
 # ---------------------------------------------------------------------------
-# ai4bayescode_prompt(): pure prompt builder
+# .ai4b_prompt(): pure prompt builder (internal)
 # ---------------------------------------------------------------------------
 #' Assemble the AI4BayesCode codegen prompt (no network)
 #'
@@ -384,8 +383,8 @@ if (identical(backend, "both"))
 #' @param confirm_model If `TRUE`, instruct the model to confirm its understanding of
 #'   the model (likelihood, parameters, priors) via `ask_user` before writing any code.
 #' @return A list with `system`, `user`, `classname`, `backend`, `skills`.
-#' @export
-ai4bayescode_prompt <- function(model_description,
+#' @noRd
+.ai4b_prompt <- function(model_description,
                             backend        = c("both", "R", "Python"),
                             output_path    = "./generated",
                             classname      = NULL,
@@ -674,7 +673,7 @@ ai4bayescode_set_key <- function(key, provider = "anthropic", check = TRUE) {
     message(sprintf("Set %s key for this session (%s). Not saved to disk.",
                     provider, .ai4b_mask_key(key)))
     if (isTRUE(check) && identical(provider, "anthropic"))
-        tryCatch(ai4bayescode_stream_check(API_key = key),
+        tryCatch(.ai4b_stream_check(API_key = key),
                  error = function(e)
                      message("[warning] streaming self-check failed: ", conditionMessage(e),
                              .ai4b_rate_limit_hint(key, conditionMessage(e))))
@@ -1187,14 +1186,14 @@ ai4bayescode_key_status <- function() {
 #'   token-by-token. If `FALSE`, run the check silently (no console output) --
 #'   used by [ai4bayescode_generate()]'s pre-flight when `verbose = FALSE`.
 #' @return Invisibly, the parsed `list(content, stop_reason)`.
-#' @export
-ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
-                                      effort = NULL, progress = TRUE) {
+#' @noRd
+.ai4b_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
+                               effort = NULL, progress = TRUE) {
     if (!requireNamespace("httr2", quietly = TRUE))
         stop("'httr2' is required for the streaming check.", call. = FALSE)
     llm <- .ai4b_resolve_llm(LLM)
     if (!identical(llm$provider, "anthropic"))
-        stop("ai4bayescode_stream_check verifies the Anthropic streaming path; '",
+        stop("the streaming check verifies the Anthropic streaming path; '",
              llm$provider, "' is not supported here.", call. = FALSE)
     key <- if (!is.null(API_key) && nzchar(API_key)) API_key
            else .ai4b_provider_key(llm$provider)
@@ -1636,7 +1635,7 @@ ai4bayescode_stream_check <- function(LLM = "claude-opus-4-8", API_key = NULL,
 #' @return Invisibly: `cpp_path`, `files`, `prompt`, `called_api`, `transcript`,
 #'   `validated` (did the final attempt pass), `attempts` (number used), and
 #'   `validation` (the final `list(ok, stage, detail)`).
-#' @seealso [ai4bayescode_prompt()], [ai4bayescode_models()], [ai4bayescode_source()].
+#' @seealso [ai4bayescode_models()], [ai4bayescode_source()].
 #' @examples
 #' \dontrun{
 #' # Requires a provider API key (see [ai4bayescode_set_key()]); billed per token.
@@ -1783,7 +1782,7 @@ ai4bayescode_generate <- function(model_description = NULL,
     # other skill (codegen.md -> codegen_priors -> codegen_cpp -> runner ->
     # validator) ON DEMAND (read_file / grep on the API, the CLI's Read / Grep), so
     # the system prompt is ~6.5k tokens instead of ~150k.
-    prompt <- ai4bayescode_prompt(model_description, backend = backend,
+    prompt <- .ai4b_prompt(model_description, backend = backend,
                               output_path = output_path, classname = classname,
                               priors = priors, max_attempts = max_attempts,
                               include_skills = TRUE, skills = "start.md",
@@ -1834,8 +1833,8 @@ ai4bayescode_generate <- function(model_description = NULL,
     if (isTRUE(verify_stream) && identical(llm$provider, "anthropic") &&
         !use_cli_transport && is.null(responder)) {
         tryCatch(
-            ai4bayescode_stream_check(LLM = llm$model, API_key = API_key, effort = NULL,
-                                      progress = verbose),
+            .ai4b_stream_check(LLM = llm$model, API_key = API_key, effort = NULL,
+                               progress = verbose),
             error = function(e)
                 # NON-FATAL: the streaming self-check is only a fast-feedback nicety, and
                 # the generation ALREADY falls back to non-streaming if the streaming

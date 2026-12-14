@@ -109,10 +109,10 @@ def test_generate_result_repr_is_compact_but_keeps_data():
 
 
 # ---------------------------------------------------------------------------
-# prompt() — pure builder
+# _prompt() — pure builder
 # ---------------------------------------------------------------------------
 def test_prompt_is_start_md_anchored():
-    p = gen.prompt("Logistic regression: y ~ Bernoulli(sigmoid(X beta)).",
+    p = gen._prompt("Logistic regression: y ~ Bernoulli(sigmoid(X beta)).",
                    backend="R", output_path="./gen")
     assert "START HERE" in p["system"] or "start.md" in p["system"]
     assert "NON-INFORMATIVE" in p["user"]
@@ -121,14 +121,14 @@ def test_prompt_is_start_md_anchored():
 
 
 def test_prompt_mandates_validate_sentinel():
-    p = gen.prompt("Poisson GLM", backend="Python")
+    p = gen._prompt("Poisson GLM", backend="Python")
     assert "AI4BAYES_VALIDATE: PASS" in p["user"]
     assert "AI4BAYES_VALIDATE: FAIL maxRhat=" in p["user"]
     assert "rank-normalized R-hat" in p["user"]
 
 
 def test_prompt_interactive_priors_instruct_ask_user():
-    p = gen.prompt("Poisson GLM", priors="interactive")
+    p = gen._prompt("Poisson GLM", priors="interactive")
     assert "ask_user" in p["user"]
     # interactive mode instructs elicitation of the (missing/ambiguous) priors via
     # ask_user -- the prior-no-re-ask policy; wording is "ELICIT ... ONLY the ...".
@@ -137,7 +137,7 @@ def test_prompt_interactive_priors_instruct_ask_user():
 
 def test_prompt_has_no_gate_param():
     import inspect
-    sig = inspect.signature(gen.prompt)
+    sig = inspect.signature(gen._prompt)
     assert "gate" not in sig.parameters
 
 
@@ -145,7 +145,7 @@ def test_prompt_has_no_gate_param():
 # confirm_model step (mirror of the R-side tests)
 # ---------------------------------------------------------------------------
 def test_prompt_confirm_model_true_instructs_ask_user_confirmation():
-    p = gen.prompt("Linear regression.", confirm_model=True)
+    p = gen._prompt("Linear regression.", confirm_model=True)
     user = p["user"]
     assert "MODEL CONFIRMATION" in user
     assert "ask_user" in user
@@ -158,7 +158,7 @@ def test_prompt_defers_design_flow_to_start_md():
     # design questions (block / MCMC-vs-VI / harness deliverable) to start.md so
     # editing the skills auto-syncs R + Python. It only pins harness settings +
     # the AI4BAYES_VALIDATE grep contract.
-    user = gen.prompt("Linear regression.", confirm_model=True)["user"]
+    user = gen._prompt("Linear regression.", confirm_model=True)["user"]
     assert "FOLLOW start.md" in user
     assert "Pop EVERY design question" in user
     assert "block preference" in user and "MCMC vs VI" in user
@@ -168,7 +168,7 @@ def test_prompt_defers_design_flow_to_start_md():
 
 
 def test_prompt_confirm_model_false_skips_confirmation():
-    p = gen.prompt("Linear regression.", confirm_model=False)
+    p = gen._prompt("Linear regression.", confirm_model=False)
     assert "SKIP the model-confirmation" in p["user"]
     assert "MODEL CONFIRMATION" not in p["user"]
 
@@ -363,7 +363,7 @@ def test_validates_on_attempt_1(tmp_path):
 
 
 def test_run_star_runner_and_usage_example_after_pass(tmp_path):
-    p = gen.prompt("Poisson GLM", backend="Python", classname="PG")
+    p = gen._prompt("Poisson GLM", backend="Python", classname="PG")
     assert "run_PG.py" in p["user"]
     assert "max rank-R-hat < 1.05" in p["user"] and "1.01" not in p["user"]
 

@@ -57,13 +57,12 @@ del _v, _os
 from .source import source, vendored_include_path
 from .example import example, list_examples, examples_path
 from .doc import doc
-from .generate import prompt, generate, models, skills_path, set_key, key_status, stream_check
+from .generate import generate, models, skills_path, set_key, key_status
 from .install_block import (
     install_block, available_blocks, installed_blocks, remove_block, blocks_path)
 from .install_skill import install_skill
 from .plot_dag import plot_dag
 from .run_chains import run_chains, predict, close_models
-from .perf_hint import perf_hint
 from .diagnose import diagnose
 from .rhat_summary import rhat_summary
 from .utils import rhat, ess_bulk, ess_tail, posterior_summary
@@ -83,13 +82,11 @@ __all__ = [
     "rhat_summary",
     "doc",
     "blocks",
-    "prompt",
     "generate",
     "models",
     "skills_path",
     "set_key",
     "key_status",
-    "stream_check",
     "vendored_include_path",
     "install_block",
     "available_blocks",
@@ -100,7 +97,6 @@ __all__ = [
     "run_chains",
     "predict",
     "close_models",
-    "perf_hint",
     "diagnose",
     "rhat",
     "ess_bulk",
