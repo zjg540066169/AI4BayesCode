@@ -54,6 +54,19 @@
 * `interactive = FALSE`: the start message now states that
   design questions take the documented defaults. Before, it
   stated that priors are elicited interactively.
+* Python: scipy, pandas, matplotlib, networkx and arviz are
+  now required dependencies. Previously matplotlib, networkx
+  and arviz were optional extras (`viz`, `diagnostics`) and
+  scipy and pandas were undeclared, so functions such as
+  `plot_dag()` failed with `ImportError` after a default
+  install. The extras still exist (empty), so existing install
+  commands keep working.
+* R: httr2, jsonlite, igraph, posterior, bayesplot and ggplot2
+  moved from Suggests to Imports; `install_github()` now
+  installs them. Base packages stats, graphics, grDevices,
+  tools and parallel are now declared in Imports. Test-only
+  packages (testthat, withr, knitr, rmarkdown) stay in
+  Suggests.
 
 # AI4BayesCode 1.1.6
 

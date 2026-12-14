@@ -29,11 +29,16 @@ dependencies = [
     "numpy>=1.24",
     "pybind11>=2.13",
     "anthropic>=0.40",        # generate() Anthropic backend (a core dependency)
+    "scipy>=1.10",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "networkx>=3.0",
+    "arviz>=0.16",
 ]
 
 [project.optional-dependencies]
-viz = ["networkx>=3.0", "matplotlib>=3.7"]
-diagnostics = ["arviz>=0.16"]
+viz = []                      # now core dependencies; kept for back-compat
+diagnostics = []              # now a core dependency; kept for back-compat
 generate = []                 # anthropic is now a core dependency; kept for `pip install AI4BayesCode[generate]` back-compat
 dev = ["pytest>=7.0", "pytest-cov"]
 

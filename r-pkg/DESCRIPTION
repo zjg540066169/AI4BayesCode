@@ -25,18 +25,23 @@ Imports:
     Rcpp (>= 1.0.10),
     RcppArmadillo,
     methods,
-    utils
+    utils,
+    stats,
+    graphics,
+    grDevices,
+    tools,
+    parallel,
+    httr2,
+    jsonlite,
+    igraph,
+    posterior,
+    bayesplot,
+    ggplot2
 Suggests:
     testthat (>= 3.0.0),
     withr,
     knitr,
-    rmarkdown,
-    posterior,
-    bayesplot,
-    ggplot2,
-    igraph,
-    httr2,
-    jsonlite
+    rmarkdown
 SystemRequirements: C++17, BLAS, LAPACK
 Encoding: UTF-8
 LazyData: false
